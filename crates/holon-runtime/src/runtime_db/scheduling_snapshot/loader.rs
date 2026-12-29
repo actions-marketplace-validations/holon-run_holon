@@ -1,0 +1,768 @@
+use super::*;
+use crate::runtime::versioned_domain::ScopeLiveness;
+
+#[cfg(holon_lib_test_shard = "b")]
+#[cfg(test)]
+#[path = "scope_read_tests.rs"]
+mod scope_read_tests;
+
+/// How a load decides scheduling membership without the retired shadow alias
+/// (#4708). The published `coverage_json` is the only acknowledged-membership
+/// record: loads trust it, bootstrap publications rebuild it once, and
+/// registering transactions rebuild it from their acknowledged actual writes
+/// plus the published members and own the explicit current upsert.
+pub(super) enum SchedulingLoadMode<'a> {
+    /// The published coverage decides membership. Unpublished canonical rows
+    /// never gain authority, and the rebuilt view must equal the publication.
+    LoadOnly,
+    /// Bootstrap discovery for a finite Summary, never a membership ACK.
+    Observe,
+    /// Rebuild and publish the resulting coverage as the scope's current
+    /// publication. A cold scope with no published coverage discovers
+    /// canonical live rows exactly once before its first publication.
+    Publish,
+    /// Rebuild from the acknowledged actual writes of a registering
+    /// transaction without publishing here; the caller owns the explicit
+    /// current upsert and the revision CAS.
+    Register { keys: &'a BTreeSet<SchedulingKey> },
+}
+
+/// Read-only hydration from canonical tables; no sidecar writes (#4708).
+pub(crate) fn load_scheduling_domain_snapshot_tx(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    request: &SchedulingDomainLoadRequest,
+    ledger: &InputEvidenceBudgetLedger,
+) -> Result<SchedulingBootstrapSnapshot> {
+    load(
+        tx,
+        scope,
+        request,
+        ledger,
+        ScopeLiveness::ActiveOnly,
+        SchedulingLoadMode::LoadOnly,
+    )
+}
+
+/// Rebuild the published coverage for a registering transaction (#4708).
+/// The acknowledged `keys` join the published members, and a cold scope with
+/// no published coverage discovers canonical live rows exactly once before
+/// its first publication; unlisted rows never gain membership here.
+pub(crate) fn prepare_scheduling_domain_snapshot_tx(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    request: &SchedulingDomainLoadRequest,
+    ledger: &InputEvidenceBudgetLedger,
+) -> Result<SchedulingBootstrapSnapshot> {
+    load(
+        tx,
+        scope,
+        request,
+        ledger,
+        ScopeLiveness::ActiveOnly,
+        SchedulingLoadMode::Publish,
+    )
+}
+
+/// Borrow the canonical decode only while its original transaction is unchanged.
+pub(crate) fn load_scheduling_with_context_scope_tx(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    request: &SchedulingDomainLoadRequest,
+    ledger: &InputEvidenceBudgetLedger,
+    liveness: ScopeLiveness,
+    read: &super::super::context_inputs::ContextScopeRead<'_>,
+) -> Result<SchedulingBootstrapSnapshot> {
+    scheduling_with_context_scope_tx(
+        tx,
+        scope,
+        request,
+        ledger,
+        liveness,
+        SchedulingLoadMode::LoadOnly,
+        read,
+    )
+}
+
+/// Publish variant of the context-scope load (#4708): bootstrap-style input
+/// preparation rebuilds and publishes coverage for the prepared scope.
+pub(crate) fn prepare_scheduling_with_context_scope_tx(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    request: &SchedulingDomainLoadRequest,
+    ledger: &InputEvidenceBudgetLedger,
+    liveness: ScopeLiveness,
+    read: &super::super::context_inputs::ContextScopeRead<'_>,
+) -> Result<SchedulingBootstrapSnapshot> {
+    scheduling_with_context_scope_tx(
+        tx,
+        scope,
+        request,
+        ledger,
+        liveness,
+        SchedulingLoadMode::Publish,
+        read,
+    )
+}
+
+fn scheduling_with_context_scope_tx(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    request: &SchedulingDomainLoadRequest,
+    ledger: &InputEvidenceBudgetLedger,
+    liveness: ScopeLiveness,
+    mode: SchedulingLoadMode<'_>,
+    read: &super::super::context_inputs::ContextScopeRead<'_>,
+) -> Result<SchedulingBootstrapSnapshot> {
+    read.validate(tx, scope)?;
+    let facts = read.facts();
+    ensure!(
+        facts
+            .identity
+            .as_ref()
+            .is_some_and(|identity| liveness.accepts(identity.status)),
+        SchedulingSnapshotError::RetiredScope
+    );
+    let read = SchedulingScopeRead {
+        tx,
+        facts: facts.clone(),
+        liveness,
+        fingerprint: scope_fingerprint(tx, scope)?,
+    };
+    load_with_revision(tx, scope, request, ledger, liveness, mode, None, Some(read))
+}
+
+/// Existing original-scope positive recovery only; this grants no business admission.
+pub(crate) fn prepare_original_scheduling_recovery_snapshot_tx(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    request: &SchedulingDomainLoadRequest,
+    ledger: &InputEvidenceBudgetLedger,
+) -> Result<SchedulingBootstrapSnapshot> {
+    load(
+        tx,
+        scope,
+        request,
+        ledger,
+        ScopeLiveness::ActiveOrDeletingRecovery,
+        SchedulingLoadMode::Publish,
+    )
+}
+pub(super) fn scope_identity(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    liveness: ScopeLiveness,
+) -> Result<Option<crate::types::AgentIdentityRecord>> {
+    ensure!(
+        !scope.agent_id.is_empty() && scope.identity_incarnation > 0,
+        "invalid Scheduling scope"
+    );
+    let row: Option<(String, String, String)> = tx
+        .query_row(
+            "SELECT agent_id,status,payload_json FROM agent_identities WHERE agent_id=?1",
+            [&scope.agent_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((id, status, raw)) = row else {
+        return Ok(None);
+    };
+    let identity = repositories::decode_agent_identity_payload(&raw)?;
+    ensure!(
+        identity.agent_id == id
+            && id == scope.agent_id
+            && identity.incarnation > 0
+            && serde_json::to_value(&identity.status)?.as_str() == Some(status.as_str()),
+        "Scheduling identity projection differs"
+    );
+    if identity.incarnation != scope.identity_incarnation || !liveness.accepts(identity.status) {
+        return Ok(None);
+    }
+    Ok(Some(identity))
+}
+
+pub(super) fn scope_facts(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    liveness: ScopeLiveness,
+) -> Result<Option<ContextScopeFacts>> {
+    let Some(identity) = scope_identity(tx, scope, liveness)? else {
+        return Ok(None);
+    };
+    let mut statement =
+        tx.prepare("SELECT payload_json,control_revision FROM agent_states WHERE agent_id=?1")?;
+    let mut rows = statement.query([&scope.agent_id])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let payload = repositories::borrowed_payload(row)?;
+    let revision: i64 = row.get(1)?;
+    let pending = super::super::current_query::pending_queue_count(tx, &scope.agent_id)?;
+    let state = repositories::decode_agent_state_projection(payload, pending)?;
+    ensure!(
+        state.id == scope.agent_id,
+        "Scheduling canonical scope/State differs"
+    );
+    Ok(Some(ContextScopeFacts {
+        identity: Some(identity),
+        state: Some(state.into()),
+        control_revision: Some(u64::try_from(revision)?),
+    }))
+}
+
+/// Already validated facts, transferable only within the original transaction.
+pub(super) struct SchedulingScopeRead<'tx, 'conn> {
+    tx: &'tx Transaction<'conn>,
+    facts: ContextScopeFacts,
+    liveness: ScopeLiveness,
+    fingerprint: [u8; 32],
+}
+
+impl SchedulingScopeRead<'_, '_> {
+    pub(super) fn facts(&self) -> &ContextScopeFacts {
+        &self.facts
+    }
+
+    fn into_facts(
+        self,
+        tx: &Transaction<'_>,
+        scope: &InputEvidenceScope,
+        liveness: ScopeLiveness,
+    ) -> Result<ContextScopeFacts> {
+        ensure!(
+            std::ptr::eq(tx, self.tx)
+                && self.liveness == liveness
+                && self
+                    .facts
+                    .identity
+                    .as_ref()
+                    .is_some_and(|identity| identity.agent_id == scope.agent_id
+                        && identity.incarnation == scope.identity_incarnation)
+                && self
+                    .facts
+                    .state
+                    .as_ref()
+                    .is_some_and(|state| state.id == scope.agent_id),
+            "Scheduling scope read belongs to another transaction or scope"
+        );
+        ensure!(
+            scope_fingerprint(tx, scope)? == self.fingerprint,
+            "Scheduling scope changed after its validated read"
+        );
+        if let Some(state) = self.facts.state.as_ref() {
+            ensure!(
+                super::super::current_query::pending_queue_count(tx, &scope.agent_id)?
+                    == state.pending,
+                "Scheduling pending Queue changed after its validated read"
+            );
+        }
+        Ok(self.facts)
+    }
+}
+
+pub(super) fn read_scope_facts<'tx, 'conn>(
+    tx: &'tx Transaction<'conn>,
+    scope: &InputEvidenceScope,
+    liveness: ScopeLiveness,
+) -> Result<SchedulingScopeRead<'tx, 'conn>> {
+    let facts = scope_facts(tx, scope, liveness)?.context(SchedulingSnapshotError::RetiredScope)?;
+    let fingerprint = scope_fingerprint(tx, scope)?;
+    Ok(SchedulingScopeRead {
+        tx,
+        facts,
+        liveness,
+        fingerprint,
+    })
+}
+
+fn scope_fingerprint(tx: &Transaction<'_>, scope: &InputEvidenceScope) -> Result<[u8; 32]> {
+    Ok(tx.query_row(
+        "SELECT i.payload_json,i.status,s.payload_json,s.control_revision
+         FROM agent_identities i JOIN agent_states s ON s.agent_id=i.agent_id
+         WHERE i.agent_id=?1",
+        [&scope.agent_id],
+        |row| {
+            let mut hash = Sha256::new();
+            for index in 0..3 {
+                let value = row.get_ref(index)?.as_str()?;
+                hash.update(value.len().to_le_bytes());
+                hash.update(value.as_bytes());
+            }
+            hash.update(row.get::<_, i64>(3)?.to_le_bytes());
+            Ok(hash.finalize().into())
+        },
+    )?)
+}
+
+pub(super) fn current(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+) -> Result<Option<SchedulingCoverage>> {
+    let row: Option<(u64, String)> = tx
+        .query_row(
+            "SELECT revision,coverage_json FROM scheduling_domain_current WHERE agent_id=?1",
+            params![scope.agent_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((revision, raw)) = row else {
+        return Ok(None);
+    };
+    let coverage: SchedulingCoverage = serde_json::from_str(&raw)?;
+    ensure!(
+        coverage.revision == revision,
+        "Scheduling coverage revision differs"
+    );
+    Ok(Some(coverage))
+}
+
+#[derive(Clone, Copy)]
+enum IdWindow {
+    Live,
+    History,
+    LoadedHistory,
+}
+
+fn id_selector(family: SchedulingFamily, window: IdWindow, limit: Option<usize>) -> String {
+    use super::selector_sql::{borrowed_fragment, Limit};
+    let (from, id, owner, predicate, sort) = stored::source(family);
+    let live = matches!(window, IdWindow::Live);
+    let ownership = if live {
+        "(c.identity_incarnation IS NULL OR c.identity_incarnation=?2)"
+    } else {
+        "c.identity_incarnation=?2"
+    };
+    let parent = if family == SchedulingFamily::TimerWake {
+        " AND (t.identity_incarnation IS NULL OR t.identity_incarnation=?2)"
+    } else {
+        ""
+    };
+    let polarity = if live { "" } else { "NOT " };
+    // Loaded history retains full-precision order from canonical bodies,
+    // while the declared window uses stable key order before truncation.
+    let loaded_created = match family {
+        SchedulingFamily::TimerWake => "c.created_at",
+        _ => {
+            "COALESCE(CASE WHEN json_valid(c.payload_json)
+              THEN json_extract(c.payload_json,'$.created_at') END,c.created_at)"
+        }
+    };
+    let order = borrowed_fragment(|f| match window {
+        IdWindow::Live => write!(f, "{sort} DESC,c.created_at DESC,{id} ASC"),
+        IdWindow::History => write!(f, "{id} ASC"),
+        IdWindow::LoadedHistory => {
+            write!(
+                f,
+                "{loaded_created} DESC,{sort} DESC,c.created_at DESC,{id} ASC"
+            )
+        }
+    });
+    let family = family_name(family);
+    format!(
+        "SELECT {id} AS selected_id FROM {from}
+            WHERE {owner}=?1 AND {ownership}{parent} AND {polarity}({predicate})
+            AND NOT EXISTS(SELECT 1 FROM scheduling_prune_tombstones p WHERE p.family='{family}' AND p.record_id={id})
+            ORDER BY {order}{}",
+        Limit(limit)
+    )
+}
+fn ids(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    family: SchedulingFamily,
+    window: IdWindow,
+    limit: Option<usize>,
+) -> Result<Vec<SchedulingKey>> {
+    let sql = id_selector(family, window, limit);
+    let mut statement = tx.prepare(&sql)?;
+    let read = |r: &rusqlite::Row<'_>| r.get::<_, String>(0);
+    let values: Vec<String> = statement
+        .query_map(params![scope.agent_id, scope.identity_incarnation], read)?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(values
+        .into_iter()
+        .map(|id| SchedulingKey::new(family, id))
+        .collect())
+}
+fn load(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    request: &SchedulingDomainLoadRequest,
+    ledger: &InputEvidenceBudgetLedger,
+    liveness: ScopeLiveness,
+    mode: SchedulingLoadMode<'_>,
+) -> Result<SchedulingBootstrapSnapshot> {
+    load_with_revision(tx, scope, request, ledger, liveness, mode, None, None)
+}
+#[allow(clippy::too_many_arguments)]
+pub(super) fn load_with_revision(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    request: &SchedulingDomainLoadRequest,
+    ledger: &InputEvidenceBudgetLedger,
+    liveness: ScopeLiveness,
+    mode: SchedulingLoadMode<'_>,
+    revision_override: Option<u64>,
+    scope_read: Option<SchedulingScopeRead<'_, '_>>,
+) -> Result<SchedulingBootstrapSnapshot> {
+    ensure!(
+        request.capture.history_limit <= SCHEDULING_HISTORY_WINDOW,
+        "Scheduling history policy exceeded"
+    );
+    let facts = match scope_read {
+        Some(read) => Some(read.into_facts(tx, scope, liveness)?),
+        None => scope_facts(tx, scope, liveness)?,
+    };
+    let Some(facts) = facts else {
+        return Ok(SchedulingBootstrapSnapshot::Retired {
+            _scope: scope.clone(),
+        });
+    };
+    let previous = current(tx, scope)?;
+    let revision = revision_override.unwrap_or_else(|| previous.as_ref().map_or(1, |c| c.revision));
+    ensure!(
+        revision >= previous.as_ref().map_or(1, |c| c.revision),
+        "Scheduling final revision went backwards"
+    );
+    let mut coverage = SchedulingCoverage::empty(revision);
+    coverage.required_keys = request.capture.required_keys.clone();
+    use ownership::Ownership;
+    ensure_sealed_tx(tx, scope)?;
+    let cold_discovery = !matches!(mode, SchedulingLoadMode::LoadOnly)
+        && previous.as_ref().is_none_or(unpublished_history);
+    if previous.is_none() && !cold_discovery {
+        return Err(SchedulingReadError::IncompleteLive.into());
+    }
+    let mut live_candidates = BTreeSet::new();
+    if let Some(previous) = &previous {
+        live_candidates.extend(
+            previous
+                .active_timers
+                .iter()
+                .chain(&previous.pending_wakes)
+                .chain(&previous.active_triggers)
+                .cloned(),
+        );
+    }
+    if let SchedulingLoadMode::Register { keys } = &mode {
+        live_candidates.extend(keys.iter().cloned());
+    }
+    let mut next_history = BTreeMap::new();
+    let mut selected = request.capture.required_keys.clone();
+    for family in [
+        SchedulingFamily::Timer,
+        SchedulingFamily::TimerWake,
+        SchedulingFamily::ExternalTrigger,
+    ] {
+        for key in ids(tx, scope, family, IdWindow::Live, None)? {
+            match ownership::ownership(tx, scope, &key)? {
+                Ownership::Published(member_revision)
+                    if member_revision <= revision
+                        && (cold_discovery || live_candidates.contains(&key)) =>
+                {
+                    live_candidates.insert(key);
+                }
+                Ownership::Pruned | Ownership::Foreign => {}
+                _ => return Err(SchedulingSnapshotError::NeedsPreparation(key).into()),
+            }
+        }
+        let history = if cold_discovery {
+            let limit = request.capture.history_limit;
+            let mut keys = ids(
+                tx,
+                scope,
+                family,
+                IdWindow::History,
+                Some(limit.saturating_add(1)),
+            )?;
+            let is_exhaustive = keys.len() <= limit;
+            keys.truncate(limit);
+            let loaded_keys = ids(tx, scope, family, IdWindow::LoadedHistory, Some(limit))?;
+            SchedulingHistory {
+                keys,
+                loaded_keys,
+                is_exhaustive,
+            }
+        } else {
+            previous
+                .as_ref()
+                .and_then(|coverage| coverage.history.get(&family))
+                .cloned()
+                .unwrap_or(SchedulingHistory {
+                    keys: Vec::new(),
+                    loaded_keys: Vec::new(),
+                    is_exhaustive: true,
+                })
+        };
+        for key in history.keys.iter().chain(&history.loaded_keys) {
+            include_missing_key(&mut selected, key);
+        }
+        next_history.insert(family, history);
+    }
+    for key in &live_candidates {
+        include_missing_key(&mut selected, key);
+    }
+    // History-declared keys (seed heads or inherited windows) count as
+    // acknowledged membership even when their canonical row is gone.
+    let declared_keys: BTreeSet<SchedulingKey> = next_history
+        .values()
+        .flat_map(|history| history.keys.iter().chain(&history.loaded_keys))
+        .cloned()
+        .collect();
+    let mut core = selected.clone();
+    let mut records = BTreeMap::new();
+    let mut observations = BTreeMap::new();
+    let mut pending: Vec<_> = selected.iter().cloned().collect();
+    let mut inputs = BTreeSet::new();
+    while let Some(key) = pending.pop() {
+        if observations.contains_key(&key) {
+            continue;
+        }
+        let member_revision = match ownership::ownership(tx, scope, &key)? {
+            Ownership::Pruned => {
+                observations.insert(key.clone(), SchedulingAvailability::Pruned);
+                continue;
+            }
+            Ownership::Foreign if declared_keys.contains(&key) => {
+                observations.insert(key.clone(), SchedulingAvailability::Pruned);
+                continue;
+            }
+            Ownership::Foreign => return Err(SchedulingSnapshotError::ForeignRecord(key).into()),
+            Ownership::Missing => {
+                ensure!(
+                    !live_candidates.contains(&key),
+                    SchedulingSnapshotError::CanonicalChanged(key.clone())
+                );
+                let was_member = declared_keys.contains(&key)
+                    || previous.as_ref().is_some_and(|coverage| {
+                        coverage.observations.iter().any(|observation| {
+                            observation.key == key
+                                && matches!(
+                                    observation.availability,
+                                    SchedulingAvailability::Present
+                                        | SchedulingAvailability::Pruned
+                                )
+                        })
+                    });
+                observations.insert(
+                    key,
+                    if was_member {
+                        SchedulingAvailability::Pruned
+                    } else {
+                        SchedulingAvailability::Absent
+                    },
+                );
+                continue;
+            }
+            Ownership::Unpublished => {
+                return Err(SchedulingSnapshotError::NeedsPreparation(key).into())
+            }
+            Ownership::Published(member_revision) => member_revision,
+        };
+        ensure!(
+            member_revision <= revision,
+            SchedulingSnapshotError::NeedsPreparation(key.clone())
+        );
+        {
+            let stored = stored::read_stored(tx, &key, &scope.agent_id)?
+                .context("published canonical Scheduling row missing")?;
+            let value = stored.qualified(scope, member_revision)?;
+            let acknowledged_live = live_candidates.contains(&key);
+            let canonical_live = stored.is_live();
+            if acknowledged_live {
+                match key.family {
+                    SchedulingFamily::Timer if canonical_live => {
+                        coverage.active_timers.insert(key.clone());
+                    }
+                    SchedulingFamily::TimerWake if canonical_live => {
+                        coverage.pending_wakes.insert(key.clone());
+                    }
+                    SchedulingFamily::ExternalTrigger if canonical_live => {
+                        coverage.active_triggers.insert(key.clone());
+                    }
+                    _ => {
+                        // Loads never rewrite the publication; a drift that
+                        // moves a live member off its live predicate surfaces
+                        // as IncompleteLive at the publication equality check.
+                        if !matches!(mode, SchedulingLoadMode::LoadOnly) {
+                            demote_history_key(
+                                tx,
+                                &mut next_history,
+                                &key,
+                                &stored,
+                                &scope.agent_id,
+                                request.capture.history_limit,
+                            )?;
+                        }
+                    }
+                }
+            }
+            if core.contains(&key) {
+                if let CanonicalSchedulingFact::TimerWake(w) = &value.fact {
+                    include_wake_parent(&mut core, &mut selected, &mut pending, &w.timer_id);
+                    if w.status == SchedulingWakeStatus::Pending {
+                        inputs.insert(InputEvidenceKey::new(
+                            InputEvidenceFamily::Message,
+                            &w.message_id,
+                        ));
+                    }
+                }
+            }
+            observations.insert(key.clone(), SchedulingAvailability::Present);
+            records.insert(key, value);
+        }
+    }
+    // Retired members keep their declared keys; their loaded slot survives
+    // only when the previous publication still proves its observation order
+    // (#4708 keeps the retired pruned loaded-drops distinction for scopes
+    // without a prior loaded window).
+    coverage.history = next_history;
+    for (key, availability) in observations.iter() {
+        if *availability == SchedulingAvailability::Pruned {
+            let inherited = previous.as_ref().is_some_and(|prev| {
+                prev.history
+                    .get(&key.family)
+                    .is_some_and(|history| history.loaded_keys.contains(key))
+            });
+            if !inherited {
+                if let Some(family_history) = coverage.history.get_mut(&key.family) {
+                    family_history.loaded_keys.retain(|loaded| loaded != key);
+                }
+            }
+        }
+    }
+    records.retain(|key, _| core.contains(key));
+    observations.retain(|key, _| core.contains(key));
+    coverage.observations = observations
+        .into_iter()
+        .map(|(key, availability)| SchedulingObservation { key, availability })
+        .collect();
+    let resident = ResidentSchedulingDomain::bootstrap_from_map(
+        scope.clone(),
+        coverage,
+        records,
+        request.record_limit,
+        request.byte_limit,
+    )?
+    .with_budget(ledger.clone())?;
+    if matches!(mode, SchedulingLoadMode::LoadOnly) {
+        // A load-only view must equal its publication: canonical rows that
+        // moved without a registering transaction stay invisible until one
+        // rebuilds the coverage (#4708).
+        ensure!(
+            previous.as_ref() == Some(resident.coverage()),
+            SchedulingReadError::IncompleteLive
+        );
+    }
+    if matches!(mode, SchedulingLoadMode::Publish) {
+        // Bootstrap publications own the only non-register current upsert:
+        // the rebuilt coverage becomes the scope's acknowledged membership
+        // record, so loads can trust it afterwards (#4708).
+        tx.execute(
+            "INSERT INTO scheduling_domain_current(agent_id,revision,coverage_json) VALUES(?1,?2,?3) ON CONFLICT(agent_id) DO UPDATE SET revision=excluded.revision,coverage_json=excluded.coverage_json",
+            params![
+                scope.agent_id,
+                revision,
+                serde_json::to_string(resident.coverage())?
+            ],
+        )?;
+    }
+    Ok(SchedulingBootstrapSnapshot::Current(Box::new(
+        SchedulingCurrentSnapshot {
+            facts,
+            resident,
+            input_roots: inputs,
+        },
+    )))
+}
+
+/// A published live member whose canonical row left the live predicate keeps
+/// its observation slot: registering transactions move it into the history
+/// window in canonical sort order instead of dropping a previously observed
+/// key below the cutoff (#4708).
+fn demote_history_key(
+    tx: &Transaction<'_>,
+    history: &mut BTreeMap<SchedulingFamily, SchedulingHistory>,
+    key: &SchedulingKey,
+    stored: &stored::StoredScheduling,
+    agent_id: &str,
+    limit: usize,
+) -> Result<()> {
+    let entry = history
+        .entry(key.family)
+        .or_insert_with(|| SchedulingHistory {
+            keys: Vec::new(),
+            loaded_keys: Vec::new(),
+            is_exhaustive: true,
+        });
+    if entry.keys.iter().any(|existing| existing == key) {
+        return Ok(());
+    }
+    // The window is sorted by (sort_at, created_at) descending; a missing row
+    // is older evidence than any readable row and never blocks the insert.
+    let mut position = 0;
+    while position < entry.keys.len() {
+        let existing = &entry.keys[position];
+        let newer = stored::read_stored(tx, existing, agent_id)?.is_some_and(|row| {
+            (&row.sort_at, &row.created_at) > (&stored.sort_at, &stored.created_at)
+                || (&row.sort_at, &row.created_at) == (&stored.sort_at, &stored.created_at)
+                    && row.fact.key().id < key.id
+        });
+        if !newer {
+            break;
+        }
+        position += 1;
+    }
+    entry.keys.insert(position, key.clone());
+    entry
+        .loaded_keys
+        .insert(position.min(entry.loaded_keys.len()), key.clone());
+    entry.keys.truncate(limit);
+    entry.loaded_keys.truncate(limit);
+    Ok(())
+}
+
+pub(super) fn unpublished_history(coverage: &SchedulingCoverage) -> bool {
+    coverage.revision > 1
+        && !coverage.active_timers_complete
+        && !coverage.pending_wakes_complete
+        && !coverage.active_triggers_complete
+        && coverage.history.is_empty()
+        && coverage.required_keys.is_empty()
+        && coverage.observations.is_empty()
+}
+
+fn include_missing_key(selected: &mut BTreeSet<SchedulingKey>, key: &SchedulingKey) {
+    if !selected.contains(key) {
+        selected.insert(key.clone());
+    }
+}
+
+// Keep the current closure separate from prior heads checked only for drift.
+// Existing Timer parents need no discarded String or key clones.
+fn include_wake_parent(
+    core: &mut BTreeSet<SchedulingKey>,
+    selected: &mut BTreeSet<SchedulingKey>,
+    pending: &mut Vec<SchedulingKey>,
+    timer_id: &str,
+) {
+    let has_parent = |keys: &BTreeSet<SchedulingKey>| {
+        keys.iter()
+            .any(|key| key.family == SchedulingFamily::Timer && key.id == timer_id)
+    };
+    let add_core = !has_parent(core);
+    let add_selected = !has_parent(selected);
+    if !add_core && !add_selected {
+        return;
+    }
+    let parent = SchedulingKey::new(SchedulingFamily::Timer, timer_id);
+    if add_selected {
+        if add_core {
+            core.insert(parent.clone());
+        }
+        selected.insert(parent.clone());
+        pending.push(parent);
+    } else {
+        core.insert(parent);
+    }
+}

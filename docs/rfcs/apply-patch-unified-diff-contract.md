@@ -256,6 +256,15 @@ The apply layer should:
 - validate each operation against the state produced by all preceding
   operations; invalid sequences fail before workspace writes
 
+Bare hunk headers (`@@` or `@@ <description>`, without range markers) are
+accepted for context-bearing hunks: counts are derived from the hunk body and
+matching runs with no line hint and no top-of-file match window. A context-less
+add-only hunk cannot derive an insertion position from a bare header, so it
+fails with the dedicated `bare_hunk_insertion_position_required` rule instead
+of silently inserting at the top of the file. Headers that attempt a range
+section (leading `@@ -` or a closing ` @@` marker) must still parse as full
+headers; malformed range attempts keep failing closed.
+
 This keeps the model-facing format standard while preserving agent-friendly
 robustness. Models can write familiar unified diff headers, but small line
 number drift does not need to make a valid contextual edit fail.
@@ -325,7 +334,9 @@ path_token: ("a/" | "b/")? filename
 filename: /[^\n]+/
 
 hunk: hunk_header hunk_line+
-hunk_header: "@@ -" range " +" range " @@" /[^\n]*/ LF
+hunk_header: full_hunk_header | bare_hunk_header
+full_hunk_header: "@@ -" range " +" range " @@" /[^\n]*/ LF
+bare_hunk_header: "@@" (" " /[^\n]*/)? LF
 range: INT ("," INT)?
 
 hunk_line: context_line | add_line | remove_line | no_newline
@@ -350,6 +361,9 @@ Examples:
 
 - `missing_file_header`: expected `--- old_path` followed by `+++ new_path`
 - `invalid_hunk_header`: expected `@@ -old_start,old_count +new_start,new_count @@`
+- `bare_hunk_insertion_position_required`: a context-less add-only hunk with a
+  bare `@@` header cannot determine its insertion position; provide
+  `@@ -start,0 +start,count @@` or add context lines around the insertion
 - `unsupported_git_patch_feature`: binary patches, mode changes, copy headers,
   or submodule patches are not supported; harmless metadata may be accepted and
   ignored instead
@@ -362,6 +376,9 @@ Examples:
   tool-call-local state
 - `missing_file`: a delete, modify, or rename source does not exist in the
   current tool-call-local state
+- `unexpected_patch_sentinel`: a patch-format sentinel appears anywhere except
+  the single trailing compatibility position accepted by the UnifiedDiffJson
+  surface
 
 Multiple file patches may resolve to the same normalized path. Holon applies
 them in input order, and errors are determined by the state at the operation
@@ -378,7 +395,21 @@ Hunk count mismatches should not fail the patch when context matching succeeds.
 They should be recorded as advisory diagnostics in the canonical result.
 
 Error receipts shown back to the model should include a compact recovery hint
-that names the specific unified diff rule that failed.
+that names the specific unified diff rule that failed. They must not echo raw
+unexpected input tails or competing-format sentinel text.
+
+### Surface Compatibility
+
+The core unified diff parser remains strict. At the surface boundary,
+UnifiedDiffJson may retry an otherwise unified-diff-shaped input after removing
+exactly one complete, standalone Codex end sentinel from the final line.
+
+The compatibility path must reject a sentinel in the middle of a patch,
+repeated sentinels, a sentinel with trailing text, or a stripped patch body that
+still fails unified diff parsing. Diff content lines are never stripped merely
+because their text contains a sentinel. A successful compatibility retry emits
+the `apply_patch_trailing_sentinel_ignored` advisory diagnostic; rejected
+sentinel placement uses the `unexpected_patch_sentinel` error rule.
 
 ## Prompt Guidance
 
@@ -390,8 +421,8 @@ Recommended wording:
 ```text
 Use ApplyPatch for file mutations.
 
-The patch body must be unified diff text. Do not use the old
-`*** Begin Patch` / `*** Update File:` format.
+The patch body must be unified diff text containing only file headers, hunks,
+and patch content.
 
 For Anthropic-style JSON tools, call ApplyPatch with:
 {"patch":"--- a/path\n+++ b/path\n@@ -1,1 +1,1 @@\n-old\n+new\n"}

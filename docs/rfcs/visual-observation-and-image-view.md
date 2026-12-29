@@ -496,6 +496,46 @@ The first implementation should not require a dedicated `[vision]` config block.
 It may use deterministic built-in ordering over configured providers and model
 metadata. A later RFC may add override policy if real deployments need it.
 
+### Candidate Health
+
+Runtime response validation may temporarily exclude an otherwise eligible
+candidate after two consecutive observation contract failures: either a final
+`visual_observation` schema failure after the bounded correction retry, or a
+provider-generation error classified `fail_fast` (including a rejection during
+that correction retry). Retryable provider/transport errors, image-read, and
+image-decode errors do not affect candidate health. Explicit calls count in a
+separate health bucket and refuse the same cooling route without falling back.
+The legacy diagnostic counter `consecutive_protocol_failures` includes both
+schema and fail-fast provider failures.
+The runtime cools that exact provider endpoint/model route for five minutes and
+selects the next candidate already present in the configured, authenticated,
+image-capable route list. If every eligible route is cooling, `ViewImage`
+returns an unavailable selection with a diagnostic reason instead of expanding
+the candidate scope.
+
+A valid response clears that candidate's failures and decays other candidates'
+failure counts by one. Cooldown still prevents an immediately failing candidate
+from re-entering selection; it can be tried again after expiry. Health state is
+runtime-instance local and resets on process restart, config reload, or an
+eligible candidate-list change. A mutex serializes concurrent outcomes; calls
+already in flight may finish with the candidate they selected before a
+cooldown opened.
+
+Observation output strategy is selected for the effective endpoint transport,
+independently of image-input capability. DeepSeek's Anthropic Messages endpoint
+defaults to thinking and rejects forced named schema tools. For that combination
+only, ViewImage uses the JSON observation prompt without `response_format`;
+local parsing, validation, and the one correction retry remain required.
+Other endpoints retain schema output. This does not disable thinking, weaken
+the observation contract, or remove verified image-input capability.
+
+Provider-generation failures retain at most ten diagnostic candidates, including
+the selected route, plus `candidates_total` and `candidates_truncated`. The
+`provider_error` summary uses the upstream credential redactor and Unicode-safe
+size bound (at most 500 characters), with private URLs and bare API keys removed.
+Health advances only across calls; a failed invocation never dispatches a hidden
+fallback request.
+
 ### Lowering Policy
 
 Holon's durable history should always be:
@@ -581,9 +621,13 @@ The adapter prompt should instruct the model to:
 The primary model remains the agent brain. The vision adapter is a sensor.
 
 Provider response validation must keep the observation identity fields
-(`type`, `schema`, and non-empty `summary`) strict. Auxiliary observation fields
-are best-effort sensor data and must not invalidate an otherwise usable
-observation solely because a provider ignored its strict response schema.
+(`type` and non-empty `summary`) strict. The `schema` label is compatibility
+metadata supplied by the provider: missing, unknown, or older labels must not
+invalidate an otherwise usable observation whose structure is valid. Holon
+normalizes accepted observations to its canonical `visual_observation.v1`
+schema. Auxiliary observation fields are best-effort sensor data and must not
+invalidate an otherwise usable observation solely because a provider ignored
+its strict response schema.
 Holon normalizes arrays directly, wraps single objects, converts meaningful
 strings into text-bearing entries, and ignores null, boolean, numeric, or
 otherwise unusable auxiliary values. `uncertainties` similarly accepts a
@@ -629,6 +673,99 @@ question, Holon should generate a new observation even when the image hash is
 unchanged.
 
 ## Limits
+
+### Aggregate Markdown attachment budget
+
+Runtime Markdown inlining admits at most **8 unique images / 20 MiB of
+pre-base64 image file bytes per initial request**. These are conservative Holon
+attachment limits, not claims about any provider's context, image-count, or
+billing limits. Existing per-file validation (20 MiB / 50 MP) still applies.
+Base64 expansion, prompt/tool JSON, transport limits, and context preflight are
+separate concerns; fitting this attachment budget does not guarantee upstream
+admission.
+
+Required current/unknown-section images reserve capacity before optional
+historical images, regardless of section order. Canonical paths avoid repeated
+reads of the same file; validated content hashes deduplicate copies under
+different paths. A duplicate historical reference cannot turn a current image
+into an optional attachment. Original Markdown, labels, and existing
+observations stay in the context.
+
+The runtime omits optional historical attachments that do not fit, with an
+explicit model-visible notice that their pixels are unavailable. It does not
+silently discard a required attachment either: required images exceeding the
+aggregate budget degrade to their original Markdown path references, and an
+explicit model-visible notice names the non-inlined paths so the model can
+read them on demand via ViewImage. Unreadable/invalid required images and
+required references exceeding the read-scan budget still produce a typed
+fail-fast contract error before dispatch. Contract errors include counts and
+limits where applicable, never image payloads. Debug assembly diagnostics
+also record deduplication, omission, and degraded-path counts.
+
+At most **16 distinct local paths** are considered for reads, including files
+later eliminated by content deduplication. The existing per-file byte cap also
+bounds each read. Required references exceeding this scan budget fail before
+dispatch; optional historical references are omitted with the same notice.
+Deduplication therefore cannot authorize unbounded file reads or hashing.
+
+### Multimodal context estimates
+
+Transport preflight counts text and tool JSON without cloning or serializing
+base64 payloads for estimation. Only actual wire image-content slots exclude
+their encoded payload; image-looking text or tool arguments remain text.
+Each attached image instead receives a non-billing admission estimate selected
+from the final wire model, detail, and available dimensions. Inline dimensions
+are probed from at most 64 KiB of decoded header bytes, without decoding pixels
+or fetching remote URLs. Known native model families use approximate patch/tile
+rules; unknown compatible models and missing dimensions use bounded heuristic
+fallbacks rather than a universal worst-case reserve. These estimates are not
+exact visual token counts, billing estimates, or universal vendor limits.
+Provider diagnostics distinguish text estimates, image count, decoded bytes,
+and image reserves. Runtime history projection uses the shared size-sensitive,
+provider-neutral heuristic when the eventual wire model is not known.
+
+Gemini receives the resolved context window and performs the same bounded
+text/tool/image preflight. Native image parts use `contents[].parts[].inlineData`
+with the validated MIME type and base64 data; text and image order is preserved.
+Only these image-content slots exclude encoded bytes from text estimates;
+function arguments, responses, and non-image inline data remain text. Gemini
+currently uses the shared conservative per-image admission reserve, not a
+model-specific media-resolution billing rule or a universal upper bound.
+Diagnostics report image counts and encoded/decoded bytes separately.
+
+The native Gemini transport supports ordinary image turns and the same
+`ViewImage` observation path used by other image-capable transports. Model and
+endpoint image capabilities, authentication, explicit-route selection, aggregate
+attachment budgets, and route/endpoint-isolated observation caching still apply.
+This support does not add remote image fetching, Files API uploads, or image
+generation.
+
+### Optional historical attachments at request preflight
+
+Markdown originals attached from the runtime-owned `recent_turns`,
+`recent_turns` and `relevant_episode_memory` sections are
+optional historical enhancements. This classification uses the section id,
+not text claiming to be historical or current. Current-input sections, unknown
+sections, and explicit `ViewImage` adapter requests remain required.
+
+When an Anthropic-compatible request exceeds its actual route/model context
+budget before HTTP send, the transport may omit all optional historical image
+attachments and rebuild the complete payload once. It recomputes both the output
+allowance and context preflight; a request that still exceeds the budget fails
+without sending. Required images are never removed by this downgrade.
+
+Omission preserves the original text, references, and any observations still
+present in the effective context. A short model-visible notice says the original
+images were not attached and existing observations may be used *if present*;
+it does not claim that an earlier observation exists or substitutes for a new
+inspection of image details. The model can explicitly request `ViewImage` when
+needed. This path neither calls `ViewImage` nor switches providers automatically.
+
+This downgrade alone does not establish aggregate limits or deduplication;
+those are enforced separately during attachment assembly above. It does not
+promise model-specific visual token accounting.
+
+### Proposed image-processing limits
 
 The first implementation should use conservative hard limits. Image input can
 inflate substantially when converted to provider-native payloads such as data

@@ -1,0 +1,413 @@
+//! Original-transaction finalization reuses qualified pre-SQL bodies. Only the
+//! actual write set and newly selected closure members acquire canonical bodies.
+use super::*;
+use crate::runtime_db::task_result_settlement::TaskResultSettlementState;
+
+#[cfg(all(test, holon_lib_test_shard = "b"))]
+#[path = "write_delta_tests.rs"]
+mod tests;
+
+pub(super) fn finish_snapshot_tx(
+    tx: &Transaction<'_>,
+    proof: &TaskWriteProof,
+    baseline: TaskCurrentSnapshot,
+    replacements: BTreeMap<TaskKey, Option<Arc<QualifiedTaskFact>>>,
+    request: &TaskDomainLoadRequest,
+    budget: Option<&crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger>,
+    inserted: Option<&crate::runtime_db::task_stop::TaskStopInsertedObservation<'_, '_>>,
+    result: Option<&crate::runtime_db::task_stop::TaskStopResultObservation<'_, '_>>,
+) -> Result<TaskBootstrapSnapshot> {
+    let scope = proof.scope();
+    ensure!(
+        baseline.resident.scope() == scope
+            && baseline.resident.coverage().revision == proof.base_revision,
+        "Task incremental baseline crossed scope/revision"
+    );
+    let old = baseline.resident.coverage();
+    ensure!(
+        old.active_complete && old.unsettled_complete,
+        "Task incremental baseline lacks complete active/unsettled selection"
+    );
+    ensure!(
+        request.capture.terminal_limit <= TASK_TERMINAL_WINDOW,
+        "Task terminal request exceeds fixed maximum"
+    );
+    let facts = scope_facts(tx, scope, proof.liveness)?
+        .context("Task incremental finalizer scope retired")?;
+    let seed = binding(tx, scope)?;
+
+    // These complete sets change only through this transaction's declared W1
+    // writes. No canonical active/unsettled namespace is decoded a second time.
+    let mut active = old.active_task_ids.clone();
+    let mut unsettled = old.unsettled_result_ids.clone();
+    let mut reverse = old.task_result_ids.clone();
+    for (key, record) in &replacements {
+        match key.family {
+            TaskFamily::Task => {
+                active.remove(&key.id);
+                if record.as_ref().is_some_and(|record| {
+                    matches!(&record.fact, CanonicalTaskFact::Task(task)
+                        if matches!(task.status, crate::types::TaskStatus::Queued
+                            | crate::types::TaskStatus::Running
+                            | crate::types::TaskStatus::Cancelling))
+                }) {
+                    active.insert(key.id.clone());
+                }
+            }
+            TaskFamily::ResultSettlement => {
+                unsettled.remove(&key.id);
+                for ids in reverse.values_mut() {
+                    ids.remove(&key.id);
+                }
+                if let Some(record) = record {
+                    let CanonicalTaskFact::ResultSettlement(result) = &record.fact else {
+                        anyhow::bail!("Result write has another canonical family")
+                    };
+                    if result.state != TaskResultSettlementState::Settled {
+                        unsettled.insert(key.id.clone());
+                    }
+                    // An unselected Task has no complete reverse set yet.
+                    if let Some(ids) = reverse.get_mut(&result.task_id) {
+                        ids.insert(key.id.clone());
+                    }
+                }
+            }
+        }
+    }
+    // Reordering/removal can expose one previously unselected terminal row.
+    // Preserve the original qualified namespace and its +1 exhaustive proof.
+    let mut terminal = loader::namespace_ids(
+        tx,
+        scope,
+        TaskFamily::Task,
+        "c.status NOT IN ('queued','running','cancelling')",
+        Some(request.capture.terminal_limit + 1),
+    )?;
+    let exhaustive = terminal.len() <= request.capture.terminal_limit;
+    terminal.truncate(request.capture.terminal_limit);
+    let query = query_relations::observe_tx(tx, scope, &request.query)?;
+    let mut keys = request.capture.required_keys.clone();
+    keys.extend(
+        query
+            .all_selected_task_ids()
+            .map(|id| TaskKey::new(TaskFamily::Task, id)),
+    );
+    keys.extend(active.iter().map(|id| TaskKey::new(TaskFamily::Task, id)));
+    keys.extend(
+        unsettled
+            .iter()
+            .map(|id| TaskKey::new(TaskFamily::ResultSettlement, id)),
+    );
+    keys.extend(terminal.iter().map(|id| TaskKey::new(TaskFamily::Task, id)));
+    let mut available: BTreeMap<_, _> = baseline
+        .resident
+        .selected_install_records()
+        .into_iter()
+        .map(|record| (record.locator.key.clone(), record))
+        .collect();
+    for (key, record) in &replacements {
+        available.remove(key);
+        if let Some(record) = record {
+            available.insert(key.clone(), record.clone());
+        }
+    }
+    let mut selected: BTreeMap<TaskKey, Arc<QualifiedTaskFact>> = BTreeMap::new();
+    let mut observations = BTreeMap::new();
+    let mut dependencies = BTreeMap::new();
+    let mut pending: Vec<_> = keys.iter().cloned().collect();
+    while let Some(key) = pending.pop() {
+        if observations.contains_key(&key) {
+            continue;
+        }
+        let record = match available.remove(&key) {
+            Some(record) => Some(record),
+            None => match publication(tx, scope, &key)? {
+                Some(value) if value.availability == TaskAvailability::Present => {
+                    let stored = stored_on(tx, &scope.agent_id, &key)?
+                        .context("qualified Task body missing")?;
+                    Some(stored.qualified(scope, value.revision)?)
+                }
+                _ => None,
+            },
+        };
+        let Some(record) = record else {
+            let availability = match publication(tx, scope, &key)? {
+                Some(alias) => {
+                    ensure!(
+                        alias.availability != TaskAvailability::Present,
+                        "qualified Task canonical body missing"
+                    );
+                    alias.availability
+                }
+                None => {
+                    ensure!(!known_anywhere(tx, &key)?, "known Task body missing");
+                    TaskAvailability::Absent
+                }
+            };
+            observations.insert(key, availability);
+            continue;
+        };
+        record.validate(scope)?;
+        let mut related = Vec::new();
+        match &record.fact {
+            CanonicalTaskFact::Task(_) => {
+                // Invalid Results also create partial reverse entries for
+                // unselected Tasks. Only a selected baseline Task proves closure.
+                let ids = match reverse
+                    .get(&key.id)
+                    .filter(|_| old.task_metadata.contains_key(&key.id))
+                {
+                    Some(ids) => ids.iter().cloned().collect(),
+                    None => loader::namespace_ids(
+                        tx,
+                        scope,
+                        TaskFamily::ResultSettlement,
+                        &format!("c.task_id='{}'", key.id.replace('\'', "''")),
+                        None,
+                    )?,
+                };
+                related.extend(
+                    ids.into_iter()
+                        .map(|id| TaskKey::new(TaskFamily::ResultSettlement, id)),
+                );
+            }
+            CanonicalTaskFact::ResultSettlement(result) => {
+                let task_key = TaskKey::new(TaskFamily::Task, &result.task_id);
+                // Unchanged dependencies retain their exact qualified locators.
+                // Source authority is still checked in the final metadata phase.
+                let dependency = match old.result_dependencies.get(&key.id) {
+                    Some(dependency)
+                        if !replacements.contains_key(&key)
+                            && !replacements.contains_key(&task_key)
+                            && matches!(
+                                dependency.relation,
+                                TaskResultDependencyRelation::QualifiedCurrent { .. }
+                            ) =>
+                    {
+                        dependency.clone()
+                    }
+                    _ => {
+                        let (relation, _, _) = result_relation::observe_task_predicate_tx(
+                            tx,
+                            scope,
+                            seed.as_deref(),
+                            result,
+                            available
+                                .get(&task_key)
+                                .or_else(|| selected.get(&task_key))
+                                .map(|task| &task.locator),
+                            false,
+                        )?;
+                        TaskResultDependencyObservation {
+                            result: record.locator.clone(),
+                            relation,
+                        }
+                    }
+                };
+                if let TaskResultDependencyRelation::QualifiedCurrent { task } =
+                    &dependency.relation
+                {
+                    related.push(task.key.clone());
+                }
+                dependencies.insert(key.id.clone(), dependency);
+            }
+        }
+        for related in related {
+            if keys.insert(related.clone()) {
+                pending.push(related);
+            }
+        }
+        observations.insert(key.clone(), TaskAvailability::Present);
+        selected.insert(key, record);
+    }
+    let mut coverage = empty_coverage(current_revision(tx, scope)?.unwrap_or(proof.base_revision));
+    coverage.active_complete = true;
+    coverage.unsettled_complete = true;
+    coverage.active_task_ids = active;
+    coverage.unsettled_result_ids = unsettled;
+    coverage.query = query;
+    coverage.required_keys = request.capture.required_keys.clone();
+    coverage.observations = observations;
+    coverage.result_dependencies = dependencies;
+    coverage.terminal = TaskHistoryCoverage {
+        limit: request.capture.terminal_limit,
+        keys: terminal
+            .into_iter()
+            .map(|id| TaskKey::new(TaskFamily::Task, id))
+            .collect(),
+        is_exhaustive: exhaustive,
+    };
+    let records: Vec<_> = selected.into_values().collect();
+    let (input_roots, work_roots) = observe_metadata_tx(tx, scope, &records, &mut coverage)?;
+    finish_companions_tx(
+        tx,
+        proof,
+        request,
+        records,
+        coverage,
+        facts,
+        input_roots,
+        work_roots,
+        budget,
+        inserted,
+        result,
+    )
+}
+
+fn observe_metadata_tx(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    records: &[Arc<QualifiedTaskFact>],
+    coverage: &mut TaskCoverage,
+) -> Result<(BTreeSet<InputEvidenceKey>, BTreeSet<String>)> {
+    let mut input_roots = BTreeSet::new();
+    let mut work_roots = BTreeSet::new();
+    for record in records {
+        match &record.fact {
+            CanonicalTaskFact::Task(task) => {
+                if task
+                    .detail
+                    .as_ref()
+                    .and_then(|detail| detail.get("command_creation_id"))
+                    .is_some()
+                {
+                    task.rejoin_fence().map_err(anyhow::Error::msg)?;
+                }
+                coverage
+                    .task_metadata
+                    .insert(task.id.clone(), TaskMetadata::from_record(task));
+                coverage.task_result_ids.entry(task.id.clone()).or_default();
+                if let Some(id) = &task.work_item_id {
+                    work_roots.insert(id.clone());
+                }
+                if let Some(id) = &task.parent_message_id {
+                    input_roots.insert(InputEvidenceKey::new(InputEvidenceFamily::Message, id));
+                }
+                if let Ok(fence) = task.rejoin_fence() {
+                    crate::runtime_db::command_task_creation::validate_source_tx(
+                        tx,
+                        scope,
+                        &task.id,
+                        fence.generation,
+                        &fence.source,
+                        task.work_item_id.as_deref(),
+                        Some(task),
+                    )?;
+                    if let Some(parent) = fence.source.parent_turn_id() {
+                        input_roots
+                            .insert(InputEvidenceKey::new(InputEvidenceFamily::Turn, parent));
+                    }
+                }
+            }
+            CanonicalTaskFact::ResultSettlement(result) => {
+                // Activation and Message relations can change without rewriting
+                // this Result, so they remain original-transaction observations.
+                crate::runtime_db::command_task_creation::validate_source_tx(
+                    tx,
+                    scope,
+                    &result.task_id,
+                    result.rejoin_generation,
+                    &result.source,
+                    result.work_item_id.as_deref(),
+                    None,
+                )?;
+                let metadata = loader::result_metadata(tx, scope, result)?;
+                coverage
+                    .task_result_ids
+                    .entry(result.task_id.clone())
+                    .or_default()
+                    .insert(result.result_identity.clone());
+                if result.state == TaskResultSettlementState::CallerAdmitted {
+                    let id = result
+                        .activation_id
+                        .as_ref()
+                        .context("admitted Task result has no activation")?;
+                    coverage
+                        .activation_result_ids
+                        .entry(id.clone())
+                        .or_default()
+                        .insert(result.result_identity.clone());
+                }
+                if let Some(id) = &metadata.reply_message_id {
+                    coverage
+                        .reply_result_ids
+                        .entry(id.clone())
+                        .or_default()
+                        .insert(result.result_identity.clone());
+                    input_roots.insert(InputEvidenceKey::new(InputEvidenceFamily::Message, id));
+                }
+                coverage
+                    .result_metadata
+                    .insert(result.result_identity.clone(), metadata);
+                if result.state != TaskResultSettlementState::Settled {
+                    input_roots.insert(InputEvidenceKey::new(
+                        InputEvidenceFamily::Message,
+                        &result.message_id,
+                    ));
+                    if matches!(
+                        coverage.result_dependencies[&result.result_identity].relation,
+                        TaskResultDependencyRelation::QualifiedCurrent { .. }
+                    ) {
+                        if let Some(parent) = result.source.parent_turn_id() {
+                            input_roots
+                                .insert(InputEvidenceKey::new(InputEvidenceFamily::Turn, parent));
+                        }
+                        if let Some(id) = &result.work_item_id {
+                            work_roots.insert(id.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok((input_roots, work_roots))
+}
+
+fn finish_companions_tx(
+    tx: &Transaction<'_>,
+    proof: &TaskWriteProof,
+    request: &TaskDomainLoadRequest,
+    records: Vec<Arc<QualifiedTaskFact>>,
+    mut coverage: TaskCoverage,
+    facts: ContextScopeFacts,
+    input_roots: BTreeSet<InputEvidenceKey>,
+    work_roots: BTreeSet<String>,
+    budget: Option<&crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger>,
+    inserted: Option<&crate::runtime_db::task_stop::TaskStopInsertedObservation<'_, '_>>,
+    result: Option<&crate::runtime_db::task_stop::TaskStopResultObservation<'_, '_>>,
+) -> Result<TaskBootstrapSnapshot> {
+    let scope = proof.scope();
+    let (stop, stop_records) =
+        stop_observation::observe_with_result(tx, scope, &records, inserted, result)?;
+    coverage.stop = stop;
+    coverage.running = running_sources::observe_tx(tx, scope, binding(tx, scope)?.as_deref(), &[])?;
+    coverage.status = status_observation::observe_with_reused_heads_tx(tx, scope, &records, None)?;
+    coverage.recovery_sources = recovery_sources::observe_tx(tx, scope, request, &records)?;
+    if !request.capture.recovery_source_ids.is_empty() {
+        coverage.recovery_at = request.recovery_at;
+    }
+    sync_child_observers_tx(tx, scope, &records)?;
+    let resident = ResidentTaskDomain::bootstrap_with_stops(
+        scope.clone(),
+        coverage.clone(),
+        records,
+        stop_records,
+        request.record_limit,
+        request.byte_limit,
+    )?;
+    let resident = match budget {
+        Some(budget) => resident.with_budget(budget.clone())?,
+        None => resident,
+    };
+    persist_coverage(tx, scope, &coverage)?;
+    Ok(TaskBootstrapSnapshot::Current(Box::new(
+        TaskCurrentSnapshot {
+            facts,
+            resident,
+            input_roots,
+            #[cfg(test)]
+            turnless_parent_turns: BTreeSet::new(),
+            work_roots,
+        },
+    )))
+}

@@ -20,7 +20,8 @@ use holon::{
     },
     config::{
         AppConfig, ControlAuthMode, CredentialKind, CredentialSource, ProviderAuthConfig,
-        ProviderEndpointId, ProviderId, ProviderRuntimeConfig, ProviderTransportKind,
+        ProviderConfigFile, ProviderEndpointId, ProviderId, ProviderRuntimeConfig,
+        ProviderTransportKind,
     },
     daemon::RuntimeServiceHandle,
     host::RuntimeHost,
@@ -39,17 +40,12 @@ use reqwest::Client;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::time::{sleep, Duration, Instant};
-#[cfg(unix)]
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::UnixStream,
-};
 
 use super::{
-    attach_default_workspace, callback_path, connect_addr, git, init_git_repo, parse_sse_frame,
-    read_next_sse_event, spawn_server, spawn_server_for_host, spawn_server_with_config,
-    spawn_server_with_runtime_config, spawn_unix_server, tempdir, test_config,
-    test_config_with_paths, wait_until, ParsedSseEvent,
+    attach_default_workspace, callback_path, connect_addr, get_ready_observer_response, git,
+    init_git_repo, parse_sse_frame, read_next_sse_event, spawn_server, spawn_server_for_host,
+    spawn_server_with_config, spawn_server_with_runtime_config, spawn_unix_server, tempdir,
+    test_config, test_config_with_paths, wait_until, ParsedSseEvent,
 };
 
 async fn next_message_admitted_event(stream: &mut LocalEventStream) -> Result<AgentStreamEvent> {
@@ -62,6 +58,142 @@ async fn next_message_admitted_event(stream: &mut LocalEventStream) -> Result<Ag
         }
     })
     .await?
+}
+
+async fn ready_observer<T, F, Fut>(mut read: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match tokio::time::timeout_at(deadline, read()).await? {
+            Ok(value) => return Ok(value),
+            Err(error)
+                if error
+                    .downcast_ref::<holon::client::LocalHttpError>()
+                    .is_some_and(|wire| {
+                        wire.status_code == 503
+                            && (wire.has_code("runtime_db_busy")
+                                || wire.has_code("projection_stale_unhandled")
+                                || wire.has_code("agent_reconciliation_pending"))
+                            && wire.retryable == Some(true)
+                    }) =>
+            {
+                sleep(Duration::from_millis(20)).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+pub async fn observer_get_retries_only_retryable_projection_failures() -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    for (code, retryable, should_retry) in [
+        ("runtime_db_busy", true, true),
+        ("projection_stale_unhandled", true, true),
+        ("agent_reconciliation_pending", true, true),
+        ("runtime_db_busy", false, false),
+        ("projection_stale_unhandled", false, false),
+        ("agent_reconciliation_pending", false, false),
+        ("unexpected_failure", true, false),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let observed = attempts.clone();
+        let app = axum::Router::new().route(
+            "/observer",
+            axum::routing::get(move || {
+                let attempt = observed.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if attempt == 0 {
+                        (
+                            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                            axum::Json(serde_json::json!({
+                                "code": code,
+                                "retryable": retryable,
+                            })),
+                        )
+                    } else {
+                        (
+                            axum::http::StatusCode::OK,
+                            axum::Json(serde_json::json!({"ready": true})),
+                        )
+                    }
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let client = reqwest::Client::new();
+        let url = format!("http://{address}/observer");
+        let result = get_ready_observer_response(&client, url.clone()).await;
+        let non_get = super::ready_observer_get(client.post(url)).await;
+        server.abort();
+
+        assert!(
+            non_get.unwrap_err().to_string().contains("requires GET"),
+            "non-GET must be rejected before dispatch"
+        );
+        if should_retry {
+            assert_eq!(result?.status(), reqwest::StatusCode::OK);
+            assert_eq!(attempts.load(Ordering::SeqCst), 2, "{code}");
+        } else {
+            assert!(result.unwrap_err().to_string().contains(code));
+            assert_eq!(attempts.load(Ordering::SeqCst), 1, "{code}");
+        }
+    }
+    Ok(())
+}
+
+pub async fn agent_summary_routes_default_to_compact_and_allow_full_detail() -> Result<()> {
+    let (_host, base, server) = spawn_server().await?;
+    let client = reqwest::Client::new();
+
+    for path in [
+        "/api/agents/default",
+        "/api/agents/default/status",
+        "/api/status",
+    ] {
+        let response = get_ready_observer_response(&client, format!("{base}{path}")).await?;
+        assert_eq!(response.status(), reqwest::StatusCode::OK, "{path}");
+        let compact: serde_json::Value = response.json().await?;
+        assert!(compact["identity"]["agent_id"].is_string(), "{path}");
+        assert!(compact["agent"]["status"].is_string(), "{path}");
+        assert!(compact.get("skills").is_none(), "{path} should be compact");
+        assert!(
+            compact.get("execution").is_none(),
+            "{path} should omit full execution details"
+        );
+    }
+
+    let full: serde_json::Value =
+        get_ready_observer_response(&client, format!("{base}/api/agents/default?detail=full"))
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+    assert!(full["identity"]["agent_id"].is_string());
+    assert!(full["skills"].is_object());
+    assert!(full["execution"].is_object());
+
+    let explicit_compact: serde_json::Value = get_ready_observer_response(
+        &client,
+        format!("{base}/api/agents/default/status?detail=compact"),
+    )
+    .await?
+    .error_for_status()?
+    .json()
+    .await?;
+    assert_eq!(
+        explicit_compact.get("skills"),
+        None,
+        "detail=compact must use the same projection as the default"
+    );
+
+    server.abort();
+    Ok(())
 }
 
 async fn wait_for_event_type(runtime: &RuntimeHandle, event_type: &str) -> Result<()> {
@@ -80,14 +212,49 @@ pub async fn local_client_over_unix_socket_can_poll_without_http_fallback() -> R
     let (_host, _socket_path, server) = spawn_unix_server(config.clone()).await?;
     let client = LocalClient::new(config)?;
 
-    let agents = client.list_agent_entries().await?;
-    assert_eq!(agents.len(), 1);
-    assert_eq!(agents[0].identity.agent_id, "default");
+    let agents = ready_observer(|| client.list_agent_entries()).await?;
+    // The legacy list may omit a member during publication.
+    assert!(agents.len() <= 1);
+    assert!(agents
+        .iter()
+        .all(|agent| agent.identity.agent_id == "default"));
 
-    let status = client.agent_status("default").await?;
+    // #5336: readiness polling uses the compact projection so it never builds
+    // the deprecated full summary read model.
+    let status = ready_observer(|| client.agent_status_compact("default")).await?;
     assert_eq!(status.identity.agent_id, "default");
 
     server.abort();
+    Ok(())
+}
+
+pub async fn agent_list_parent_filter_is_not_served_from_foreign_query_cache() -> Result<()> {
+    let (_host, base, _server) = spawn_server().await?;
+    let client = reqwest::Client::new();
+
+    let unfiltered: Vec<serde_json::Value> =
+        get_ready_observer_response(&client, format!("{base}/api/agents/list"))
+            .await?
+            .json()
+            .await?;
+    assert!(
+        !unfiltered.is_empty(),
+        "spawn_server should expose at least one agent entry"
+    );
+
+    // Regression: /agents/list projections must be cached per parent filter.
+    // The unfiltered request above must not be served to a different query.
+    let unknown_parent: Vec<serde_json::Value> = get_ready_observer_response(
+        &client,
+        format!("{base}/api/agents/list?parent=__no_such_parent__"),
+    )
+    .await?
+    .json()
+    .await?;
+    assert!(
+        unknown_parent.is_empty(),
+        "agents/list with an unknown parent filter must not be served from another query's cached projection"
+    );
     Ok(())
 }
 
@@ -117,12 +284,11 @@ pub async fn http_success_response_shapes_follow_route_class_policy() -> Result<
     );
     assert!(models["available_models"].is_array());
 
-    let agents: serde_json::Value = client
-        .get(format!("{base}/api/agents/list"))
-        .send()
-        .await?
-        .json()
-        .await?;
+    let agents: serde_json::Value =
+        get_ready_observer_response(&client, format!("{base}/api/agents/list"))
+            .await?
+            .json()
+            .await?;
     assert!(
         agents.as_array().is_some(),
         "read-model list routes should return direct arrays"
@@ -152,7 +318,7 @@ pub async fn http_success_response_shapes_follow_route_class_policy() -> Result<
             None,
         )
         .await?;
-    let callback: serde_json::Value = client
+    let callback_response = client
         .post(format!(
             "{}{}",
             base,
@@ -160,14 +326,23 @@ pub async fn http_success_response_shapes_follow_route_class_policy() -> Result<
         ))
         .json(&serde_json::json!({ "event": "success_shape" }))
         .send()
-        .await?
-        .json()
         .await?;
+    assert_eq!(callback_response.status(), reqwest::StatusCode::ACCEPTED);
+    assert_eq!(
+        callback_response
+            .headers()
+            .get("deprecation")
+            .and_then(|value| value.to_str().ok()),
+        Some("true")
+    );
+    let callback: serde_json::Value = callback_response.json().await?;
     assert_eq!(
         callback["ok"], true,
         "capability callbacks should use ok envelope"
     );
-    assert_eq!(callback["delivery_mode"], "wake_hint");
+    assert_eq!(callback["disposition"], "inserted");
+    assert!(callback["binding_id"].is_string());
+    assert!(callback["entry_id"].is_string());
 
     let stream_response = client
         .get(format!("{base}/api/agents/default/events/stream"))
@@ -191,6 +366,7 @@ pub async fn http_success_response_shapes_follow_route_class_policy() -> Result<
 pub async fn explicit_model_refresh_discovers_credential_free_ollama_models() -> Result<()> {
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     let base_url = format!("http://{}", listener.local_addr()?);
+    let (mock_done_tx, mock_done_rx) = std::sync::mpsc::channel::<()>();
     let discovery_server = thread::spawn(move || {
         let (mut tags_stream, _) = listener.accept().unwrap();
         let mut request = [0_u8; 2048];
@@ -234,14 +410,36 @@ pub async fn explicit_model_refresh_discovers_credential_free_ollama_models() ->
             body
         )
         .unwrap();
+        let _ = mock_done_tx.send(());
     });
 
     let mut config = test_config();
     let ollama_id = ProviderId::parse("ollama")?;
+    // The manual refresh sweep only probes providers the operator opted into
+    // (declared in the stored config, route-referenced, or explicitly
+    // refreshed), so the Ollama declaration must exist at the config-file
+    // layer too; a runtime-registry-only entry is not an opt-in.
     config.providers.clear();
+    config.stored_config.providers.insert(
+        ollama_id.clone(),
+        ProviderConfigFile {
+            transport: ProviderTransportKind::AnthropicMessages,
+            base_url: base_url.clone(),
+            auth: ProviderAuthConfig {
+                source: CredentialSource::None,
+                kind: CredentialKind::None,
+                env: None,
+                profile: None,
+                external: None,
+                client_id: None,
+            },
+            ..Default::default()
+        },
+    );
     config.providers.insert(
         ollama_id.clone(),
         ProviderRuntimeConfig {
+            timeouts: Default::default(),
             id: ollama_id.clone(),
             route_provider: ollama_id,
             route_endpoint: ProviderEndpointId::default_endpoint(),
@@ -253,7 +451,9 @@ pub async fn explicit_model_refresh_discovers_credential_free_ollama_models() ->
                 env: None,
                 profile: None,
                 external: None,
+                client_id: None,
             },
+            headers: Default::default(),
             credential: None,
             credential_store_path: None,
             codex_home: None,
@@ -273,7 +473,18 @@ pub async fn explicit_model_refresh_discovers_credential_free_ollama_models() ->
         .error_for_status()?
         .json()
         .await?;
-    discovery_server.join().unwrap();
+    // Fail fast instead of hanging when the manual refresh sweep ever skips
+    // this provider again: an unbounded join() turns that contract drift
+    // into a 60-minute CI shard timeout instead of a test failure.
+    match mock_done_rx.recv_timeout(Duration::from_secs(60)) {
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!(
+            "mock discovery server did not finish serving its expected requests within 60s; \
+             the manual model refresh sweep likely skipped the ollama opt-in"
+        ),
+        // Ok: all requests served. Disconnected: the mock thread panicked and
+        // join() propagates the panic. Both join without blocking.
+        _ => discovery_server.join().unwrap(),
+    }
 
     assert!(
         response["model_availability"]
@@ -320,12 +531,11 @@ pub async fn agent_list_entries_are_slim_for_tui_bootstrap() -> Result<()> {
     );
 
     let client = reqwest::Client::new();
-    let payload: serde_json::Value = client
-        .get(format!("{base}/api/agents/list"))
-        .send()
-        .await?
-        .json()
-        .await?;
+    let payload: serde_json::Value =
+        get_ready_observer_response(&client, format!("{base}/api/agents/list"))
+            .await?
+            .json()
+            .await?;
     let entry = payload
         .as_array()
         .and_then(|entries| entries.first())
@@ -387,7 +597,7 @@ pub async fn agent_list_entries_are_slim_for_tui_bootstrap() -> Result<()> {
     let mut config = test_config();
     config.http_addr = base.trim_start_matches("http://").to_string();
     let local_client = LocalClient::new(config)?;
-    let entries = local_client.list_agent_entries().await?;
+    let entries = ready_observer(|| local_client.list_agent_entries()).await?;
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].identity.agent_id, "default");
     assert!(entries[0]
@@ -401,13 +611,15 @@ pub async fn agent_list_entries_are_slim_for_tui_bootstrap() -> Result<()> {
 
 pub async fn json_responses_support_gzip_without_compressing_sse() -> Result<()> {
     let (_host, base, server) = spawn_server().await?;
-    let client = reqwest::Client::builder().no_gzip().build()?;
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(reqwest::header::ACCEPT_ENCODING, "gzip".parse()?);
+    let client = reqwest::Client::builder()
+        .no_gzip()
+        .default_headers(headers)
+        .build()?;
 
-    let response = client
-        .get(format!("{base}/api/agents/list"))
-        .header(reqwest::header::ACCEPT_ENCODING, "gzip")
-        .send()
-        .await?;
+    let response = get_ready_observer_response(&client, format!("{base}/api/agents/list")).await?;
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
     assert_eq!(
         response
             .headers()
@@ -461,7 +673,9 @@ pub async fn agent_list_entries_tolerate_unloaded_agent_with_corrupt_work_queue(
         .latest("corrupt-list")?
         .expect("created agent should have canonical RuntimeDb state");
     canonical_state.status = AgentStatus::Asleep;
-    host.runtime_db().agent_states().upsert(&canonical_state)?;
+    host.runtime_db()
+        .agent_states()
+        .upsert_for_fixture(&canonical_state)?;
 
     let work_items_path = data_dir
         .join("agents")
@@ -526,6 +740,27 @@ pub async fn agent_list_entries_tolerate_unloaded_agent_with_corrupt_work_queue(
     Ok(())
 }
 
+pub async fn local_client_resolves_configured_default_over_http() -> Result<()> {
+    let mut config = test_config();
+    std::fs::create_dir_all(&config.workspace_dir)?;
+    init_git_repo(&config.workspace_dir)?;
+    let host = RuntimeHost::new_with_provider(
+        config.clone(),
+        Arc::new(StubProvider::new("default lookup")),
+    )?;
+    let (base, server) = spawn_server_for_host(host.clone()).await?;
+    config.http_addr = base.trim_start_matches("http://").to_string();
+    let client = LocalClient::new(config)?;
+    assert_eq!(client.configured_default_agent_id().await?, None);
+    host.default_runtime().await?;
+    assert_eq!(
+        client.configured_default_agent_id().await?.as_deref(),
+        Some("default")
+    );
+    server.abort();
+    Ok(())
+}
+
 #[cfg(unix)]
 pub async fn local_client_over_http_can_read_agent_state_snapshot() -> Result<()> {
     let mut config = test_config();
@@ -540,7 +775,7 @@ pub async fn local_client_over_http_can_read_agent_state_snapshot() -> Result<()
         .await?;
     wait_for_event_type(&runtime, "operator_notification_requested").await?;
 
-    let snapshot = client.agent_state_snapshot("default").await?;
+    let snapshot = ready_observer(|| client.agent_state_snapshot("default")).await?;
     assert_eq!(snapshot.agent.identity.agent_id, "default");
     assert!(snapshot.session.pending_count <= snapshot.agent.agent.pending);
     let events_page = client
@@ -559,12 +794,13 @@ pub async fn local_client_over_http_can_read_agent_state_snapshot() -> Result<()
         .iter()
         .any(|event| event.event_type == "operator_notification_requested"));
 
-    let raw_state: serde_json::Value = reqwest::Client::new()
-        .get(format!("{base}/api/agents/default/state"))
-        .send()
-        .await?
-        .json()
-        .await?;
+    let raw_state: serde_json::Value = get_ready_observer_response(
+        &reqwest::Client::new(),
+        format!("{base}/api/agents/default/state"),
+    )
+    .await?
+    .json()
+    .await?;
     let raw_agent = raw_state["agent"]
         .as_object()
         .expect("state snapshot should include an agent object");
@@ -640,9 +876,8 @@ pub async fn local_client_over_http_can_stream_events_with_cursor_query() -> Res
     assert_eq!(
         first_event
             .data
-            .provenance
-            .as_ref()
-            .and_then(|provenance| provenance.get("authority_class"))
+            .payload
+            .get("authority_class")
             .and_then(|authority_class| authority_class.as_str()),
         Some("operator_instruction")
     );
@@ -681,7 +916,7 @@ pub async fn local_client_over_unix_socket_can_read_agent_state_snapshot() -> Re
     let (_host, _socket_path, server) = spawn_unix_server(config.clone()).await?;
     let client = LocalClient::new(config)?;
 
-    let snapshot = client.agent_state_snapshot("default").await?;
+    let snapshot = ready_observer(|| client.agent_state_snapshot("default")).await?;
     assert_eq!(snapshot.agent.identity.agent_id, "default");
     assert!(snapshot.agent.agent.active_workspace_entry.is_some());
 

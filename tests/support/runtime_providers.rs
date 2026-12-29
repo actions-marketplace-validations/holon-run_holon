@@ -49,11 +49,13 @@ impl AgentProvider for ToolUsingProvider {
         if *calls == 1 {
             assert!(!request.tools.is_empty());
             return Ok(ProviderTurnResponse {
+                normalized_token_usage: None,
                 blocks: vec![ModelBlock::ToolUse {
                     id: "tool-1".into(),
                     name: "GetAgent".into(),
                     input: json!({}),
                     kind: holon::provider::ModelToolCallKind::Function,
+                    provider_data: None,
                 }],
                 stop_reason: None,
                 input_tokens: 100,
@@ -67,6 +69,7 @@ impl AgentProvider for ToolUsingProvider {
 
         assert!(preserves_prior_tool_context(&request));
         Ok(ProviderTurnResponse {
+            normalized_token_usage: None,
             blocks: vec![ModelBlock::Text {
                 text: "tool loop complete".into(),
             }],
@@ -103,6 +106,7 @@ impl AgentProvider for FileEditingProvider {
             assert!(request.tools.iter().any(|tool| tool.name == "ApplyPatch"));
             assert!(request.tools.iter().any(|tool| tool.name == "ExecCommand"));
             return Ok(ProviderTurnResponse {
+                normalized_token_usage: None,
                 blocks: vec![
                     ModelBlock::ToolUse {
                         id: "patch-1".into(),
@@ -111,6 +115,7 @@ impl AgentProvider for FileEditingProvider {
                             "patch": "--- /dev/null\n+++ b/notes/result.txt\n@@ -0,0 +1,1 @@\n+hello from holon\n"
                         }),
                         kind: holon::provider::ModelToolCallKind::Function,
+                        provider_data: None,
                     },
                     ModelBlock::ToolUse {
                         id: "read-1".into(),
@@ -120,6 +125,7 @@ impl AgentProvider for FileEditingProvider {
                             "workdir": "."
                         }),
                         kind: holon::provider::ModelToolCallKind::Function,
+                        provider_data: None,
                     },
                 ],
                 stop_reason: None,
@@ -134,6 +140,7 @@ impl AgentProvider for FileEditingProvider {
 
         assert!(preserves_prior_tool_context(&request));
         Ok(ProviderTurnResponse {
+            normalized_token_usage: None,
             blocks: vec![ModelBlock::Text {
                 text: "file tools complete".into(),
             }],
@@ -172,6 +179,7 @@ impl AgentProvider for TerminalResultBriefProvider {
                 assert!(request.tools.iter().any(|tool| tool.name == "ApplyPatch"));
                 assert!(request.tools.iter().any(|tool| tool.name == "ExecCommand"));
                 Ok(ProviderTurnResponse {
+                    normalized_token_usage: None,
                     blocks: vec![
                         ModelBlock::Text {
                             text: "Let me create a summary document of what was changed.".into(),
@@ -183,6 +191,7 @@ impl AgentProvider for TerminalResultBriefProvider {
                                 "patch": "--- /dev/null\n+++ b/notes/result.txt\n@@ -0,0 +1,1 @@\n+hello from holon\n"
                             }),
                             kind: holon::provider::ModelToolCallKind::Function,
+                            provider_data: None,
                         },
                         ModelBlock::ToolUse {
                             id: "verify-1".into(),
@@ -192,6 +201,7 @@ impl AgentProvider for TerminalResultBriefProvider {
                                 "login": false
                             }),
                             kind: holon::provider::ModelToolCallKind::Function,
+                            provider_data: None,
                         },
                     ],
                     stop_reason: None,
@@ -204,6 +214,7 @@ impl AgentProvider for TerminalResultBriefProvider {
                 })
             }
             2 => Ok(ProviderTurnResponse {
+                normalized_token_usage: None,
                 blocks: vec![
                     ModelBlock::Text {
                         text: "Verification is complete. I'll package the final answer now.".into(),
@@ -221,6 +232,7 @@ impl AgentProvider for TerminalResultBriefProvider {
                             "reason": "sleep requested"
                         }),
                         kind: holon::provider::ModelToolCallKind::Function,
+                        provider_data: None,
                     },
                 ],
                 stop_reason: None,
@@ -237,6 +249,7 @@ impl AgentProvider for TerminalResultBriefProvider {
                     "terminal delivery round should have no tools"
                 );
                 Ok(ProviderTurnResponse {
+                    normalized_token_usage: None,
                     blocks: vec![ModelBlock::Text {
                         text: "What changed: notes/result.txt\nWhy: to address the requested task: write and verify a file.\nVerification: successful verification command completed with exit status 0.".into()
                     }],
@@ -276,6 +289,7 @@ impl AgentProvider for SleepOnlyCompletionAfterTextProvider {
             1 => {
                 assert!(request.tools.iter().any(|tool| tool.name == "ApplyPatch"));
                 Ok(ProviderTurnResponse {
+                    normalized_token_usage: None,
                     blocks: vec![
                         ModelBlock::Text {
                             text: "Updated notes/result.txt and verified the requested change."
@@ -288,6 +302,7 @@ impl AgentProvider for SleepOnlyCompletionAfterTextProvider {
                                 "patch": "--- /dev/null\n+++ b/notes/result.txt\n@@ -0,0 +1,1 @@\n+hello from holon\n"
                             }),
                             kind: holon::provider::ModelToolCallKind::Function,
+                            provider_data: None,
                         },
                     ],
                     stop_reason: None,
@@ -300,6 +315,7 @@ impl AgentProvider for SleepOnlyCompletionAfterTextProvider {
                 })
             }
             2 => Ok(ProviderTurnResponse {
+                normalized_token_usage: None,
                 blocks: vec![ModelBlock::ToolUse {
                     id: "sleep-1".into(),
                     name: "Sleep".into(),
@@ -307,6 +323,7 @@ impl AgentProvider for SleepOnlyCompletionAfterTextProvider {
                         "reason": "delivery complete"
                     }),
                     kind: holon::provider::ModelToolCallKind::Function,
+                    provider_data: None,
                 }],
                 stop_reason: None,
                 input_tokens: 100,
@@ -342,6 +359,7 @@ impl AgentProvider for ShellProvider {
         if *calls == 1 {
             assert!(request.tools.iter().any(|tool| tool.name == "ExecCommand"));
             return Ok(ProviderTurnResponse {
+                normalized_token_usage: None,
                 blocks: vec![ModelBlock::ToolUse {
                     id: "exec-1".into(),
                     name: "ExecCommand".into(),
@@ -349,6 +367,7 @@ impl AgentProvider for ShellProvider {
                         "cmd": "printf shell_ok"
                     }),
                     kind: holon::provider::ModelToolCallKind::Function,
+                    provider_data: None,
                 }],
                 stop_reason: None,
                 input_tokens: 100,
@@ -376,6 +395,7 @@ impl AgentProvider for ShellProvider {
             .unwrap_or_default();
         assert!(tool_result_text.contains("shell_ok"));
         Ok(ProviderTurnResponse {
+            normalized_token_usage: None,
             blocks: vec![ModelBlock::Text {
                 text: "shell tools complete".into(),
             }],
@@ -413,6 +433,7 @@ impl AgentProvider for TruncatedShellReinjectionProvider {
         if *calls == 1 {
             assert!(request.tools.iter().any(|tool| tool.name == "ExecCommand"));
             return Ok(ProviderTurnResponse {
+                normalized_token_usage: None,
                 blocks: vec![ModelBlock::ToolUse {
                     id: "exec-truncated-1".into(),
                     name: "ExecCommand".into(),
@@ -422,6 +443,7 @@ impl AgentProvider for TruncatedShellReinjectionProvider {
                         "max_output_tokens": 32
                     }),
                     kind: holon::provider::ModelToolCallKind::Function,
+                    provider_data: None,
                 }],
                 stop_reason: None,
                 input_tokens: 100,
@@ -448,21 +470,30 @@ impl AgentProvider for TruncatedShellReinjectionProvider {
             })
             .unwrap_or_default();
         assert!(
-            tool_result_text.contains("Output truncated; stream previews are contiguous prefixes.")
+            tool_result_text.contains("Output truncated (stdout:"),
+            "expected truncation header, got: {tool_result_text}"
         );
-        let stdout = tool_result_text
-            .split_once("stdout: (Unicode scalar range [0, ")
-            .expect("stdout range should be rendered")
+        let head_after = tool_result_text
+            .split_once("stdout head (line 1 of 1, partial line chars 0..")
+            .expect("stdout partial-line head range should be rendered")
             .1;
-        let (shown_chars, stdout) = stdout.split_once("))\n").expect("stdout range end");
+        let (shown_chars, head_rest) = head_after
+            .split_once(" of ")
+            .expect("stdout head char count");
         let shown_chars: usize = shown_chars.parse()?;
         assert!(shown_chars > 0);
         assert!(shown_chars < self.payload.chars().count());
+        let (_, head_body) = head_rest.split_once("):\n").expect("head header end");
         let expected_prefix: String = self.payload.chars().take(shown_chars).collect();
-        assert!(stdout.starts_with(&expected_prefix));
-        assert!(!tool_result_text.contains("SHELL_OUTPUT_END"));
+        assert!(head_body.starts_with(&expected_prefix));
+        assert!(
+            tool_result_text.contains("stdout tail (line 1 of 1, partial line chars "),
+            "expected tail segment for truncated single-line output: {tool_result_text}"
+        );
+        assert!(tool_result_text.contains("SHELL_OUTPUT_END"));
         assert!(!tool_result_text.contains(&self.payload));
         Ok(ProviderTurnResponse {
+            normalized_token_usage: None,
             blocks: vec![ModelBlock::Text {
                 text: "truncated shell reinjection observed".into(),
             }],
@@ -497,6 +528,7 @@ impl AgentProvider for LongShellProvider {
         *calls += 1;
         if *calls == 1 {
             return Ok(ProviderTurnResponse {
+                normalized_token_usage: None,
                 blocks: vec![ModelBlock::ToolUse {
                     id: "exec-long-1".into(),
                     name: "ExecCommand".into(),
@@ -505,6 +537,7 @@ impl AgentProvider for LongShellProvider {
                         "yield_time_ms": 50
                     }),
                     kind: holon::provider::ModelToolCallKind::Function,
+                    provider_data: None,
                 }],
                 stop_reason: None,
                 input_tokens: 100,
@@ -534,6 +567,7 @@ impl AgentProvider for LongShellProvider {
         assert!(tool_result_text.contains("Task:"));
         assert!(tool_result_text.contains("Initial output:"));
         Ok(ProviderTurnResponse {
+            normalized_token_usage: None,
             blocks: vec![ModelBlock::Text {
                 text: "auto promotion observed".into(),
             }],
@@ -572,6 +606,7 @@ impl AgentProvider for DelegatedBoundaryProvider {
         }
 
         Ok(ProviderTurnResponse {
+            normalized_token_usage: None,
             blocks: vec![ModelBlock::Text { text: text.into() }],
             stop_reason: None,
             input_tokens: 100,
@@ -633,6 +668,7 @@ impl AgentProvider for WakeHintProvider {
                 .expect("wake hint provider semaphore should remain open")
                 .forget();
             Ok(ProviderTurnResponse {
+                normalized_token_usage: None,
                 blocks: vec![
                     ModelBlock::Text {
                         text: "waiting for wake hint".into(),
@@ -642,9 +678,11 @@ impl AgentProvider for WakeHintProvider {
                         name: "WaitFor".into(),
                         input: json!({
                             "reason": "waiting for external wake hint",
+                            "delivery": "silent",
                             "wake": "external"
                         }),
                         kind: holon::provider::ModelToolCallKind::Function,
+                        provider_data: None,
                     },
                 ],
                 stop_reason: None,
@@ -657,6 +695,7 @@ impl AgentProvider for WakeHintProvider {
             })
         } else {
             Ok(ProviderTurnResponse {
+                normalized_token_usage: None,
                 blocks: vec![ModelBlock::Text {
                     text: "wake follow-up complete".into(),
                 }],
@@ -678,6 +717,7 @@ pub struct RecordingPromptProvider {
     requests: Mutex<Vec<CapturedTurnRequest>>,
     replies: Vec<String>,
     first_delay: Option<Duration>,
+    first_gate: Option<Arc<Semaphore>>,
 }
 
 impl RecordingPromptProvider {
@@ -687,11 +727,17 @@ impl RecordingPromptProvider {
             requests: Mutex::new(Vec::new()),
             replies: replies.iter().map(|reply| (*reply).to_string()).collect(),
             first_delay: None,
+            first_gate: None,
         }
     }
 
     pub fn with_first_delay(mut self, delay: Duration) -> Self {
         self.first_delay = Some(delay);
+        self
+    }
+
+    pub fn with_first_gate(mut self, gate: Arc<Semaphore>) -> Self {
+        self.first_gate = Some(gate);
         self
     }
 
@@ -719,6 +765,9 @@ impl AgentProvider for RecordingPromptProvider {
         });
 
         if call_index == 0 {
+            if let Some(gate) = &self.first_gate {
+                gate.acquire().await?.forget();
+            }
             if let Some(delay) = self.first_delay {
                 sleep(delay).await;
             }
@@ -732,6 +781,7 @@ impl AgentProvider for RecordingPromptProvider {
             .unwrap_or_else(|| "recorded turn".into());
 
         Ok(ProviderTurnResponse {
+            normalized_token_usage: None,
             blocks: vec![ModelBlock::Text { text: reply }],
             stop_reason: None,
             input_tokens: 100,
@@ -764,6 +814,7 @@ impl AgentProvider for ToolErrorProvider {
         *calls += 1;
         if *calls == 1 {
             return Ok(ProviderTurnResponse {
+                normalized_token_usage: None,
                 blocks: vec![
                     ModelBlock::ToolUse {
                         id: "bad-exec".into(),
@@ -772,12 +823,14 @@ impl AgentProvider for ToolErrorProvider {
                             "yield_time_ms": 10
                         }),
                         kind: holon::provider::ModelToolCallKind::Function,
+                        provider_data: None,
                     },
                     ModelBlock::ToolUse {
                         id: "bad-tool".into(),
                         name: "DefinitelyNotATool".into(),
                         input: json!({}),
                         kind: holon::provider::ModelToolCallKind::Function,
+                        provider_data: None,
                     },
                     ModelBlock::ToolUse {
                         id: "retired-read".into(),
@@ -786,6 +839,7 @@ impl AgentProvider for ToolErrorProvider {
                             "file_path": "notes/result.txt"
                         }),
                         kind: holon::provider::ModelToolCallKind::Function,
+                        provider_data: None,
                     },
                 ],
                 stop_reason: None,
@@ -828,6 +882,7 @@ impl AgentProvider for ToolErrorProvider {
             .contains("tool Read was not exposed in this round")));
 
         Ok(ProviderTurnResponse {
+            normalized_token_usage: None,
             blocks: vec![ModelBlock::Text {
                 text: "tool failures handled".into(),
             }],
@@ -905,11 +960,12 @@ impl AgentProvider for UseWorkspaceProvider {
         let mut calls = self.calls.lock().await;
         *calls += 1;
         if *calls == 1 {
-            assert!(request
+            assert!(!request
                 .tools
                 .iter()
                 .any(|tool| tool.name == "CreateWorktree"));
             return Ok(ProviderTurnResponse {
+                normalized_token_usage: None,
                 blocks: vec![ModelBlock::ToolUse {
                     id: "workspace-1".into(),
                     name: "CreateWorktree".into(),
@@ -919,6 +975,7 @@ impl AgentProvider for UseWorkspaceProvider {
                         "base_ref": self.base_ref
                     }),
                     kind: holon::provider::ModelToolCallKind::Function,
+                    provider_data: None,
                 }],
                 stop_reason: None,
                 input_tokens: 100,
@@ -948,6 +1005,7 @@ impl AgentProvider for UseWorkspaceProvider {
         assert!(tool_result_text.contains("\"base_ref_applied\":true"));
         assert!(tool_result_text.contains("\"activated\":true"));
         Ok(ProviderTurnResponse {
+            normalized_token_usage: None,
             blocks: vec![ModelBlock::Text {
                 text: "entered worktree successfully".into(),
             }],
@@ -996,11 +1054,12 @@ impl AgentProvider for WorktreeLifecycleProvider {
 
         match *calls {
             1 => {
-                assert!(request
+                assert!(!request
                     .tools
                     .iter()
                     .any(|tool| tool.name == "CreateWorktree"));
                 Ok(ProviderTurnResponse {
+                    normalized_token_usage: None,
                     blocks: vec![ModelBlock::ToolUse {
                         id: "use-1".into(),
                         name: "CreateWorktree".into(),
@@ -1010,6 +1069,7 @@ impl AgentProvider for WorktreeLifecycleProvider {
                             "base_ref": self.base_ref
                         }),
                         kind: holon::provider::ModelToolCallKind::Function,
+                        provider_data: None,
                     }],
                     stop_reason: None,
                     input_tokens: 100,
@@ -1021,6 +1081,7 @@ impl AgentProvider for WorktreeLifecycleProvider {
                 })
             }
             2 => Ok(ProviderTurnResponse {
+                normalized_token_usage: None,
                 blocks: vec![ModelBlock::Text {
                     text: "entered worktree".into(),
                 }],
@@ -1033,11 +1094,12 @@ impl AgentProvider for WorktreeLifecycleProvider {
                 request_diagnostics: None,
             }),
             3 => {
-                assert!(request
+                assert!(!request
                     .tools
                     .iter()
                     .any(|tool| tool.name == "SwitchWorkspace"));
                 Ok(ProviderTurnResponse {
+                    normalized_token_usage: None,
                     blocks: vec![ModelBlock::ToolUse {
                         id: "use-home-1".into(),
                         name: "SwitchWorkspace".into(),
@@ -1045,6 +1107,7 @@ impl AgentProvider for WorktreeLifecycleProvider {
                             "workspace_id": "agent_home"
                         }),
                         kind: holon::provider::ModelToolCallKind::Function,
+                        provider_data: None,
                     }],
                     stop_reason: None,
                     input_tokens: 100,
@@ -1069,6 +1132,7 @@ impl AgentProvider for WorktreeLifecycleProvider {
                     .iter()
                     .any(|result| result.content.contains(&self.expected_exit_result)));
                 Ok(ProviderTurnResponse {
+                    normalized_token_usage: None,
                     blocks: vec![ModelBlock::Text {
                         text: "exited worktree".into(),
                     }],
@@ -1082,6 +1146,7 @@ impl AgentProvider for WorktreeLifecycleProvider {
                 })
             }
             _ => Ok(ProviderTurnResponse {
+                normalized_token_usage: None,
                 blocks: vec![ModelBlock::Text {
                     text: "done".into(),
                 }],
@@ -1124,6 +1189,7 @@ impl AgentProvider for WorktreeCapturingProvider {
             .await
             .push(request.prompt_frame.system_prompt.clone());
         Ok(ProviderTurnResponse {
+            normalized_token_usage: None,
             blocks: vec![ModelBlock::Text {
                 text: self.reply.clone(),
             }],
@@ -1146,6 +1212,7 @@ impl AgentProvider for DelayedTextProvider {
     async fn complete_turn(&self, _request: ProviderTurnRequest) -> Result<ProviderTurnResponse> {
         sleep(Duration::from_millis(250)).await;
         Ok(ProviderTurnResponse {
+            normalized_token_usage: None,
             blocks: vec![ModelBlock::Text {
                 text: "Made changes in worktree".into(),
             }],

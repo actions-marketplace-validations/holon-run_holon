@@ -1,6 +1,38 @@
 [
   {
     "method": "delete",
+    "path": "/api/agents/{agent_id}/turns/{turn_id}/content",
+    "handler": "delete_turn_content",
+    "operation_id": "agentTurnContentDelete",
+    "tag": "agents",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      },
+      {
+        "name": "turn_id",
+        "location": "path",
+        "required": true
+      },
+      {
+        "name": "expected_revision",
+        "location": "query",
+        "required": false
+      }
+    ],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "delete",
     "path": "/api/control/agents/{agent_id}",
     "handler": "delete_agent",
     "operation_id": "deleteAgent",
@@ -23,9 +55,117 @@
   },
   {
     "method": "delete",
+    "path": "/api/control/agents/{agent_id}/connectors/{connector_id}/binding",
+    "handler": "binding_remove",
+    "operation_id": "removeAgentConnectorBinding",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      },
+      {
+        "name": "connector_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": "ConnectorBindingRemoveRequest",
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "delete",
+    "path": "/api/control/agents/{agent_id}/inbox/subscriptions/{binding_id}",
+    "handler": "subscriptions_remove",
+    "operation_id": "removeInboxSubscription",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      },
+      {
+        "name": "binding_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "delete",
+    "path": "/api/control/connector-packages/{source}/{id}/{version}",
+    "handler": "uninstall",
+    "operation_id": "uninstallConnectorPackage",
+    "tag": "control",
+    "parameters": [],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "delete",
+    "path": "/api/control/connectors/{connector_id}",
+    "handler": "definition_remove",
+    "operation_id": "deleteConnector",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "connector_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "delete",
     "path": "/api/control/runtime/credentials/{profile}",
     "handler": "delete_credential",
     "operation_id": "deleteRuntimeCredential",
+    "tag": "runtime",
+    "parameters": [],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "delete",
+    "path": "/api/control/runtime/decision/local-onnx/preset/{preset}",
+    "handler": "runtime_decision_local_onnx_preset_cancel",
+    "operation_id": "runtimeDecisionLocalOnnxPresetCancel",
     "tag": "runtime",
     "parameters": [],
     "request_schema": null,
@@ -55,11 +195,48 @@
   },
   {
     "method": "get",
+    "path": "/api/agents/brief-read-states",
+    "handler": "brief_read_states",
+    "operation_id": "briefReadStates",
+    "tag": "agents",
+    "parameters": [],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
     "path": "/api/agents/list",
     "handler": "list_agent_entries",
     "operation_id": "listAgents",
     "tag": "agents",
-    "parameters": [],
+    "parameters": [
+      {
+        "name": "all",
+        "location": "query",
+        "required": false
+      },
+      {
+        "name": "lineage_parent",
+        "location": "query",
+        "required": false
+      },
+      {
+        "name": "parent",
+        "location": "query",
+        "required": false
+      },
+      {
+        "name": "supervisor_id",
+        "location": "query",
+        "required": false
+      }
+    ],
     "request_schema": null,
     "request_strict": null,
     "response_content_types": [
@@ -90,6 +267,82 @@
     "path": "/api/agents/{agent_id}",
     "handler": "get_agent",
     "operation_id": "getAgent",
+    "tag": "agents",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      },
+      {
+        "name": "detail",
+        "location": "query",
+        "required": false
+      }
+    ],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
+    "path": "/api/agents/{agent_id}/avatar",
+    "handler": "get",
+    "operation_id": "agentAvatar",
+    "tag": "agents",
+    "parameters": [
+      {
+        "name": "If-None-Match",
+        "location": "header",
+        "required": false
+      },
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      },
+      {
+        "name": "expression",
+        "location": "query",
+        "required": false
+      },
+      {
+        "name": "format",
+        "location": "query",
+        "required": false
+      },
+      {
+        "name": "size",
+        "location": "query",
+        "required": false
+      },
+      {
+        "name": "version",
+        "location": "query",
+        "required": false
+      }
+    ],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json",
+      "image/png",
+      "image/svg+xml"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
+    "path": "/api/agents/{agent_id}/brief-read-state",
+    "handler": "brief_read_state",
+    "operation_id": "briefReadState",
     "tag": "agents",
     "parameters": [
       {
@@ -151,6 +404,86 @@
     "request_strict": null,
     "response_content_types": [
       "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
+    "path": "/api/agents/{agent_id}/conversation",
+    "handler": "summary",
+    "operation_id": "agentConversation",
+    "tag": "agents",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      },
+      {
+        "name": "after",
+        "location": "query",
+        "required": false
+      },
+      {
+        "name": "before",
+        "location": "query",
+        "required": false
+      },
+      {
+        "name": "limit",
+        "location": "query",
+        "required": false
+      }
+    ],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
+    "path": "/api/agents/{agent_id}/conversation/stream",
+    "handler": "stream",
+    "operation_id": "agentConversationStream",
+    "tag": "agents",
+    "parameters": [
+      {
+        "name": "Last-Event-ID",
+        "location": "header",
+        "required": false
+      },
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      },
+      {
+        "name": "activity_limit",
+        "location": "query",
+        "required": false
+      },
+      {
+        "name": "after",
+        "location": "query",
+        "required": false
+      },
+      {
+        "name": "limit",
+        "location": "query",
+        "required": false
+      }
+    ],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json",
+      "text/event-stream"
     ],
     "security": [
       "BearerAuth"
@@ -230,6 +563,28 @@
   },
   {
     "method": "get",
+    "path": "/api/agents/{agent_id}/model",
+    "handler": "agent_model",
+    "operation_id": "agentModel",
+    "tag": "agents",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
     "path": "/api/agents/{agent_id}/projection-snapshot",
     "handler": "agent_projection_snapshot",
     "operation_id": "agentProjectionSnapshot",
@@ -237,6 +592,55 @@
     "parameters": [
       {
         "name": "agent_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
+    "path": "/api/agents/{agent_id}/queue/messages",
+    "handler": "list",
+    "operation_id": "agentQueueMessages",
+    "tag": "agents",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
+    "path": "/api/agents/{agent_id}/queue/messages/{message_id}",
+    "handler": "inspect",
+    "operation_id": "agentQueueMessageInspect",
+    "tag": "agents",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      },
+      {
+        "name": "message_id",
         "location": "path",
         "required": true
       }
@@ -332,6 +736,48 @@
         "name": "agent_id",
         "location": "path",
         "required": true
+      },
+      {
+        "name": "detail",
+        "location": "query",
+        "required": false
+      }
+    ],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
+    "path": "/api/agents/{agent_id}/subagents",
+    "handler": "subagents",
+    "operation_id": "listSubagents",
+    "tag": "agents",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      },
+      {
+        "name": "cursor",
+        "location": "query",
+        "required": false
+      },
+      {
+        "name": "filter",
+        "location": "query",
+        "required": false
+      },
+      {
+        "name": "limit",
+        "location": "query",
+        "required": false
       }
     ],
     "request_schema": null,
@@ -354,6 +800,16 @@
         "name": "agent_id",
         "location": "path",
         "required": true
+      },
+      {
+        "name": "limit",
+        "location": "query",
+        "required": false
+      },
+      {
+        "name": "status",
+        "location": "query",
+        "required": false
       }
     ],
     "request_schema": null,
@@ -430,6 +886,16 @@
         "name": "agent_id",
         "location": "path",
         "required": true
+      },
+      {
+        "name": "limit",
+        "location": "query",
+        "required": false
+      },
+      {
+        "name": "status",
+        "location": "query",
+        "required": false
       }
     ],
     "request_schema": null,
@@ -573,6 +1039,70 @@
   },
   {
     "method": "get",
+    "path": "/api/agents/{agent_id}/turns/{turn_id}/activities",
+    "handler": "activities",
+    "operation_id": "agentConversationActivities",
+    "tag": "agents",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      },
+      {
+        "name": "turn_id",
+        "location": "path",
+        "required": true
+      },
+      {
+        "name": "before",
+        "location": "query",
+        "required": false
+      },
+      {
+        "name": "limit",
+        "location": "query",
+        "required": false
+      }
+    ],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
+    "path": "/api/agents/{agent_id}/turns/{turn_id}/deletion-preview",
+    "handler": "turn_deletion_preview",
+    "operation_id": "agentTurnDeletionPreview",
+    "tag": "agents",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      },
+      {
+        "name": "turn_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
     "path": "/api/agents/{agent_id}/work-items",
     "handler": "work_items",
     "operation_id": "agentWorkItems",
@@ -582,6 +1112,16 @@
         "name": "agent_id",
         "location": "path",
         "required": true
+      },
+      {
+        "name": "limit",
+        "location": "query",
+        "required": false
+      },
+      {
+        "name": "status",
+        "location": "query",
+        "required": false
       }
     ],
     "request_schema": null,
@@ -644,6 +1184,22 @@
   },
   {
     "method": "get",
+    "path": "/api/control/runtime/readiness",
+    "handler": "runtime_readiness",
+    "operation_id": "runtimeReadiness",
+    "tag": "runtime",
+    "parameters": [],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
     "path": "/api/auth/method",
     "handler": "auth_method",
     "operation_id": "authMethod",
@@ -688,6 +1244,75 @@
   },
   {
     "method": "get",
+    "path": "/api/control/agent-deletions",
+    "handler": "list_agent_deletions",
+    "operation_id": "listAgentDeletions",
+    "tag": "control",
+    "parameters": [],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
+    "path": "/api/control/agent-deletions/resources",
+    "handler": "deletion_resources",
+    "operation_id": "listDeletionResources",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "deletion_id",
+        "location": "query",
+        "required": false
+      },
+      {
+        "name": "execution_root_id",
+        "location": "query",
+        "required": false
+      },
+      {
+        "name": "incarnation",
+        "location": "query",
+        "required": false
+      },
+      {
+        "name": "include_incomplete",
+        "location": "query",
+        "required": false
+      }
+    ],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
+    "path": "/api/control/agent-deletions/{deletion_id}",
+    "handler": "agent_deletion_record",
+    "operation_id": "getAgentDeletionRecord",
+    "tag": "control",
+    "parameters": [],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
     "path": "/api/control/agents/tree",
     "handler": "agent_tree",
     "operation_id": "agentTree",
@@ -704,9 +1329,193 @@
   },
   {
     "method": "get",
+    "path": "/api/control/agents/{agent_id}/acp-interactions",
+    "handler": "list_acp_interactions",
+    "operation_id": "listAcpInteractions",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
+    "path": "/api/control/agents/{agent_id}/cleanup-preflight",
+    "handler": "preflight_agent_cleanup",
+    "operation_id": "preflightAgentCleanup",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      },
+      {
+        "name": "expected_incarnation",
+        "location": "query",
+        "required": true
+      }
+    ],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
+    "path": "/api/control/agents/{agent_id}/connectors",
+    "handler": "installations_list",
+    "operation_id": "listAgentConnectors",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
+    "path": "/api/control/agents/{agent_id}/connectors/{connector_id}/tools",
+    "handler": "tools_list",
+    "operation_id": "listAgentConnectorTools",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      },
+      {
+        "name": "connector_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
+    "path": "/api/control/agents/{agent_id}/conversation/shadow-diagnostics",
+    "handler": "shadow_diagnostics",
+    "operation_id": "agentConversationShadowDiagnostics",
+    "tag": "runtime",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      },
+      {
+        "name": "turn_limit",
+        "location": "query",
+        "required": false
+      }
+    ],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
     "path": "/api/control/agents/{agent_id}/delete-status",
     "handler": "agent_deletion_status",
     "operation_id": "agentDeleteStatus",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
+    "path": "/api/control/agents/{agent_id}/deletion/migrate-policy-preflight",
+    "handler": "preflight_deletion_policy_migration",
+    "operation_id": "preflightDeletionPolicyMigration",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      },
+      {
+        "name": "deletion_id",
+        "location": "query",
+        "required": true
+      },
+      {
+        "name": "expected_incarnation",
+        "location": "query",
+        "required": true
+      },
+      {
+        "name": "target_policy_version",
+        "location": "query",
+        "required": false
+      }
+    ],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
+    "path": "/api/control/agents/{agent_id}/deletion/repair",
+    "handler": "inspect_agent_deletion_repair",
+    "operation_id": "inspectAgentDeletionRepair",
     "tag": "control",
     "parameters": [
       {
@@ -748,6 +1557,366 @@
   },
   {
     "method": "get",
+    "path": "/api/control/agents/{agent_id}/external-triggers",
+    "handler": "list_external_triggers",
+    "operation_id": "listExternalTriggers",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      },
+      {
+        "name": "cursor",
+        "location": "query",
+        "required": false
+      },
+      {
+        "name": "fingerprint",
+        "location": "query",
+        "required": false
+      },
+      {
+        "name": "limit",
+        "location": "query",
+        "required": false
+      }
+    ],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
+    "path": "/api/control/agents/{agent_id}/inbox/context",
+    "handler": "context",
+    "operation_id": "getInboxContext",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "x-holon-caller-agent-id",
+        "location": "header",
+        "required": false
+      },
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      },
+      {
+        "name": "after",
+        "location": "query",
+        "required": false
+      },
+      {
+        "name": "before",
+        "location": "query",
+        "required": false
+      },
+      {
+        "name": "position",
+        "location": "query",
+        "required": true
+      }
+    ],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
+    "path": "/api/control/agents/{agent_id}/inbox/entries",
+    "handler": "entries",
+    "operation_id": "listInboxEntries",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "x-holon-caller-agent-id",
+        "location": "header",
+        "required": false
+      },
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      },
+      {
+        "name": "after_position",
+        "location": "query",
+        "required": false
+      },
+      {
+        "name": "binding_id",
+        "location": "query",
+        "required": false
+      },
+      {
+        "name": "group_by_key",
+        "location": "query",
+        "required": false
+      },
+      {
+        "name": "group_key",
+        "location": "query",
+        "required": false
+      },
+      {
+        "name": "include_acked",
+        "location": "query",
+        "required": false
+      },
+      {
+        "name": "limit",
+        "location": "query",
+        "required": false
+      }
+    ],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
+    "path": "/api/control/agents/{agent_id}/inbox/entries/{entry_id}",
+    "handler": "entry_detail",
+    "operation_id": "getInboxEntry",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "x-holon-caller-agent-id",
+        "location": "header",
+        "required": false
+      },
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
+    "path": "/api/control/agents/{agent_id}/inbox/lookup",
+    "handler": "lookup",
+    "operation_id": "lookupInboxBusinessKey",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "x-holon-caller-agent-id",
+        "location": "header",
+        "required": false
+      },
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      },
+      {
+        "name": "after_position",
+        "location": "query",
+        "required": false
+      },
+      {
+        "name": "entity_key",
+        "location": "query",
+        "required": false
+      },
+      {
+        "name": "limit",
+        "location": "query",
+        "required": false
+      },
+      {
+        "name": "operation_key",
+        "location": "query",
+        "required": false
+      }
+    ],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
+    "path": "/api/control/agents/{agent_id}/inbox/status",
+    "handler": "status",
+    "operation_id": "getInboxStatus",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "x-holon-caller-agent-id",
+        "location": "header",
+        "required": false
+      },
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
+    "path": "/api/control/agents/{agent_id}/inbox/subscriptions",
+    "handler": "subscriptions_list",
+    "operation_id": "listInboxSubscriptions",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      },
+      {
+        "name": "view",
+        "location": "query",
+        "required": false
+      }
+    ],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
+    "path": "/api/control/agents/{agent_id}/inbox/subscriptions/{binding_id}",
+    "handler": "subscriptions_status",
+    "operation_id": "getInboxSubscriptionStatus",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      },
+      {
+        "name": "binding_id",
+        "location": "path",
+        "required": true
+      },
+      {
+        "name": "view",
+        "location": "query",
+        "required": false
+      }
+    ],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
+    "path": "/api/control/agents/{agent_id}/inbox/webhooks",
+    "handler": "webhooks_list",
+    "operation_id": "listInboxWebhooks",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
+    "path": "/api/control/agents/{agent_id}/queue/dispositions",
+    "handler": "queue_dispositions",
+    "operation_id": "queueDispositions",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      },
+      {
+        "name": "cursor",
+        "location": "query",
+        "required": false
+      },
+      {
+        "name": "disposition",
+        "location": "query",
+        "required": false
+      },
+      {
+        "name": "include_acknowledged",
+        "location": "query",
+        "required": false
+      },
+      {
+        "name": "limit",
+        "location": "query",
+        "required": false
+      }
+    ],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
     "path": "/api/control/agents/{agent_id}/scheduler-repair",
     "handler": "scheduler_repair_inspect",
     "operation_id": "inspectSchedulerRepair",
@@ -757,6 +1926,255 @@
         "name": "agent_id",
         "location": "path",
         "required": true
+      }
+    ],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
+    "path": "/api/control/agents/{agent_id}/timezone",
+    "handler": "get_agent_timezone",
+    "operation_id": "getAgentTimezone",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
+    "path": "/api/control/agents/{agent_id}/workspace/state",
+    "handler": "workspace_state",
+    "operation_id": "workspaceState",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      },
+      {
+        "name": "include_git_status",
+        "location": "query",
+        "required": false
+      },
+      {
+        "name": "include_removed",
+        "location": "query",
+        "required": false
+      },
+      {
+        "name": "refresh",
+        "location": "query",
+        "required": false
+      }
+    ],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
+    "path": "/api/control/connector-packages",
+    "handler": "installed_list",
+    "operation_id": "listConnectorPackages",
+    "tag": "control",
+    "parameters": [],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
+    "path": "/api/control/connector-packages/catalog",
+    "handler": "catalog_index",
+    "operation_id": "listConnectorCatalog",
+    "tag": "control",
+    "parameters": [],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
+    "path": "/api/control/connector-packages/catalog/{connector_id}/icon",
+    "handler": "catalog_icon",
+    "operation_id": "getConnectorCatalogIcon",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "connector_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json",
+      "image/png"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
+    "path": "/api/control/connector-packages/{source}/{id}/{version}/export",
+    "handler": "export",
+    "operation_id": "exportConnectorPackage",
+    "tag": "control",
+    "parameters": [],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
+    "path": "/api/control/connector-packages/{source}/{id}/{version}/oauth/device",
+    "handler": "oauth_device_capabilities",
+    "operation_id": "getConnectorPackageOAuthDeviceCapabilities",
+    "tag": "control",
+    "parameters": [],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
+    "path": "/api/control/connectors",
+    "handler": "definitions_list",
+    "operation_id": "listConnectors",
+    "tag": "control",
+    "parameters": [],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
+    "path": "/api/control/connectors/{connector_id}",
+    "handler": "definition_show",
+    "operation_id": "getConnector",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "connector_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
+    "path": "/api/control/connectors/{connector_id}/sessions",
+    "handler": "connector_sessions_list",
+    "operation_id": "listConnectorSessions",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "connector_id",
+        "location": "path",
+        "required": true
+      },
+      {
+        "name": "agent_id",
+        "location": "query",
+        "required": false
+      }
+    ],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
+    "path": "/api/control/network/tailscale/serve",
+    "handler": "status",
+    "operation_id": "tailscaleServeStatus",
+    "tag": "network",
+    "parameters": [],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
+    "path": "/api/control/remote-invocations/{id}",
+    "handler": "remote_invocation",
+    "operation_id": "controlRemoteInvocation",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "x-holon-caller-agent-id",
+        "location": "header",
+        "required": false
       }
     ],
     "request_schema": null,
@@ -795,6 +2213,39 @@
     "request_strict": null,
     "response_content_types": [
       "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
+    "path": "/api/control/runtime/decision/local-onnx/preset/{preset}",
+    "handler": "runtime_decision_local_onnx_preset",
+    "operation_id": "runtimeDecisionLocalOnnxPreset",
+    "tag": "runtime",
+    "parameters": [],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
+    "path": "/api/control/runtime/metrics",
+    "handler": "runtime_metrics",
+    "operation_id": "runtimeMetrics",
+    "tag": "runtime",
+    "parameters": [],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json",
+      "application/openmetrics-text; version=1.0.0; charset=utf-8"
     ],
     "security": [
       "BearerAuth"
@@ -910,6 +2361,49 @@
   },
   {
     "method": "get",
+    "path": "/api/control/workspaces",
+    "handler": "list_workspaces",
+    "operation_id": "listWorkspaces",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "agent",
+        "location": "query",
+        "required": false
+      },
+      {
+        "name": "all",
+        "location": "query",
+        "required": false
+      }
+    ],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
+    "path": "/api/desktop/capabilities",
+    "handler": "capabilities",
+    "operation_id": "desktopCapabilities",
+    "tag": "workspaces",
+    "parameters": [],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
     "path": "/api/events/stream",
     "handler": "global_events_stream",
     "operation_id": "eventsStream",
@@ -963,6 +2457,107 @@
     "handler": "models_handler",
     "operation_id": "models",
     "tag": "discovery",
+    "parameters": [],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
+    "path": "/api/models/providers",
+    "handler": "model_providers_handler",
+    "operation_id": "modelProviders",
+    "tag": "discovery",
+    "parameters": [
+      {
+        "name": "include_unavailable",
+        "location": "query",
+        "required": false
+      },
+      {
+        "name": "operation",
+        "location": "query",
+        "required": false
+      }
+    ],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
+    "path": "/api/models/providers/{provider}/models",
+    "handler": "provider_models_handler",
+    "operation_id": "providerModels",
+    "tag": "discovery",
+    "parameters": [
+      {
+        "name": "provider",
+        "location": "path",
+        "required": true
+      },
+      {
+        "name": "cursor",
+        "location": "query",
+        "required": false
+      },
+      {
+        "name": "include_unavailable",
+        "location": "query",
+        "required": false
+      },
+      {
+        "name": "limit",
+        "location": "query",
+        "required": false
+      },
+      {
+        "name": "operation",
+        "location": "query",
+        "required": false
+      }
+    ],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
+    "path": "/api/notifications/pending",
+    "handler": "pending",
+    "operation_id": "pendingNotifications",
+    "tag": "events",
+    "parameters": [],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
+    "path": "/api/notifications/recent",
+    "handler": "recent",
+    "operation_id": "recentNotifications",
+    "tag": "events",
     "parameters": [],
     "request_schema": null,
     "request_strict": null,
@@ -1033,7 +2628,13 @@
     "handler": "status_default",
     "operation_id": "defaultStatus",
     "tag": "compat",
-    "parameters": [],
+    "parameters": [
+      {
+        "name": "detail",
+        "location": "query",
+        "required": false
+      }
+    ],
     "request_schema": null,
     "request_strict": null,
     "response_content_types": [
@@ -1097,7 +2698,13 @@
     "handler": "workspace_files_root",
     "operation_id": "workspaceFilesRoot",
     "tag": "workspaces",
-    "parameters": [],
+    "parameters": [
+      {
+        "name": "workspace_id",
+        "location": "path",
+        "required": true
+      }
+    ],
     "request_schema": null,
     "request_strict": null,
     "response_content_types": [
@@ -1113,7 +2720,13 @@
     "handler": "workspace_files",
     "operation_id": "workspaceFiles",
     "tag": "workspaces",
-    "parameters": [],
+    "parameters": [
+      {
+        "name": "workspace_id",
+        "location": "path",
+        "required": true
+      }
+    ],
     "request_schema": null,
     "request_strict": null,
     "response_content_types": [
@@ -1153,7 +2766,34 @@
       }
     ],
     "request_schema": "RenameAgentRequest",
-    "request_strict": false,
+    "request_strict": true,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "patch",
+    "path": "/api/control/agents/{agent_id}/timers/{timer_id}",
+    "handler": "edit_timer_content",
+    "operation_id": "editTimerContent",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      },
+      {
+        "name": "timer_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": "TimerContentPatch",
+    "request_strict": true,
     "response_content_types": [
       "application/json"
     ],
@@ -1206,6 +2846,28 @@
   },
   {
     "method": "post",
+    "path": "/api/agents/{agent_id}/brief-read-cursor",
+    "handler": "mark_brief_read",
+    "operation_id": "markBriefRead",
+    "tag": "agents",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": "MarkBriefReadRequest",
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
     "path": "/api/agents/{agent_id}/briefs:batchGet",
     "handler": "briefs_batch_get",
     "operation_id": "agentBriefsBatchGet",
@@ -1219,6 +2881,28 @@
     ],
     "request_schema": "BatchGetBriefsRequest",
     "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/agents/{agent_id}/conversation/locate",
+    "handler": "locate",
+    "operation_id": "agentConversationLocate",
+    "tag": "agents",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": "ConversationLocateRequest",
+    "request_strict": true,
     "response_content_types": [
       "application/json"
     ],
@@ -1250,6 +2934,33 @@
   },
   {
     "method": "post",
+    "path": "/api/agents/{agent_id}/messages/{message_id}/withdraw",
+    "handler": "withdraw_message",
+    "operation_id": "agentMessageWithdraw",
+    "tag": "agents",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      },
+      {
+        "name": "message_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
     "path": "/api/agents/{agent_id}/messages:batchGet",
     "handler": "messages_batch_get",
     "operation_id": "agentMessagesBatchGet",
@@ -1262,6 +2973,87 @@
       }
     ],
     "request_schema": "BatchGetMessagesRequest",
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/agents/{agent_id}/queue/messages/{message_id}/discard",
+    "handler": "discard",
+    "operation_id": "agentQueueMessageDiscard",
+    "tag": "agents",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      },
+      {
+        "name": "message_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": "DiscardQueueMessageRequest",
+    "request_strict": true,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/agents/{agent_id}/queue/messages/{message_id}/inject",
+    "handler": "inject",
+    "operation_id": "agentQueueMessageInject",
+    "tag": "agents",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      },
+      {
+        "name": "message_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": "InjectQueueMessageRequest",
+    "request_strict": true,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/agents/{agent_id}/queue/messages/{message_id}/promote",
+    "handler": "promote",
+    "operation_id": "agentQueueMessagePromote",
+    "tag": "agents",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      },
+      {
+        "name": "message_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": null,
     "request_strict": null,
     "response_content_types": [
       "application/json"
@@ -1310,9 +3102,83 @@
   },
   {
     "method": "post",
-    "path": "/api/auth/{provider}/device/start",
-    "handler": "start_oauth_device_login",
-    "operation_id": "startOAuthDeviceLogin",
+    "path": "/api/auth/device/cancel",
+    "handler": "cancel_device_login",
+    "operation_id": "deviceLoginCancel",
+    "tag": "auth",
+    "parameters": [],
+    "request_schema": "DeviceLoginCancelRequest",
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": []
+  },
+  {
+    "method": "post",
+    "path": "/api/auth/device/decision",
+    "handler": "decide_device_login",
+    "operation_id": "deviceLoginDecision",
+    "tag": "auth",
+    "parameters": [],
+    "request_schema": "DeviceLoginDecisionRequest",
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/auth/device/lookup",
+    "handler": "lookup_device_login",
+    "operation_id": "deviceLoginLookup",
+    "tag": "auth",
+    "parameters": [],
+    "request_schema": "DeviceLoginLookupRequest",
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/auth/device/poll",
+    "handler": "poll_device_login",
+    "operation_id": "deviceLoginPoll",
+    "tag": "auth",
+    "parameters": [],
+    "request_schema": "DeviceLoginPollRequest",
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": []
+  },
+  {
+    "method": "post",
+    "path": "/api/auth/device/start",
+    "handler": "start_device_login",
+    "operation_id": "deviceLoginStart",
+    "tag": "auth",
+    "parameters": [],
+    "request_schema": "DeviceLoginStartRequest",
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": []
+  },
+  {
+    "method": "post",
+    "path": "/api/auth/pairing/issue",
+    "handler": "issue_pairing_ticket",
+    "operation_id": "pairingIssue",
     "tag": "auth",
     "parameters": [],
     "request_schema": null,
@@ -1326,30 +3192,72 @@
   },
   {
     "method": "post",
-    "path": "/api/callbacks/enqueue/{callback_token}",
-    "handler": "callback_ingress_enqueue",
-    "operation_id": "callbackEnqueue",
-    "tag": "callbacks",
+    "path": "/api/auth/pairing/redeem",
+    "handler": "redeem_pairing_ticket",
+    "operation_id": "pairingRedeem",
+    "tag": "auth",
+    "parameters": [],
+    "request_schema": "PairingRedeemRequest",
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": []
+  },
+  {
+    "method": "post",
+    "path": "/api/auth/pairing/redeem/native",
+    "handler": "redeem_pairing_ticket_native",
+    "operation_id": "pairingRedeemNative",
+    "tag": "auth",
+    "parameters": [],
+    "request_schema": "PairingRedeemRequest",
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": []
+  },
+  {
+    "method": "post",
+    "path": "/api/auth/session/exchange/native",
+    "handler": "exchange_session_native",
+    "operation_id": "sessionExchangeNative",
+    "tag": "auth",
+    "parameters": [],
+    "request_schema": "SessionExchangeRequest",
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": []
+  },
+  {
+    "method": "post",
+    "path": "/api/auth/{provider}/device/start",
+    "handler": "start_oauth_device_login",
+    "operation_id": "startOAuthDeviceLogin",
+    "tag": "auth",
     "parameters": [
       {
-        "name": "callback_token",
+        "name": "provider",
         "location": "path",
         "required": true
       }
     ],
-    "request_schema": "CallbackBody",
+    "request_schema": null,
     "request_strict": null,
     "response_content_types": [
       "application/json"
     ],
     "security": [
-      "CallbackToken"
+      "BearerAuth"
     ]
   },
   {
     "method": "post",
     "path": "/api/callbacks/wake/{callback_token}",
-    "handler": "callback_ingress_wake",
+    "handler": "callback_wake_alias_ingress",
     "operation_id": "callbackWake",
     "tag": "callbacks",
     "parameters": [
@@ -1366,6 +3274,158 @@
     ],
     "security": [
       "CallbackToken"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/content-reports",
+    "handler": "create",
+    "operation_id": "createContentReport",
+    "tag": "content-reports",
+    "parameters": [],
+    "request_schema": "CreateContentReportRequest",
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/control/agent-deletions/resources",
+    "handler": "retry_deletion_resource",
+    "operation_id": "retryDeletionResource",
+    "tag": "control",
+    "parameters": [],
+    "request_schema": "RetryDeletionResource",
+    "request_strict": true,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/control/agents/{agent_id}/acp-interactions/{interaction_id}",
+    "handler": "resolve_acp_interaction",
+    "operation_id": "resolveAcpInteraction",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/control/agents/{agent_id}/acp-model",
+    "handler": "set_agent_acp_model",
+    "operation_id": "setAgentAcpModel",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": "SetAgentAcpModelRequest",
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/control/agents/{agent_id}/acp-model/refresh",
+    "handler": "refresh_agent_acp_models",
+    "operation_id": "refreshAgentAcpModels",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/control/agents/{agent_id}/connectors/{connector_id}/sync",
+    "handler": "sync_agent",
+    "operation_id": "syncAgentConnector",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      },
+      {
+        "name": "connector_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/control/agents/{agent_id}/connectors/{connector_id}/tools/call",
+    "handler": "tools_call",
+    "operation_id": "callAgentConnectorTool",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      },
+      {
+        "name": "connector_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": "McpToolCallRequest",
+    "request_strict": true,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
     ]
   },
   {
@@ -1404,7 +3464,7 @@
       }
     ],
     "request_schema": "CreateAgentRequest",
-    "request_strict": false,
+    "request_strict": true,
     "response_content_types": [
       "application/json"
     ],
@@ -1449,6 +3509,285 @@
     ],
     "request_schema": "DebugPromptRequest",
     "request_strict": false,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/control/agents/{agent_id}/deletion/repair",
+    "handler": "apply_agent_deletion_repair",
+    "operation_id": "applyAgentDeletionRepair",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": "AgentDeletionRepairRequest",
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/control/agents/{agent_id}/deletion/resolve",
+    "handler": "resolve_agent_deletion",
+    "operation_id": "resolveAgentDeletion",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": "ResolveAgentDeletionRequest",
+    "request_strict": true,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/control/agents/{agent_id}/enqueue",
+    "handler": "control_enqueue_agent",
+    "operation_id": "controlEnqueueAgent",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "x-holon-caller-agent-id",
+        "location": "header",
+        "required": false
+      },
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": "ControlAgentEnqueueRequest",
+    "request_strict": true,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/control/agents/{agent_id}/external-triggers/ensure",
+    "handler": "ensure_external_trigger",
+    "operation_id": "ensureExternalTrigger",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/control/agents/{agent_id}/external-triggers/revoke",
+    "handler": "revoke_external_trigger",
+    "operation_id": "revokeExternalTrigger",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": "ExternalTriggerRevokeRequest",
+    "request_strict": true,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/control/agents/{agent_id}/external-triggers/{external_trigger_id}/reveal",
+    "handler": "reveal_external_trigger",
+    "operation_id": "revealExternalTrigger",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/control/agents/{agent_id}/inbox/ack",
+    "handler": "ack",
+    "operation_id": "ackInboxEntries",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "x-holon-caller-agent-id",
+        "location": "header",
+        "required": false
+      },
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": "InboxAckRequest",
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/control/agents/{agent_id}/inbox/subscriptions",
+    "handler": "subscriptions_add",
+    "operation_id": "addInboxSubscription",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": "McpSubscriptionAddRequest",
+    "request_strict": true,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/control/agents/{agent_id}/inbox/webhooks/ensure",
+    "handler": "webhooks_ensure",
+    "operation_id": "ensureInboxWebhook",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": "InboxWebhookEnsureRequest",
+    "request_strict": true,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/control/agents/{agent_id}/inbox/webhooks/revoke",
+    "handler": "webhooks_revoke",
+    "operation_id": "revokeInboxWebhook",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": "InboxWebhookRevokeRequest",
+    "request_strict": true,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/control/agents/{agent_id}/inbox/webhooks/rotate",
+    "handler": "webhooks_rotate",
+    "operation_id": "rotateInboxWebhook",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": "InboxWebhookRotateRequest",
+    "request_strict": true,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/control/agents/{agent_id}/invoke",
+    "handler": "control_invoke_agent",
+    "operation_id": "controlInvokeAgent",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "x-holon-caller-agent-id",
+        "location": "header",
+        "required": false
+      },
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": "ControlAgentInvokeRequest",
+    "request_strict": true,
     "response_content_types": [
       "application/json"
     ],
@@ -1546,6 +3885,28 @@
   },
   {
     "method": "post",
+    "path": "/api/control/agents/{agent_id}/promote",
+    "handler": "promote_agent",
+    "operation_id": "promoteAgent",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": "PromoteAgentRequest",
+    "request_strict": true,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
     "path": "/api/control/agents/{agent_id}/prompt",
     "handler": "control_prompt",
     "operation_id": "controlPrompt",
@@ -1558,7 +3919,56 @@
       }
     ],
     "request_schema": "ControlPromptRequest",
-    "request_strict": false,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/control/agents/{agent_id}/quarantine/retry",
+    "handler": "retry_constructor_quarantine",
+    "operation_id": "retryConstructorQuarantine",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/control/agents/{agent_id}/queue/dead-letters/{message_id}/ack",
+    "handler": "acknowledge_queue_dead_letter",
+    "operation_id": "acknowledgeQueueDeadLetter",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      },
+      {
+        "name": "message_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": "AckDeadLetterRequest",
+    "request_strict": true,
     "response_content_types": [
       "application/json"
     ],
@@ -1603,6 +4013,55 @@
     ],
     "request_schema": null,
     "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/control/agents/{agent_id}/scheduler-repair",
+    "handler": "scheduler_repair_apply",
+    "operation_id": "applySchedulerRepair",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": "SchedulerRepairRequest",
+    "request_strict": true,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/control/agents/{agent_id}/send-message",
+    "handler": "control_send_agent_message",
+    "operation_id": "controlSendAgentMessage",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "x-holon-caller-agent-id",
+        "location": "header",
+        "required": false
+      },
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": "ControlAgentSendMessageRequest",
+    "request_strict": true,
     "response_content_types": [
       "application/json"
     ],
@@ -1825,6 +4284,104 @@
   },
   {
     "method": "post",
+    "path": "/api/control/agents/{agent_id}/timers/{timer_id}/pause",
+    "handler": "pause_timer",
+    "operation_id": "pauseTimer",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      },
+      {
+        "name": "timer_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": "CancelTimerRequest",
+    "request_strict": true,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/control/agents/{agent_id}/timers/{timer_id}/resume",
+    "handler": "resume_timer",
+    "operation_id": "resumeTimer",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      },
+      {
+        "name": "timer_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": "CancelTimerRequest",
+    "request_strict": true,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/control/agents/{agent_id}/timezone",
+    "handler": "set_agent_timezone",
+    "operation_id": "setAgentTimezone",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": "SetAgentTimezoneRequest",
+    "request_strict": false,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/control/agents/{agent_id}/timezone/clear",
+    "handler": "clear_agent_timezone",
+    "operation_id": "clearAgentTimezone",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": "ClearAgentTimezoneRequest",
+    "request_strict": false,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
     "path": "/api/control/agents/{agent_id}/wake",
     "handler": "control_wake",
     "operation_id": "controlWake",
@@ -1979,7 +4536,311 @@
       }
     ],
     "request_schema": "ExitWorkspaceRequest",
-    "request_strict": false,
+    "request_strict": true,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/control/agents/{agent_id}/workspace/switch",
+    "handler": "workspace_switch",
+    "operation_id": "switchWorkspace",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": "SwitchWorkspaceRequest",
+    "request_strict": true,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/control/agents/{agent_id}/worktrees",
+    "handler": "worktree_create",
+    "operation_id": "createWorktree",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": "CreateWorktreeRequest",
+    "request_strict": true,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/control/agents/{agent_id}/worktrees/remove",
+    "handler": "worktree_remove",
+    "operation_id": "removeWorktree",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": "RemoveWorktreeRequest",
+    "request_strict": true,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/control/connector-packages/import",
+    "handler": "import_custom",
+    "operation_id": "importConnectorPackage",
+    "tag": "control",
+    "parameters": [],
+    "request_schema": "ConnectorPackageImportRequest",
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/control/connector-packages/install",
+    "handler": "install",
+    "operation_id": "installConnectorPackage",
+    "tag": "control",
+    "parameters": [],
+    "request_schema": "ConnectorPackageInstallRequest",
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/control/connector-packages/oauth/device/{job_id}/cancel",
+    "handler": "oauth_device_cancel",
+    "operation_id": "cancelConnectorPackageOAuthDeviceLogin",
+    "tag": "control",
+    "parameters": [],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/control/connector-packages/{source}/{id}/{version}/oauth/device/start",
+    "handler": "oauth_device_start",
+    "operation_id": "startConnectorPackageOAuthDeviceLogin",
+    "tag": "control",
+    "parameters": [],
+    "request_schema": "ConnectorPackageOAuthDeviceStartRequest",
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/control/connectors",
+    "handler": "sync_shared",
+    "operation_id": "syncConnectors",
+    "tag": "control",
+    "parameters": [],
+    "request_schema": "ConnectorSyncRequest",
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/control/connectors/normalize",
+    "handler": "normalize",
+    "operation_id": "normalizeConnectors",
+    "tag": "control",
+    "parameters": [],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/control/connectors/{connector_id}/rollback",
+    "handler": "rollback",
+    "operation_id": "rollbackConnectorPackage",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "connector_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": "ConnectorPackageSwitchRequest",
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/control/connectors/{connector_id}/sessions/kill",
+    "handler": "connector_session_kill",
+    "operation_id": "killConnectorSession",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "connector_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": "McpConnectorSessionKillRequest",
+    "request_strict": true,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/control/connectors/{connector_id}/sessions/restart",
+    "handler": "connector_sessions_restart",
+    "operation_id": "restartConnectorSessions",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "connector_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/control/connectors/{connector_id}/upgrade",
+    "handler": "upgrade",
+    "operation_id": "upgradeConnectorPackage",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "connector_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": "ConnectorPackageSwitchRequest",
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/control/network/tailscale/serve/disable",
+    "handler": "disable",
+    "operation_id": "disableTailscaleServe",
+    "tag": "network",
+    "parameters": [],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/control/network/tailscale/serve/enable",
+    "handler": "enable",
+    "operation_id": "enableTailscaleServe",
+    "tag": "network",
+    "parameters": [],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/control/remote-messages",
+    "handler": "remote_message",
+    "operation_id": "controlRemoteMessage",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "x-holon-caller-agent-id",
+        "location": "header",
+        "required": false
+      }
+    ],
+    "request_schema": "RemoteMessageRequest",
+    "request_strict": true,
     "response_content_types": [
       "application/json"
     ],
@@ -1995,6 +4856,38 @@
     "tag": "runtime",
     "parameters": [],
     "request_schema": "ModelConfigMigrationRequest",
+    "request_strict": true,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/control/runtime/decision/local-onnx/preset/{preset}",
+    "handler": "runtime_decision_local_onnx_preset_download",
+    "operation_id": "runtimeDecisionLocalOnnxPresetDownload",
+    "tag": "runtime",
+    "parameters": [],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/control/runtime/decision/test",
+    "handler": "runtime_decision_test",
+    "operation_id": "testDecision",
+    "tag": "runtime",
+    "parameters": [],
+    "request_schema": "RuntimeDecisionTestRequest",
     "request_strict": true,
     "response_content_types": [
       "application/json"
@@ -2053,6 +4946,60 @@
   },
   {
     "method": "post",
+    "path": "/api/control/workspaces/repair",
+    "handler": "repair_workspace",
+    "operation_id": "repairWorkspace",
+    "tag": "control",
+    "parameters": [],
+    "request_schema": "RepairWorkspaceRequest",
+    "request_strict": true,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/control/workspaces/{workspace_id}/reconcile",
+    "handler": "reconcile",
+    "operation_id": "reconcileWorkspaceRoots",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "workspace_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": "WorkspaceReconcileRequest",
+    "request_strict": true,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/desktop/reveal",
+    "handler": "reveal",
+    "operation_id": "desktopReveal",
+    "tag": "workspaces",
+    "parameters": [],
+    "request_schema": "RevealFileRequest",
+    "request_strict": true,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
     "path": "/api/enqueue",
     "handler": "enqueue_default",
     "operation_id": "enqueueDefault",
@@ -2065,6 +5012,38 @@
     ],
     "security": [
       "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/file-references/resolve",
+    "handler": "resolve_file_references",
+    "operation_id": "resolveFileReferences",
+    "tag": "workspaces",
+    "parameters": [],
+    "request_schema": "ResolveFileReferencesRequest",
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/inbox/webhooks/{webhook_token}",
+    "handler": "webhook_ingress",
+    "operation_id": "inboxWebhookIngress",
+    "tag": "ingress",
+    "parameters": [],
+    "request_schema": "CallbackBody",
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "CallbackToken"
     ]
   },
   {
@@ -2260,24 +5239,97 @@
     ]
   },
   {
-    "method": "post",
-    "path": "/api/webhooks/generic/{agent_id}",
-    "handler": "generic_webhook",
-    "operation_id": "genericWebhook",
-    "tag": "ingress",
+    "method": "put",
+    "path": "/api/control/agents/{agent_id}/connectors/{connector_id}/binding",
+    "handler": "binding_upsert",
+    "operation_id": "ensureAgentConnectorBinding",
+    "tag": "control",
     "parameters": [
       {
         "name": "agent_id",
         "location": "path",
         "required": true
+      },
+      {
+        "name": "connector_id",
+        "location": "path",
+        "required": true
       }
     ],
-    "request_schema": "GenericJsonPayload",
+    "request_schema": "ConnectorBindingUpsertRequest",
     "request_strict": null,
     "response_content_types": [
       "application/json"
     ],
-    "security": []
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "put",
+    "path": "/api/control/connectors/{connector_id}",
+    "handler": "definition_put",
+    "operation_id": "ensureConnector",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "connector_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": "ConnectorInstanceConfigFile",
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "put",
+    "path": "/api/control/connectors/{connector_id}/enabled",
+    "handler": "definition_set_enabled",
+    "operation_id": "setConnectorEnabled",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "connector_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": "ConnectorEnabledRequest",
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "put",
+    "path": "/api/control/connectors/{connector_id}/launch-approval",
+    "handler": "definition_set_launch_approval",
+    "operation_id": "setConnectorLaunchApproval",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "connector_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": "ConnectorLaunchApprovalRequest",
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
   },
   {
     "method": "put",
@@ -2287,7 +5339,7 @@
     "tag": "runtime",
     "parameters": [],
     "request_schema": "SetCredentialRequest",
-    "request_strict": false,
+    "request_strict": null,
     "response_content_types": [
       "application/json"
     ],

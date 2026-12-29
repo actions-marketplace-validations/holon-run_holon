@@ -15,25 +15,28 @@ classes. A subagent is an agent with explicit lineage, supervision, durability,
 lifecycle attachment, and policy relations. It is not a hidden or lesser
 runtime species.
 
-The first agent-facing native tool surface should separate two operations that
-are currently combined by `SpawnAgent`:
+The first agent-facing native tool surface should separate three operations
+that are currently combined by `SpawnAgent` or hidden behind invocation:
 
 1. `CreateAgent` creates an independently managed agent identity.
-2. `InvokeAgent` creates a result-bearing invocation against an existing agent
-   or creates a supervised subagent as the invocation target.
+2. `SendAgentMessage` durably admits one asynchronous message to an existing
+   authorized agent.
+3. `InvokeAgent` is a convenience operation: for `existing_agent` it sends a
+   message and returns a message-arrival wait handle; for `new_subagent` it
+   creates a supervised child and returns a result-bearing task handle.
 
-The runtime also needs an internal `AgentMessageDeliveryService` that admits an
-asynchronous message to an existing authorized agent. The first release does
-not expose a general `SendAgentMessage` native tool. Invocation, operator
-ingress, and future protocol adapters must reuse the same delivery contract
-rather than create private queue paths.
+The runtime uses one internal `AgentMessageDeliveryService` for
+`SendAgentMessage`, existing-agent invocation, operator ingress, and future
+protocol adapters. None of those surfaces may create a private queue path.
 
 Every adapter must call the same application service. Native runtime tools must
 not fork the CLI to implement runtime semantics.
 
 Message delivery is not synchronous RPC. Acceptance means that Holon durably
 admitted one message under an identity-lifecycle fence. It does not mean that a
-turn completed or that the target produced a result.
+turn completed or that the target produced a result. A message-arrival wait
+handle means only that a later message from the selected agent reached the
+caller's durable inbox boundary; it does not represent business completion.
 
 This RFC also defines the migration away from:
 
@@ -126,7 +129,8 @@ idempotency, and result semantics.
 - show subagents in an operator-visible tree with independent detail and
   conversation entry points;
 - keep operator discoverability separate from peer-agent authorization;
-- separate independent create, result-bearing invocation, and message delivery;
+- separate independent create, pure message delivery, message-arrival waiting,
+  and supervised child result settlement;
 - define an asynchronous, durable, idempotent delivery receipt;
 - linearize message admission against stop and delete lifecycle state;
 - preserve immutable origin, trust, authority, and causation evidence;
@@ -140,6 +144,8 @@ idempotency, and result semantics.
 
 - synchronous agent RPC;
 - treating message acceptance as task completion;
+- defining `Reply`, required-response, business-final, or runtime-owned
+  request/result correlation semantics for peer messages;
 - replacing `WorkItem`, `Task`, `Waiting`, or continuation semantics;
 - making all CLI commands provider tools;
 - implementing native tools by spawning `holon` CLI processes;
@@ -231,6 +237,14 @@ Invocation result routing, follow-up correlation, and task completion belong to
 the separate `ActorInvocation` task. Lineage may outlive supervision.
 Supervision must not be reconstructed only from lineage or invocation history.
 
+The Web GUI's conversation return link uses resolved canonical supervision in
+`active` or `cleanup_required` state, not legacy identity labels or creation
+lineage. It verifies that the supervisor is an existing active identity before
+offering navigation; missing or inaccessible supervisors do not block the
+child's conversation. A historical `default` parent is not remapped to the
+current default route, which may point to an unrelated agent. Closed or
+unresolved supervision does not produce a return link.
+
 The first implementation allows at most one active lifecycle-owning supervision
 relation for a child. Additional observers may hold task or agent references,
 but they do not become lifecycle supervisors.
@@ -240,6 +254,48 @@ the parent may resume its decision after recovery. If a supervisor is deleted
 while an attached child remains live, the child enters an explicit
 `cleanup_required` posture for authorized operator or recovery handling. The
 runtime must not silently promote or delete the child.
+
+#### Direct supervision discovery
+
+`ListSubagents` is the model-facing discovery query. Its caller is bound by the
+runtime; there is no supervisor override. Membership comes from the latest
+canonical direct supervision in `active` or `cleanup_required` state and an
+existing, non-deleted child identity. Running, retained, stopped and
+cleanup-blocked children remain discoverable. Creation lineage, past
+invocations, independent agents, other supervisors and closed edges do not
+grant visibility. This is neither a global browser nor a recursive tree.
+
+The result contains `subagents`, the effective `limit`, and `next_cursor`
+(`null` on the last page). Each entry contains `agent_id`, `incarnation`,
+`supervision_state`, `identity_status`, committed `runtime_status` (`null`
+when unavailable), and `invocation_task` (task ID and scalar status, if known).
+The query reads scalar committed projections, not full child summaries, task
+bodies, outputs or historical evidence. `GetAgent` and `TaskStatus` retain
+their separate detail responsibilities. Listing does not load or wake children,
+consume results, prove business completion or alter supervision/readiness.
+The runtime bridge preserves the supervisor's publication-readiness barrier.
+
+`limit` defaults to 20 and must be in `1..=100`; out-of-range values are errors.
+Pages use stable ascending `agent_id` keyset ordering. An opaque, versioned
+cursor binds the runtime ID, caller ID/incarnation and the last child's
+ID/incarnation/supervision edge/revision. Every continuation rechecks current
+visibility, including its anchor. Malformed, foreign and stale cursors fail
+explicitly; callers restart without a cursor when an anchor has disappeared
+or changed. A cursor is not authorization. An unchanged relation set traverses
+without duplicates or omissions; concurrent changes are observed per page,
+not as a cross-page historical snapshot.
+
+`include_cleanup` defaults to false. Enabling it only adds `cleanup` diagnostics
+and never filters members. The first database blocker is current; the optional
+`observed_since` comes from the last matching identity/supervision observation
+and can lag activity. These are incomplete hints, not deletion eligibility,
+advice or authority. `DeleteAgent` still independently checks incarnation,
+supervision, execution, files and worktrees.
+
+Only `ListSubagents` is advertised to models. The historical
+`ListSubagentCleanup` spelling remains a hidden dispatch alias to the same
+query contract; stored calls and results keep their original names and bodies.
+There is no second cleanup-only discovery semantics.
 
 ### 2.3 Durability
 
@@ -276,24 +332,47 @@ explicitly choose a canonical lifecycle action:
 - stop the child through the canonical stop lifecycle while retaining active
   supervision and the unresolved cleanup obligation; or
 - delete the child through the canonical deletion job, fence, and tombstone
-  model, closing supervision as deletion completes.
+  model, closing supervision as deletion completes; or
+- explicitly promote the child in place (`holon agent promote <agent_id> [--name <name>]`),
+  atomically closing the active supervision edge (preserving parties,
+  incarnations, closing timestamp, and `promoted` reason for auditability),
+  removing its cleanup obligation and derived supervising-parent grant, and
+  transitioning the same identity to `SelfOwned + Persistent + Independent`.
 
-In the first release, neither keep/reuse nor stop is a supervision-closing
-transition. A kept child remains available for invocation. A stopped child
-remains `ephemeral` and `supervision_attached`; the parent retains lifecycle
-authority and may explicitly start it for later reuse or delete it. The
-supervision relation and cleanup obligation remain active in both cases.
-Because detach and persist are deferred, deletion completion is the only
-first-release transition that closes supervision for an attached child.
+Neither keep/reuse nor stop is a supervision-closing transition. A kept child
+remains available for invocation. A stopped child remains `ephemeral` and
+`supervision_attached`; the parent retains lifecycle authority and may
+explicitly start it for later reuse or delete it. The supervision relation and
+cleanup obligation remain active in both cases.
 
-Explicit detach or persist transitions are deferred beyond the first release.
-The normalized relation model must leave room for those transitions without
-requiring a new identity class.
+Deletion completion and the combined atomic in-place promotion transition
+(`ParentSupervised + ephemeral + supervision_attached` -> `SelfOwned +
+persistent + independent`, closing the active supervision edge in one
+transaction) are the only transitions that close supervision for an attached
+child. Standalone detach without persistence (leaving an unowned ephemeral
+agent), supervision transfer, automatic promotion, and reverse demotion remain
+disallowed.
+
+Promotion requires the target to have no live execution, in-flight invocation,
+or unsettled task result (rejecting without cancelling work, settling on the
+caller's behalf, or queueing an automatic promotion), preserves `agent_id`,
+`incarnation`, `lineage`, `AgentHome`, conversation history, memory, WorkItems,
+workspace bindings, capability policy, and non-derived message policy rules,
+and leaves any supervised children of the promoted agent intact under the
+promoted agent's own supervision.
 
 The runtime persists the unresolved cleanup obligation and executes the chosen
 transition. Stopping does not satisfy that obligation or transfer lifecycle
 ownership. It must not infer deletion merely because an invocation task became
 terminal, and it must not use a second archive-only lifecycle.
+
+The persisted task recovery contract makes that choice explicit:
+`ActorInvocation`, including `InvokeAgent(new_subagent)`, uses `retain`, while
+the legacy one-shot `ChildAgentTask` uses `delete_on_terminal`. Only the latter
+may atomically admit a canonical deletion job with terminal task/result
+settlement, and only when the resolved lineage, supervision, durability, and
+lifecycle-attachment records match that parent task. A terminal notification
+without this disposition never implies deletion.
 
 The default delegated child is:
 
@@ -313,7 +392,7 @@ Capability policy answers which stable tool families an agent may use.
 Message policy answers which principals may discover or send messages to the
 agent. The first implementation is deny-by-default and evaluates these grants:
 
-- authenticated operator control;
+- authenticated operator control (including cross-node message admission);
 - supervising parent;
 - peer invocation of active persistent independent agents;
 - explicitly authorized peer agents;
@@ -407,6 +486,48 @@ If a supervision-attached ephemeral child has entered deletion, cleanup, or
 tombstoned state, a direct message is rejected by the same lifecycle fence as
 all other ingress.
 
+### Existing HTTP control adapter
+
+Authenticated `POST /api/control/agents/{id}/prompt` admits operator input to
+active private children as well as public agents. It uses the canonical message
+delivery service, including policy and transactional lifecycle fences, even when
+the client omits `client_request_id`. Keyed retries, attachments, operator origin,
+authority and interject priority keep their existing contract. Stopped agents are
+not implicitly started. This does not grant external ingress or peer access,
+change supervision, or settle the parent's task. Conversation/state/task reads
+remain non-activating.
+
+Clients may supply `expected_incarnation` on control prompts. Canonical queue
+admission compares it with the target identity inside the admission transaction,
+before idempotency replay; a mismatch returns HTTP 409 with
+`code=agent_incarnation_mismatch`. Omitting it preserves legacy behavior.
+
+Task lists, state bootstrap tasks and task detail expose optional `target` with
+`kind` (`child_agent` or `agent_message_wait`), `agent_id`, and `incarnation`.
+The target is persisted when the invocation's identity is established; read
+projections never replace its incarnation with the current identity. Legacy
+references omit incarnation and must be shown as historical/unknown, not silently
+linked to a new incarnation with the same id. A task is a discovery reference to
+an agent conversation, not an exclusive conversation log or a retention pin.
+
+The Web GUI pins a loaded conversation to its resolved incarnation. Controller
+scopes and persistent caches include that incarnation, and decoded conversation
+responses and stream items are checked against the identity before they enter
+the controller. With `agents.conversation-incarnation.v1`, the server captures
+the identity in the same SQLite snapshot as the data and the SDK validates
+HTTP/304 headers and every SSE frame locally. The pinned stream terminates on
+replacement/deletion; cursors are incarnation-scoped. Without this exact
+capability the GUI retains strict post-decode identity requests. See the
+[conversation protocol](conversation-read-model.md#incarnation-bound-delivery-2026-10-16).
+Identity replacement or removal stops automatic retries and
+clears the controller's cached presentation. A task link to an older incarnation
+never silently switches to the replacement's conversation.
+
+`GET /api/agents/{id}/tasks` remains active-only by default. Optional
+`status=terminal` returns the most recently updated terminal tasks for that owner,
+newest first, with a default and hard maximum of 20; `limit=0` returns no records.
+It does not consume results or fetch task output.
+
 ## 5. Agent-Facing Operations And Internal Delivery
 
 ### 5.1 `CreateAgent`
@@ -431,24 +552,108 @@ It is bootstrap input, does not create a result-bearing task, and must never
 turn an already-existing identity into a message target. A caller that needs a
 terminal brief uses `InvokeAgent`.
 
-### 5.2 `InvokeAgent`
+### 5.2 `SendAgentMessage`
 
-`InvokeAgent` creates one result-bearing `ActorInvocation` task. It is
-asynchronous: the operation returns a `TaskHandle` immediately, and callers use
-the normal `WaitFor(task_result)` contract when they need the terminal brief.
+`SendAgentMessage` admits one message to an existing authorized agent. It
+returns a delivery receipt, not a task handle, and never waits for a response.
+
+The runtime binds the caller agent identity, origin, authority, turn, task, and
+WorkItem provenance. The caller supplies only the target and content. A stable
+tool-call idempotency key may be supplied by the adapter, but it is not a
+business correlation identifier and is never interpreted as a required reply.
+
+Two independent sends remain two deliveries even when their content is equal.
+Retrying the same durable tool call reuses its idempotency key and must not
+enqueue a duplicate delivery.
+
+The recipient responds, when appropriate, by calling `SendAgentMessage` back to
+the sender. There is no `Reply` operation and no requirement to carry a waiting
+handle, request id, final flag, or result slot.
+
+`SendAgentMessage` messages do not carry a runtime reply expectation.
+
+### 5.3 `InvokeAgent`
+
+`InvokeAgent` remains an asynchronous convenience operation with an explicit
+target union, but its handle semantics depend on the target kind.
 
 The target is an explicit discriminated union:
 
 ```text
 existing_agent
   agent_id
+  reply_timeout_ms? (default 1800000; 0 means unlimited)
 
 new_subagent
   create_spec
 ```
 
 For `existing_agent`, invocation does not create, reconfigure, reparent,
-detach, or acquire lifecycle authority over the target.
+detach, or acquire lifecycle authority over the target. It persists an
+`AgentMessageWait` task, sends one message through
+`AgentMessageDeliveryService`, and anchors the wait boundary to that request's
+durable delivery row. Explicit replies retain the compatibility rule: the first
+later accepted message from the selected sender after the boundary may satisfy
+multiple waits. A second, runtime-derived channel can return the final brief of
+the execution that processed this exact request. Neither channel proves business
+success, WorkItem completion, or target lifecycle completion.
+Acceptance atomically binds the delivery, boundary and target incarnation to
+the task before the receiver may consume the request. Recovery reuses that
+binding; a missing accepted binding is not permission to resend business work.
+
+The runtime-owned envelope for this path also carries a reply expectation with
+the waiting task, request message, and delivery identifiers. The recipient sees
+this expectation in the runtime `current_input` context, separately from the
+message body, with an instruction that the sender is waiting for a reply.
+Explicit `SendAgentMessage` remains preferred. If the recipient forgets it,
+normal execution settlement may atomically persist a reply obligation carrying
+its existing, nonempty final brief. This is runtime-derived content, not a fabricated
+`SendAgentMessage` delivery. It retains the request/task/delivery, caller and
+target incarnations, consumed input, canonical execution/turn, final assistant
+round and brief references. The runtime never uses the agent's latest brief,
+progress, internal output, or another request's answer.
+
+Fallback is fail-closed: the settled execution must have one input and one
+authenticated reply route for that input, a normal reply or completed-WorkItem
+outcome, and one attributable final result brief linked to its operator-visible
+agent-response round. Wait/continuation, failure, cancellation, replacement,
+empty output, and ambiguous/multiple inputs or routes are not fallback replies.
+Historical requests without caller-incarnation evidence retain explicit-only
+reply behavior. A replay must independently satisfy the same binding checks.
+
+A provider fallback may carry that unique request through runtime recovery
+envelopes, but only when the canonical provider-recovery resolver proves the
+entire predecessor chain and its original consumed delivery. Every source turn
+and the final turn must contain only that request and the chain's infrastructure
+envelopes, under the same execution owner. The final brief belongs to the current
+recovery execution; the consumed request remains bound to its original execution.
+Missing, forged, cyclic, ambiguous or mixed-business-input lineage fails closed.
+This does not authorize replies across WaitFor or business continuations, or
+select the agent's latest brief. Interrupted recovery reentry is not inferred.
+
+An immutable per-task reply outcome arbitrates accepted explicit replies,
+derived brief replies and timeout under the runtime DB writer transaction.
+An already accepted eligible explicit reply wins over a proposed fallback.
+The fallback outcome, its immutable content message and responding execution's
+normal settlement commit atomically as a durable outbox. The existing message
+wait monitor publishes the final text in the task result, committing the
+terminal task, result and caller queue admission atomically. It does not enqueue
+the derived content a second time as an independent caller input.
+Retry/restart reuses the same outcome and message identity. A committed timeout
+or terminal task fences later fallback. Explicit messages sent afterwards still
+deliver normally, but cannot reopen that task or consume its result twice.
+No model round or internal reminder is added to repair a missed reply.
+
+New `existing_agent` calls accept `target.reply_timeout_ms`, defaulting to
+30 minutes; `0` explicitly requests unlimited waiting. The absolute
+`reply_deadline_at` is persisted once at task creation, including recovery before
+request admission. Recovery never refreshes it. Historical tasks without this
+field retain unlimited waiting; the new default is not applied retroactively.
+At expiry, absent an explicit reply accepted by the deadline or an already
+committed final-brief outbox, the wait becomes `Failed` with structured
+`failure_reason: reply_timeout`. Read/write failures retain recovery
+responsibility rather than being interpreted as no reply. Timeout closes only
+the wait: it neither stops the target nor retries the business request.
 
 For `new_subagent`, the same application-level operation:
 
@@ -458,34 +663,68 @@ For `new_subagent`, the same application-level operation:
 - applies the default ephemeral, supervision-attached lifecycle policy; and
 - admits the initial invocation message.
 
-The operation returns the target `agent_id`, whether it was created by this
-request, and the invocation `TaskHandle`. Delegation remains bounded.
-Workspace/worktree selection remains an execution projection property governed
-by the delegation contract.
+`new_subagent` returns the result-bearing `ActorInvocation` task handle used by
+the existing child supervision and task-result settlement contract. Delegation
+remains bounded. Workspace/worktree selection remains an execution projection
+property governed by the delegation contract.
+
+Both variants return the target `agent_id`, whether it was created by this
+request, and a typed `TaskHandle`. The handle's `task_kind` distinguishes
+`agent_message_wait` from `actor_invocation`; callers must not interpret a
+message wait as child-task completion.
 
 The parent may later invoke the same child through `existing_agent`. Completing
-an invocation closes only that task; it does not close supervision or delete
-the child.
+that message wait closes only the wait handle; it does not close supervision,
+stop shared work, or delete the child.
 
-### 5.3 Internal Agent Message Delivery
+### 5.4 Internal Agent Message Delivery
 
 `AgentMessageDeliveryService` targets an existing agent identity. It does not
 create, reconfigure, reparent, detach, or change the model of that agent.
 
 The internal operation returns a delivery receipt, not a task result. It is
-used by `InvokeAgent`, operator ingress, and runtime adapters that have an
-explicitly authorized route.
+used by `SendAgentMessage`, `InvokeAgent(existing_agent)`, operator ingress, and
+runtime adapters that have an explicitly authorized route.
 
-If a caller needs a result-bearing invocation, a higher-level facade may:
+A caller that needs business completion owns that interpretation above the
+message layer through its own WorkItem, protocol, or application state. The
+runtime does not infer completion from recipient turns, waits, later messages,
+or lifecycle state.
 
-1. create an invocation task or WorkItem correlation;
-2. admit one message through the delivery service; and
-3. wait through the normal task/WorkItem continuation contract.
+### 5.5 Delegation Decision Guidance
 
-That facade must not change the message admission semantics defined here.
+The shared agent-tool prompt guidance defaults to direct execution. Creating or
+invoking another agent is justified by a concrete benefit, not by a requirement
+to use subagents:
 
-A general agent-facing `SendAgentMessage` tool is deferred until a concrete
-fire-and-forget use case justifies a second public messaging entry point.
+| Situation | Default decision |
+| --- | --- |
+| Small serial change or ordinary few-file investigation | Complete it in the current agent. |
+| Independent modules with useful parent work and non-conflicting resources | Delegate a bounded branch and advance the other branch in parallel. |
+| Distinct specialist role/tools/environment, or a large investigation needing context isolation | Prefer a suitable authorized specialist, or create a context using the relevant template when warranted. Merely missing a skill guide calls for loading it locally. |
+| Independent review of a focused question | Define the expected independent perspective and time/token budget; agent review does not replace human approval. |
+
+Before delegation, the handoff or work record identifies the benefit,
+deliverable and acceptance criteria, known evidence and unresolved questions,
+parent-side parallel work (or the concrete non-parallel reason), and ownership
+or serialization of shared files, Cargo/builds, and other contended resources.
+Parents should not redo assigned exploration without a concrete evidence gap,
+contradiction, changed state, or an explicitly scoped independent review.
+Integration, verification, follow-through, and supervised-child cleanup remain
+the delegating agent's responsibility.
+
+Waiting remains valid for unavailable dependencies, shared-resource
+serialization, or justified specialist/review results when no useful independent
+work remains. The guidance does not require unrelated busywork, repeated
+commands, or treating wait counts as evidence of inefficiency.
+
+This is a prompt-level decision rule, not a new scheduler gate, required tool
+field, capability grant, or reason to stop existing tasks. Message provenance,
+authorization, task-result/WaitFor semantics, and supervision boundaries remain
+unchanged. Prompt regressions verify guidance delivery; they do not establish
+an efficiency improvement. Behavioral evaluation needs comparable task samples
+with end-to-end time, duplicated commands, rework, model cost, and parent/child
+deliverables, rather than child or wait counts alone.
 
 ## 6. Message Delivery Request
 
@@ -555,6 +794,13 @@ origin, authority class, correlation, causation, and admission evidence enter
 message admission, transcript storage, target prompt context, and restricted
 audit evidence. Compatibility `trust` must not replace `authority_class`.
 
+Agent sends and existing-agent invocations (including replies and forwards)
+derive `RuntimeInstruction` for the new message. The durable delivery retains
+the caller's original authority separately and records which rule was used to
+write the message. Pre-upgrade agent deliveries without that marker still bind
+against the original label; that label does not grant operator queue admission.
+Direct operator ingress and runtime-owned control messages are unchanged.
+
 Admission authority does not become execution authority. The target runtime
 computes execution permission from the preserved envelope, the target agent's
 capability policy, and the current execution policy. A message admitted from a
@@ -591,6 +837,11 @@ map unauthorized and unknown targets to the same external `not_found` response
 while preserving the internal rejection reason in restricted audit evidence.
 
 ## 8. Delivery Receipt And State
+
+Domain defines delivery state transitions. Storage reads the delivery ledger,
+persists receipts, compares state versions, and updates chain counters on the
+caller's SQLite transaction. Runtime authorizes routes and owns the transaction
+that records the delivery together with its queue and wait-task effects.
 
 The durable receipt is:
 
@@ -638,12 +889,13 @@ rejected
 `consumed` means that the admitted message was incorporated into a target turn.
 It does not mean that requested work completed successfully.
 
-When a delivery backs a result-bearing actor invocation, queue claim also binds
-the delivery to the canonical execution activation and turn in the same
-transaction. The invocation observes that activation's execution outcome and
-continuations; it must not infer completion from the target agent's latest turn,
-global idle state, or a later unrelated runtime error. Delivery state remains
-the incorporation ledger: `consumed` alone is never an invocation result.
+When a delivery bootstraps a result-bearing `new_subagent` invocation, queue
+claim also binds the delivery to the canonical execution activation and turn in
+the same transaction. The child task observes that activation's execution
+outcome and continuations; it must not infer completion from the target agent's
+latest turn, global idle state, or a later unrelated runtime error. Delivery
+state remains the incorporation ledger: `consumed` alone is never a task
+result. Existing-agent message waits do not use this result path.
 
 Adapters may initially return only `queued` or `rejected`, while later
 observation surfaces expose subsequent state.
@@ -716,6 +968,79 @@ sequence. If capacity or durable queue admission is unavailable, the request is
 rejected with a retryable `queue_unavailable` result rather than accepted into
 an untracked backlog.
 
+## 9.1 Message Chain Delivery Budget
+
+Two agents that are prompted to acknowledge each other's messages can wake each
+other without bound: every admitted message is one real activation. The first
+guard is a shared delivery allowance per message chain inside one runtime and
+one SQLite database. It is not a per-agent or global rate limit, not a
+cross-runtime guarantee, and not a hop countdown on routing metadata.
+
+`SendAgentMessage` and `InvokeAgent(existing_agent)` charge one unit per first
+successful enqueue, including the first message of the chain. The first release
+fixes the allowance at 16 accepted deliveries per chain, shared by every branch,
+so `A -> B -> A` stays allowed until the chain allowance is spent. No tool
+accepts a chain identifier, and chain membership never derives from message
+bodies, caller-supplied causation/correlation values, or the target agent.
+
+### Chain Resolution
+
+A delivery belongs to exactly one chain. The runtime resolves it from durable
+evidence in a fixed order:
+
+1. A reply or forward inherits the canonical delivery of the source message the
+   reply route already verified.
+2. Otherwise the caller's live, verified activation supplies one anchor: its
+   main input when that input is a chain source, else the first chain source in
+   persisted admission order. Unrelated sends therefore share one anchor instead
+   of opening a new allowance, and a multi-source batch does not merge distinct
+   chains.
+3. A precise `InvokeAgent(existing_agent)` `TaskResult` continuation, including a
+   formal final-brief completion, takes the chain of the verified
+   `request_delivery_id` recorded for its waiting task. The result itself is not
+   charged and gains no reply route; it only constrains what that activation
+   sends afterwards. Ordinary task results, operator prompts, and historical
+   results that this activation did not admit are not chain sources.
+4. Without a source, the delivery opens a new chain whose ID is its own runtime
+   `delivery_id`. This includes an independent operator turn.
+
+Chain membership does not propagate to timers, `Enqueue`, command or task
+callbacks, subagent creation, or another runtime. A later turn inherits only by
+consuming a message that is already part of the chain.
+
+### Durable Accounting
+
+Accepted deliveries store an internal optional `message_chain_id` inside the
+existing delivery payload. The chain allowance lives in one additional table,
+`agent_message_chain_budgets`, with one row per opened chain. The allowance is
+written when the chain opens, so changing the default later never rewrites an
+existing chain. The table adds no historical backfill, TTL, cascade delete, or
+time-based refill; cancelling an already queued delivery does not return its
+unit.
+
+An accepted delivery is charged in the same write transaction that commits the
+canonical delivery ledger, the target queue entry, and any reply wait. A queue
+transition that does not apply is not charged. Wake and scheduler notification
+still happen only after commit.
+
+The first successful continuation of a pre-upgrade source delivery, which has no
+recorded chain id, uses that source `delivery_id` as a fixed compatibility
+anchor and counts it as the chain's first delivery in the same transaction. A
+recorded chain id whose budget row is missing, or a missing canonical delivery
+for a claimed chain source, is an internal consistency error rather than a new
+allowance. Binaries that predate this contract do not enforce it.
+
+### Exhaustion
+
+An exhausted chain keeps the existing identity, policy, routing, and idempotency
+order. Only a new delivery that would actually be enqueued is refused; a valid
+replay of an accepted delivery still returns its stored receipt even at zero
+remaining allowance. The refusal is recorded in the existing rejection ledger
+with `message_chain_budget_exhausted` and `retryable = false`, together with the
+chain id, delivery id, allowance, and reason and without the message body. The
+target queue, reply waits, and wakes are untouched. Internal consistency or
+database failures are never reported as an exhausted allowance.
+
 ## 10. Lifecycle Fence
 
 Message admission linearizes in the same database transaction that validates
@@ -777,6 +1102,7 @@ agent_stopped
 agent_deleting
 agent_deleted
 queue_unavailable
+message_chain_budget_exhausted
 ```
 
 Each adapter maps these to its protocol while preserving:
@@ -831,6 +1157,7 @@ First-release agent-facing tools:
 
 ```text
 CreateAgent
+SendAgentMessage
 InvokeAgent
 ```
 
@@ -839,8 +1166,9 @@ object qualification only when needed to distinguish the operation. Service
 and domain type names may remain noun-oriented and must not define a second
 tool naming convention.
 
-`InvokeAgent` remains asynchronous despite the result-bearing name: it returns
-a `TaskHandle`, not the terminal result.
+`SendAgentMessage` returns a durable delivery receipt. `InvokeAgent` remains
+asynchronous and returns a typed `TaskHandle`: `agent_message_wait` for an
+existing agent and `actor_invocation` for a newly created supervised child.
 
 ### CLI
 
@@ -858,6 +1186,32 @@ The first implementation does not add authenticated operator HTTP invoke,
 general direct-message, or delivery-receipt surfaces. They may be added later
 when a concrete operator client requires them. Agent-facing HTTP would require
 the same scoped authorization model as native tools.
+
+The operator control prompt endpoint (`POST /api/control/agents/{agent_id}/prompt`)
+classifies outcomes strictly from typed per-request evidence (never error-string
+matching and never treating activation or a prior transaction's commit as
+acceptance of the current request):
+
+- Proven uncommitted transient `MutationOwnerError::Busy` or `Replaced`: `409`
+  with `retryable = true`; identity (`agent_incarnation_mismatch`) and
+  idempotency (`idempotency_conflict`) conflicts remain `409` with
+  `retryable = false`.
+- Prior recoverable `NeedsReconcile` blocking submission while this request is
+  proven uncommitted: `503 agent_reconciliation_pending` with `retryable = true`
+  and `Retry-After: 1`; no automatic server-side retry loop.
+- Same-incarnation, same-request authoritative `Accepted` receipt with only a
+  recoverable post-commit derived publication failure: preserve `200` and the
+  original `message_id`, emit a sanitized `WARN`, and wake reconciliation so
+  the durable message is consumed once after recovery (without claiming
+  execution or re-delivering).
+- Unknown commit outcome (`runtime_db_outcome_unknown` /
+  `runtime_commit_outcome_unknown`) or post-commit invariant/cross-scope
+  violation (`runtime_invariant_violation`): classified `500` with
+  `retryable = false`, preserving known `committed` vs `unknown` commit state.
+- Keyless requests never auto-resend. Materialized prompt attachments are
+  cleaned up only when newly created by the current request, proven uncommitted
+  (or rejected), and confirmed unreferenced by any accepted delivery; accepted
+  or unknown-outcome requests always preserve attachment files.
 
 ### Future Protocol Adapters
 
@@ -942,7 +1296,17 @@ agent-facing adapter is required.
 
 After backfill, rollback, and migration evidence requirements are satisfied:
 
-- remove identity use of `AgentVisibility`;
+- remove identity use of `AgentVisibility` as a runtime gate (completed in #5183:
+  runtime routing, operator delete surface, storage roster/unread/notification/report
+  queries, and cascade deletion now rely on canonical `Supervision`,
+  `LifecycleAttachment`, and `Durability`, while retaining the historical SQLite
+  column `agent_identities.visibility` and serde compatibility aliases for
+  unmigrated database and client compatibility);
+- migrate cascade deletion to `cascade_supervised_children` (`--cascade-supervised-children`,
+  keeping `cascade_private_children` / `--cascade-private-children` as
+  compatibility aliases), matching direct `Supervision` (`Active | CleanupRequired`)
+  with `LifecycleAttachment::SupervisionAttached` and never cascading
+  `Independent` agents even when `Lineage` points to the deleted parent;
 - replace bundled `AgentOwnership` inference with lifecycle attachment and
   supervision;
 - remove `AgentProfilePreset::{PrivateChild, PublicNamed}`;
@@ -1049,7 +1413,8 @@ not be combined with first introducing the replacement state.
 - every active supervised child appears under its lineage parent;
 - operator navigation reaches the child's independent detail and conversation;
 - peer agents cannot enumerate the operator tree without explicit authority;
-- when detach is implemented, detaching lifecycle does not erase lineage;
+- promoting a supervised subagent in place closes its active supervision edge
+  without erasing creation lineage or expanding capability policy;
 - deleted identities stay out of the ordinary tree but retain historical
   evidence.
 
@@ -1079,8 +1444,8 @@ not be combined with first introducing the replacement state.
   persistent independent peer invocation, explicitly authorized peer, external
   binding, and unknown caller follow the initial authorization matrix;
 - an applicable explicit deny overrides an allow and supervision close removes
-  the derived parent grant; when detach is implemented, lifecycle detach does
-  not recreate it;
+  the derived parent grant; atomic in-place promotion closes supervision
+  without recreating the derived parent grant;
 - operator direct message and parent follow-up retain different provenance;
 - target transcript and prompt context preserve origin, authority class,
   correlation, causation, and admission evidence;
@@ -1122,16 +1487,17 @@ The following are not open:
 - direct operator messages preserve operator provenance;
 - delegated children remain ephemeral and supervision-attached by default;
 - stopping an attached child preserves parent lifecycle ownership and the
-  cleanup obligation until deletion or a future explicit detach/persist
-  transition;
+  cleanup obligation until deletion or an explicit atomic promotion transition;
 - invoking an existing agent does not acquire lifecycle authority;
 - invocation completion never implicitly stops or deletes its target;
 - the supervising parent chooses the subagent lifecycle action and the runtime
   durably executes it;
 - canonical relation and policy state uses normalized records;
-- the first release supports reuse, stop, and delete but defers explicit
-  detach/persist;
-- the first native tool surface contains only `CreateAgent` and `InvokeAgent`;
+- lifecycle management supports reuse, stop, delete, and the combined atomic
+  in-place promotion (`holon agent promote`); standalone detach, supervision
+  transfer, automatic promotion, and reverse demotion remain out of scope;
+- the first native tool surface contains `CreateAgent`, `SendAgentMessage`, and
+  `InvokeAgent`;
 - `SpawnAgent` has no versioned agent-facing compatibility window;
 - authenticated operator HTTP invoke is deferred;
 - create, invocation, and internal message delivery are separate state
@@ -1144,9 +1510,17 @@ Adopt one agent identity model, express subagent behavior through explicit
 relations, and deprecate private/public agent classification.
 
 Introduce a dedicated asynchronous message delivery service with idempotent
-receipts and a deletion-aware lifecycle fence, but do not expose a general
-`SendAgentMessage` native tool in the first release.
+receipts and a deletion-aware lifecycle fence, and expose it through
+`SendAgentMessage`.
 
-Expose `CreateAgent` and `InvokeAgent`, remove `SpawnAgent` from the
-agent-facing tool surface without a versioned compatibility window, and defer
-explicit detach/persist plus authenticated operator HTTP invoke.
+Expose `CreateAgent`, `SendAgentMessage`, and `InvokeAgent`; remove `SpawnAgent`
+from the agent-facing tool surface without a versioned compatibility window;
+support only the combined atomic in-place promotion (`holon agent promote`) for
+closing supervision without deletion (keeping standalone detach, supervision
+transfer, automatic promotion, and reverse demotion closed); and defer
+authenticated operator HTTP invoke.
+
+An active retained child may carry `cleanup_required` supervision when its
+supervisor is unavailable. This records unresolved responsibility while leaving
+identity and data retained; it does not authorize automatic deletion or ownership
+transfer. See [subagent reclamation](./subagent-residency-and-reclamation.md).

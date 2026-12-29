@@ -1,4 +1,10 @@
-use std::{future::Future, sync::Arc};
+use std::{
+    future::Future,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+};
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -38,6 +44,7 @@ fn run_request(text: impl Into<String>) -> RunOnceRequest {
         create_agent: false,
         template: None,
         max_turns: None,
+        timeout_seconds: None,
         wait_for_tasks: true,
         workspace_root: None,
         cwd: None,
@@ -91,7 +98,7 @@ async fn run_once_returns_completed_text_for_simple_prompt() -> Result<()> {
         .list_agents()
         .await?
         .into_iter()
-        .map(|summary| summary.identity.agent_id)
+        .map(|summary| summary.identity.agent_id.clone())
         .collect::<Vec<_>>();
     assert!(!listed_agents.iter().any(|id| id == &response.agent_id));
     Ok(())
@@ -103,6 +110,7 @@ struct TokenReportingProvider;
 impl AgentProvider for TokenReportingProvider {
     async fn complete_turn(&self, _request: ProviderTurnRequest) -> Result<ProviderTurnResponse> {
         Ok(ProviderTurnResponse {
+            normalized_token_usage: None,
             blocks: vec![ModelBlock::Text {
                 text: "token counted result".into(),
             }],
@@ -115,6 +123,82 @@ impl AgentProvider for TokenReportingProvider {
             request_diagnostics: None,
         })
     }
+}
+
+struct DelayedProvider {
+    calls: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl AgentProvider for DelayedProvider {
+    async fn complete_turn(&self, _request: ProviderTurnRequest) -> Result<ProviderTurnResponse> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        if call == 0 {
+            sleep(Duration::from_millis(1_300)).await;
+        }
+        Ok(ProviderTurnResponse {
+            normalized_token_usage: None,
+            blocks: vec![ModelBlock::Text {
+                text: if call == 0 {
+                    "initial result".into()
+                } else {
+                    "timeout follow-up result".into()
+                },
+            }],
+            stop_reason: None,
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_usage: None,
+            provider_message_id: None,
+            provider_request_id: None,
+            request_diagnostics: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn run_once_injects_soft_timeout_follow_up_and_completes() -> Result<()> {
+    let test_config = test_config();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let host = RuntimeHost::new_with_provider(
+        test_config.config().clone(),
+        Arc::new(DelayedProvider {
+            calls: calls.clone(),
+        }),
+    )?;
+    let mut request = run_request("hello");
+    request.timeout_seconds = Some(1);
+
+    let response = run_once_with_host(host, request).await?;
+
+    eprintln!("soft-timeout response: {response:?}");
+    eprintln!("soft-timeout calls: {}", calls.load(Ordering::SeqCst));
+    assert_eq!(response.final_status, RunFinalStatus::Completed);
+    assert!(response.final_text.contains("timeout follow-up result"));
+    assert!(calls.load(Ordering::SeqCst) >= 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn run_once_does_not_inject_soft_timeout_after_max_turns() -> Result<()> {
+    let test_config = test_config();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let host = RuntimeHost::new_with_provider(
+        test_config.config().clone(),
+        Arc::new(DelayedProvider {
+            calls: calls.clone(),
+        }),
+    )?;
+    let mut request = run_request("hello");
+    request.max_turns = Some(1);
+    request.timeout_seconds = Some(1);
+
+    let response = run_once_with_host(host, request).await?;
+
+    assert_eq!(response.final_status, RunFinalStatus::Completed);
+    assert_eq!(response.final_text, "initial result");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    Ok(())
 }
 
 #[tokio::test]
@@ -182,6 +266,7 @@ impl AgentProvider for WorkItemDeliverySummaryProvider {
     async fn complete_turn(&self, request: ProviderTurnRequest) -> Result<ProviderTurnResponse> {
         if request.tools.is_empty() {
             return Ok(ProviderTurnResponse {
+                normalized_token_usage: None,
                 blocks: vec![ModelBlock::Text {
                     text: "Implemented broad prompt/context snapshot coverage, then fixed annotation warnings in a later continuation. Verification: focused tests passed.".into(),
                 }],
@@ -203,6 +288,7 @@ impl AgentProvider for WorkItemDeliverySummaryProvider {
             .expect("test should seed a work item id before provider use");
         if *self.after_completion.lock().await {
             return Ok(ProviderTurnResponse {
+                normalized_token_usage: None,
                 blocks: vec![ModelBlock::Text {
                     text: "Fixed two test annotation issues.".into(),
                 }],
@@ -219,6 +305,7 @@ impl AgentProvider for WorkItemDeliverySummaryProvider {
             *self.complete_next.lock().await = false;
             *self.after_completion.lock().await = true;
             return Ok(ProviderTurnResponse {
+                normalized_token_usage: None,
                 blocks: vec![
                     ModelBlock::Text {
                         text: "Implemented broad prompt/context snapshot coverage".into(),
@@ -230,6 +317,7 @@ impl AgentProvider for WorkItemDeliverySummaryProvider {
                             "work_item_id": work_item_id.clone()
                         }),
                         kind: holon::provider::ModelToolCallKind::Function,
+                        provider_data: None,
                     },
                 ],
                 stop_reason: None,
@@ -256,6 +344,7 @@ impl AgentProvider for WorkItemDeliverySummaryProvider {
                         "blocked_by": "Main implementation is in place; annotations still need cleanup."
                     }),
                     kind: holon::provider::ModelToolCallKind::Function,
+                    provider_data: None,
                 },
             ],
             _ => vec![ModelBlock::Text {
@@ -265,6 +354,7 @@ impl AgentProvider for WorkItemDeliverySummaryProvider {
         };
 
         Ok(ProviderTurnResponse {
+            normalized_token_usage: None,
             blocks,
             stop_reason: None,
             input_tokens: 100,
@@ -277,8 +367,16 @@ impl AgentProvider for WorkItemDeliverySummaryProvider {
     }
 }
 
-#[tokio::test]
-async fn run_once_prefers_completed_work_item_result_brief_over_latest_turn_text() -> Result<()> {
+#[test]
+fn run_once_prefers_completed_work_item_result_brief_over_latest_turn_text() -> Result<()> {
+    run_on_large_stack(
+        "run-once-work-item-brief-preference",
+        assert_run_once_prefers_completed_work_item_result_brief_over_latest_turn_text,
+    )
+}
+
+async fn assert_run_once_prefers_completed_work_item_result_brief_over_latest_turn_text(
+) -> Result<()> {
     let test_config = test_config();
     let provider = Arc::new(WorkItemDeliverySummaryProvider::new());
     let host = RuntimeHost::new_with_provider(test_config.config().clone(), provider.clone())?;
@@ -383,87 +481,6 @@ async fn run_once_surfaces_runtime_error_as_failed_delivery() -> Result<()> {
     Ok(())
 }
 
-struct FileEditingProvider {
-    calls: Mutex<usize>,
-}
-
-impl FileEditingProvider {
-    fn new() -> Self {
-        Self {
-            calls: Mutex::new(0),
-        }
-    }
-}
-
-#[async_trait]
-impl AgentProvider for FileEditingProvider {
-    async fn complete_turn(&self, _request: ProviderTurnRequest) -> Result<ProviderTurnResponse> {
-        let mut calls = self.calls.lock().await;
-        *calls += 1;
-        if *calls == 1 {
-            return Ok(ProviderTurnResponse {
-                blocks: vec![
-                    ModelBlock::ToolUse {
-                        id: "patch-1".into(),
-                        name: "ApplyPatch".into(),
-                        input: json!({
-                            "patch": "--- /dev/null\n+++ b/notes/result.txt\n@@ -0,0 +1,1 @@\n+hello from holon\n"
-                        }),
-                        kind: holon::provider::ModelToolCallKind::Function,
-                    },
-                    ModelBlock::ToolUse {
-                        id: "read-1".into(),
-                        name: "ExecCommand".into(),
-                        input: json!({
-                            "cmd": "cat notes/result.txt",
-                            "workdir": "."
-                        }),
-                        kind: holon::provider::ModelToolCallKind::Function,
-                    },
-                ],
-                stop_reason: None,
-                input_tokens: 100,
-                output_tokens: 50,
-                cache_usage: None,
-                provider_message_id: None,
-                provider_request_id: None,
-                request_diagnostics: None,
-            });
-        }
-
-        Ok(ProviderTurnResponse {
-            blocks: vec![ModelBlock::Text {
-                text: "file tools complete".into(),
-            }],
-            stop_reason: None,
-            input_tokens: 100,
-            output_tokens: 50,
-            cache_usage: None,
-            provider_message_id: None,
-            provider_request_id: None,
-            request_diagnostics: None,
-        })
-    }
-}
-
-#[tokio::test]
-async fn run_once_collects_changed_files_from_mutating_tools() -> Result<()> {
-    let test_config = test_config();
-    let host = RuntimeHost::new_with_provider(
-        test_config.config().clone(),
-        Arc::new(FileEditingProvider::new()),
-    )?;
-
-    let response = run_once_with_host(host, run_request("write a file")).await?;
-
-    assert_eq!(response.final_status, RunFinalStatus::Completed);
-    assert!(response
-        .changed_files
-        .iter()
-        .any(|path| path.ends_with("notes/result.txt")));
-    Ok(())
-}
-
 struct MultiMutatingToolsProvider {
     calls: Mutex<usize>,
 }
@@ -483,6 +500,7 @@ impl AgentProvider for MultiMutatingToolsProvider {
         *calls += 1;
         if *calls == 1 {
             return Ok(ProviderTurnResponse {
+                normalized_token_usage: None,
                 blocks: vec![
                     ModelBlock::ToolUse {
                         id: "patch-1".into(),
@@ -491,6 +509,17 @@ impl AgentProvider for MultiMutatingToolsProvider {
                             "patch": "--- /dev/null\n+++ b/notes/result.txt\n@@ -0,0 +1,1 @@\n+alpha\n"
                         }),
                         kind: holon::provider::ModelToolCallKind::Function,
+                        provider_data: None,
+                    },
+                    ModelBlock::ToolUse {
+                        id: "read-1".into(),
+                        name: "ExecCommand".into(),
+                        input: json!({
+                            "cmd": "cat notes/result.txt",
+                            "workdir": "."
+                        }),
+                        kind: holon::provider::ModelToolCallKind::Function,
+                        provider_data: None,
                     },
                     ModelBlock::ToolUse {
                         id: "patch-2".into(),
@@ -499,6 +528,7 @@ impl AgentProvider for MultiMutatingToolsProvider {
                             "patch": "--- a/notes/result.txt\n+++ b/notes/result.txt\n@@ -1,1 +1,1 @@\n-alpha\n+beta\n"
                         }),
                         kind: holon::provider::ModelToolCallKind::Function,
+                        provider_data: None,
                     },
                     ModelBlock::ToolUse {
                         id: "patch-3".into(),
@@ -507,6 +537,7 @@ impl AgentProvider for MultiMutatingToolsProvider {
                             "patch": "--- /dev/null\n+++ b/notes/extra.txt\n@@ -0,0 +1,1 @@\n+gamma\n"
                         }),
                         kind: holon::provider::ModelToolCallKind::Function,
+                        provider_data: None,
                     },
                 ],
                 stop_reason: None,
@@ -520,6 +551,7 @@ impl AgentProvider for MultiMutatingToolsProvider {
         }
 
         Ok(ProviderTurnResponse {
+            normalized_token_usage: None,
             blocks: vec![ModelBlock::Text {
                 text: "multiple mutating tools complete".into(),
             }],
@@ -534,8 +566,15 @@ impl AgentProvider for MultiMutatingToolsProvider {
     }
 }
 
-#[tokio::test]
-async fn run_once_collects_changed_files_from_multiple_mutating_tools() -> Result<()> {
+#[test]
+fn run_once_collects_changed_files_from_multiple_mutating_tools() -> Result<()> {
+    run_on_large_stack(
+        "run-once-changed-files-from-multiple-mutating-tools",
+        assert_run_once_collects_changed_files_from_multiple_mutating_tools,
+    )
+}
+
+async fn assert_run_once_collects_changed_files_from_multiple_mutating_tools() -> Result<()> {
     let test_config = test_config();
     let workspace_dir = test_config.workspace_dir().to_path_buf();
     let host = RuntimeHost::new_with_provider(
@@ -594,6 +633,7 @@ impl AgentProvider for TerminalDeliveryProvider {
 
         match *calls {
             1 => Ok(ProviderTurnResponse {
+                normalized_token_usage: None,
                 blocks: vec![
                     ModelBlock::ToolUse {
                         id: "patch-1".into(),
@@ -602,6 +642,7 @@ impl AgentProvider for TerminalDeliveryProvider {
                             "patch": "--- /dev/null\n+++ b/notes/result.txt\n@@ -0,0 +1,1 @@\n+hello from holon\n"
                         }),
                         kind: holon::provider::ModelToolCallKind::Function,
+                        provider_data: None,
                     },
                     ModelBlock::ToolUse {
                         id: "verify-1".into(),
@@ -611,6 +652,7 @@ impl AgentProvider for TerminalDeliveryProvider {
                             "login": false
                         }),
                         kind: holon::provider::ModelToolCallKind::Function,
+                        provider_data: None,
                     },
                 ],
                 stop_reason: None,
@@ -622,6 +664,7 @@ impl AgentProvider for TerminalDeliveryProvider {
             request_diagnostics: None,
             }),
             2 => Ok(ProviderTurnResponse {
+                normalized_token_usage: None,
                 blocks: vec![
                     ModelBlock::Text {
                         text: "Perfect! All tests pass. Let me create a summary document of what was changed:".into(),
@@ -633,6 +676,7 @@ impl AgentProvider for TerminalDeliveryProvider {
                             "reason": "sleep requested"
                         }),
                         kind: holon::provider::ModelToolCallKind::Function,
+                        provider_data: None,
                     },
                 ],
                 stop_reason: None,
@@ -644,18 +688,6 @@ impl AgentProvider for TerminalDeliveryProvider {
             request_diagnostics: None,
             }),
             _ => panic!("unexpected extra provider round: {:?}", request.tools),
-        }
-    }
-}
-
-struct EmptyTerminalDeliveryProvider {
-    calls: Mutex<usize>,
-}
-
-impl EmptyTerminalDeliveryProvider {
-    fn new() -> Self {
-        Self {
-            calls: Mutex::new(0),
         }
     }
 }
@@ -680,6 +712,7 @@ impl AgentProvider for SleepOnlyTerminalProvider {
 
         match *calls {
             1 => Ok(ProviderTurnResponse {
+                normalized_token_usage: None,
                 blocks: vec![ModelBlock::ToolUse {
                     id: "patch-1".into(),
                     name: "ApplyPatch".into(),
@@ -687,6 +720,7 @@ impl AgentProvider for SleepOnlyTerminalProvider {
                         "patch": "--- /dev/null\n+++ b/notes/result.txt\n@@ -0,0 +1,1 @@\n+hello from holon\n"
                     }),
                     kind: holon::provider::ModelToolCallKind::Function,
+                    provider_data: None,
                 }],
                 stop_reason: None,
                 input_tokens: 100,
@@ -697,6 +731,7 @@ impl AgentProvider for SleepOnlyTerminalProvider {
                 request_diagnostics: None,
             }),
             2 => Ok(ProviderTurnResponse {
+                normalized_token_usage: None,
                 blocks: vec![ModelBlock::ToolUse {
                     id: "sleep-1".into(),
                     name: "Sleep".into(),
@@ -704,6 +739,7 @@ impl AgentProvider for SleepOnlyTerminalProvider {
                         "reason": "sleep requested"
                     }),
                     kind: holon::provider::ModelToolCallKind::Function,
+                    provider_data: None,
                 }],
                 stop_reason: None,
                 input_tokens: 100,
@@ -718,70 +754,16 @@ impl AgentProvider for SleepOnlyTerminalProvider {
     }
 }
 
-#[async_trait]
-impl AgentProvider for EmptyTerminalDeliveryProvider {
-    async fn complete_turn(&self, request: ProviderTurnRequest) -> Result<ProviderTurnResponse> {
-        let mut calls = self.calls.lock().await;
-        *calls += 1;
-
-        match *calls {
-            1 => Ok(ProviderTurnResponse {
-                blocks: vec![
-                    ModelBlock::ToolUse {
-                        id: "patch-1".into(),
-                        name: "ApplyPatch".into(),
-                        input: json!({
-                            "patch": "--- /dev/null\n+++ b/notes/result.txt\n@@ -0,0 +1,1 @@\n+hello from holon\n"
-                        }),
-                        kind: holon::provider::ModelToolCallKind::Function,
-                    },
-                    ModelBlock::ToolUse {
-                        id: "verify-1".into(),
-                        name: "ExecCommand".into(),
-                        input: json!({
-                            "cmd": "printf tests_passed",
-                            "login": false
-                        }),
-                        kind: holon::provider::ModelToolCallKind::Function,
-                    },
-                ],
-                stop_reason: None,
-                input_tokens: 100,
-                output_tokens: 50,
-                cache_usage: None,
-                provider_message_id: None,
-                provider_request_id: None,
-                request_diagnostics: None,
-            }),
-            2 => Ok(ProviderTurnResponse {
-                blocks: vec![
-                    ModelBlock::Text {
-                        text: "Verification is done. I'll package the final answer now.".into(),
-                    },
-                    ModelBlock::ToolUse {
-                        id: "sleep-1".into(),
-                        name: "Sleep".into(),
-                        input: json!({
-                            "reason": "sleep requested"
-                        }),
-                        kind: holon::provider::ModelToolCallKind::Function,
-                    },
-                ],
-                stop_reason: None,
-                input_tokens: 100,
-                output_tokens: 50,
-                cache_usage: None,
-                provider_message_id: None,
-                provider_request_id: None,
-                request_diagnostics: None,
-            }),
-            _ => panic!("unexpected extra provider round: {:?}", request.tools),
-        }
-    }
+#[test]
+fn run_once_uses_last_assistant_message_without_terminal_delivery_round() -> Result<()> {
+    run_on_large_stack(
+        "run-once-last-assistant-message-without-delivery-round",
+        assert_run_once_uses_last_assistant_message_without_terminal_delivery_round,
+    )
 }
 
-#[tokio::test]
-async fn run_once_uses_last_assistant_message_without_terminal_delivery_round() -> Result<()> {
+async fn assert_run_once_uses_last_assistant_message_without_terminal_delivery_round() -> Result<()>
+{
     let test_config = test_config();
     let host = RuntimeHost::new_with_provider(
         test_config.config().clone(),
@@ -798,26 +780,15 @@ async fn run_once_uses_last_assistant_message_without_terminal_delivery_round() 
     Ok(())
 }
 
-#[tokio::test]
-async fn run_once_keeps_last_assistant_message_without_structured_fallback() -> Result<()> {
-    let test_config = test_config();
-    let host = RuntimeHost::new_with_provider(
-        test_config.config().clone(),
-        Arc::new(EmptyTerminalDeliveryProvider::new()),
-    )?;
-
-    let response = run_once_with_host(host, run_request("write and verify a file")).await?;
-
-    assert_eq!(response.final_status, RunFinalStatus::Completed);
-    assert_eq!(
-        response.final_text,
-        "Verification is done. I'll package the final answer now."
-    );
-    Ok(())
+#[test]
+fn run_once_leaves_final_text_empty_without_assistant_text() -> Result<()> {
+    run_on_large_stack(
+        "run-once-final-text-empty-without-assistant-text",
+        assert_run_once_leaves_final_text_empty_without_assistant_text,
+    )
 }
 
-#[tokio::test]
-async fn run_once_leaves_final_text_empty_without_assistant_text() -> Result<()> {
+async fn assert_run_once_leaves_final_text_empty_without_assistant_text() -> Result<()> {
     let test_config = test_config();
     let host = RuntimeHost::new_with_provider(
         test_config.config().clone(),
@@ -854,6 +825,7 @@ impl AgentProvider for SleepTaskProvider {
             assert!(request.tools.iter().all(|tool| tool.name != "Sleep"));
             assert!(request.tools.iter().any(|tool| tool.name == "WaitFor"));
             return Ok(ProviderTurnResponse {
+                normalized_token_usage: None,
                 blocks: vec![ModelBlock::ToolUse {
                     id: "task-1".into(),
                     name: "Sleep".into(),
@@ -862,6 +834,7 @@ impl AgentProvider for SleepTaskProvider {
                         "duration_ms": self.duration_ms
                     }),
                     kind: holon::provider::ModelToolCallKind::Function,
+                    provider_data: None,
                 }],
                 stop_reason: None,
                 input_tokens: 100,
@@ -874,6 +847,7 @@ impl AgentProvider for SleepTaskProvider {
         }
 
         Ok(ProviderTurnResponse {
+            normalized_token_usage: None,
             blocks: vec![ModelBlock::Text {
                 text: "sleep finished".into(),
             }],
@@ -888,20 +862,44 @@ impl AgentProvider for SleepTaskProvider {
     }
 }
 
-#[tokio::test]
-async fn run_once_waits_for_background_tasks_by_default() -> Result<()> {
-    let test_config = test_config();
-    let host = RuntimeHost::new_with_provider(
-        test_config.config().clone(),
-        Arc::new(SleepTaskProvider::new(50)),
-    )?;
+#[test]
+fn run_once_surfaces_sleep_reason_and_session_local_wake() -> Result<()> {
+    run_on_large_stack(
+        "run-once-surfaces-sleep-reason-and-session-local-wake",
+        assert_run_once_surfaces_sleep_reason_and_session_local_wake,
+    )
+}
 
-    let response = run_once_with_host(host, run_request("create a short task")).await?;
+async fn assert_run_once_surfaces_sleep_reason_and_session_local_wake() -> Result<()> {
+    for (case, wait_for_tasks) in [("default_wait", true), ("no_wait", false)] {
+        let test_config = test_config();
+        let host = RuntimeHost::new_with_provider(
+            test_config.config().clone(),
+            Arc::new(SleepTaskProvider::new(50)),
+        )?;
 
-    assert_eq!(response.final_status, RunFinalStatus::Completed);
-    assert_eq!(response.final_text, "sleep finished");
-    assert_eq!(response.sleep_reason.as_deref(), Some("background nap"));
-    assert!(response.tasks.is_empty());
+        let response = run_once_with_host(
+            host,
+            RunOnceRequest {
+                wait_for_tasks,
+                ..run_request("create a short sleep")
+            },
+        )
+        .await?;
+
+        assert_eq!(
+            response.final_status,
+            RunFinalStatus::Completed,
+            "case={case}"
+        );
+        assert_eq!(response.final_text, "sleep finished", "case={case}");
+        assert_eq!(
+            response.sleep_reason.as_deref(),
+            Some("background nap"),
+            "case={case}"
+        );
+        assert!(response.tasks.is_empty(), "case={case}");
+    }
     Ok(())
 }
 
@@ -927,6 +925,7 @@ impl AgentProvider for CommandTaskProvider {
         if *calls == 1 {
             assert!(request.tools.iter().any(|tool| tool.name == "ExecCommand"));
             return Ok(ProviderTurnResponse {
+                normalized_token_usage: None,
                 blocks: vec![ModelBlock::ToolUse {
                     id: "task-1".into(),
                     name: "ExecCommand".into(),
@@ -939,6 +938,7 @@ impl AgentProvider for CommandTaskProvider {
                         "max_output_tokens": 256
                     }),
                     kind: holon::provider::ModelToolCallKind::Function,
+                    provider_data: None,
                 }],
                 stop_reason: None,
                 input_tokens: 100,
@@ -951,6 +951,7 @@ impl AgentProvider for CommandTaskProvider {
         }
 
         Ok(ProviderTurnResponse {
+            normalized_token_usage: None,
             blocks: vec![ModelBlock::Text {
                 text: "command task queued".into(),
             }],
@@ -965,8 +966,15 @@ impl AgentProvider for CommandTaskProvider {
     }
 }
 
-#[tokio::test]
-async fn run_once_waits_for_command_tasks_by_default() -> Result<()> {
+#[test]
+fn run_once_waits_for_command_tasks_by_default() -> Result<()> {
+    run_on_large_stack(
+        "run-once-waits-for-command-tasks-by-default",
+        assert_run_once_waits_for_command_tasks_by_default,
+    )
+}
+
+async fn assert_run_once_waits_for_command_tasks_by_default() -> Result<()> {
     let test_config = test_config();
     let host = RuntimeHost::new_with_provider(
         test_config.config().clone(),
@@ -975,7 +983,11 @@ async fn run_once_waits_for_command_tasks_by_default() -> Result<()> {
 
     let response = run_once_with_host(host, run_request("create a managed command task")).await?;
 
-    assert_eq!(response.final_status, RunFinalStatus::Completed);
+    assert_eq!(
+        response.final_status,
+        RunFinalStatus::Completed,
+        "{response:#?}"
+    );
     assert_eq!(response.tasks.len(), 1);
     assert_eq!(response.tasks[0].task.kind, "command_task");
     assert_eq!(response.tasks[0].task.status, TaskStatus::Completed);
@@ -983,36 +995,15 @@ async fn run_once_waits_for_command_tasks_by_default() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn run_once_no_wait_does_not_interrupt_session_local_sleep() -> Result<()> {
-    let test_config = test_config();
-    let host = RuntimeHost::new_with_provider(
-        test_config.config().clone(),
-        Arc::new(SleepTaskProvider::new(500)),
-    )?;
-
-    let response = run_once_with_host(
-        host,
-        RunOnceRequest {
-            wait_for_tasks: false,
-            ..run_request("create a long task")
-        },
+#[test]
+fn run_once_no_wait_stops_unfinished_command_tasks_before_exit() -> Result<()> {
+    run_on_large_stack(
+        "run-once-no-wait-stops-unfinished-command-tasks",
+        assert_run_once_no_wait_stops_unfinished_command_tasks_before_exit,
     )
-    .await?;
-
-    assert_eq!(response.final_status, RunFinalStatus::Completed);
-    assert!(
-        response.final_text.is_empty() || response.final_text == "sleep finished",
-        "unexpected final_text: {:?}",
-        response.final_text
-    );
-    assert_eq!(response.sleep_reason.as_deref(), Some("background nap"));
-    assert!(response.tasks.is_empty());
-    Ok(())
 }
 
-#[tokio::test]
-async fn run_once_no_wait_stops_unfinished_command_tasks_before_exit() -> Result<()> {
+async fn assert_run_once_no_wait_stops_unfinished_command_tasks_before_exit() -> Result<()> {
     let test_config = test_config();
     let host = RuntimeHost::new_with_provider(
         test_config.config().clone(),
@@ -1042,32 +1033,16 @@ async fn run_once_no_wait_stops_unfinished_command_tasks_before_exit() -> Result
     Ok(())
 }
 
-#[tokio::test]
-async fn run_once_no_wait_allows_short_tasks_to_finish_during_quiescence() -> Result<()> {
-    let test_config = test_config();
-    let host = RuntimeHost::new_with_provider(
-        test_config.config().clone(),
-        Arc::new(SleepTaskProvider::new(50)),
-    )?;
-
-    let response = run_once_with_host(
-        host,
-        RunOnceRequest {
-            wait_for_tasks: false,
-            ..run_request("create a short task")
-        },
+#[test]
+fn run_once_no_wait_allows_short_command_tasks_to_finish_during_quiescence() -> Result<()> {
+    run_on_large_stack(
+        "run-once-no-wait-allows-short-command-tasks-during-quiescence",
+        assert_run_once_no_wait_allows_short_command_tasks_to_finish_during_quiescence,
     )
-    .await?;
-
-    assert_eq!(response.final_status, RunFinalStatus::Completed);
-    assert_eq!(response.final_text, "sleep finished");
-    assert_eq!(response.sleep_reason.as_deref(), Some("background nap"));
-    assert!(response.tasks.is_empty());
-    Ok(())
 }
 
-#[tokio::test]
-async fn run_once_no_wait_allows_short_command_tasks_to_finish_during_quiescence() -> Result<()> {
+async fn assert_run_once_no_wait_allows_short_command_tasks_to_finish_during_quiescence(
+) -> Result<()> {
     let test_config = test_config();
     let host = RuntimeHost::new_with_provider(
         test_config.config().clone(),
@@ -1085,7 +1060,11 @@ async fn run_once_no_wait_allows_short_command_tasks_to_finish_during_quiescence
     )
     .await?;
 
-    assert_eq!(response.final_status, RunFinalStatus::Completed);
+    assert_eq!(
+        response.final_status,
+        RunFinalStatus::Completed,
+        "{response:#?}"
+    );
     assert_eq!(response.tasks.len(), 1);
     assert_eq!(response.tasks[0].task.kind, "command_task");
     assert_eq!(response.tasks[0].task.status, TaskStatus::Completed);
@@ -1144,6 +1123,7 @@ impl AgentProvider for DelegatedRunOnceProvider {
         if request.tools.is_empty() {
             sleep(Duration::from_millis(100)).await;
             return Ok(ProviderTurnResponse {
+                normalized_token_usage: None,
                 blocks: vec![ModelBlock::Text {
                     text: "child delegated result".into(),
                 }],
@@ -1161,6 +1141,7 @@ impl AgentProvider for DelegatedRunOnceProvider {
         *parent_calls += 1;
         match *parent_calls {
             1 => Ok(ProviderTurnResponse {
+                normalized_token_usage: None,
                 blocks: vec![ModelBlock::ToolUse {
                     id: "task-1".into(),
                     name: "InvokeAgent".into(),
@@ -1172,6 +1153,7 @@ impl AgentProvider for DelegatedRunOnceProvider {
                         "initial_message": "delegated-child"
                     }),
                     kind: holon::provider::ModelToolCallKind::Function,
+                    provider_data: None,
                 }],
                 stop_reason: None,
                 input_tokens: 100,
@@ -1182,6 +1164,7 @@ impl AgentProvider for DelegatedRunOnceProvider {
                 request_diagnostics: None,
             }),
             _ => Ok(ProviderTurnResponse {
+                normalized_token_usage: None,
                 blocks: vec![ModelBlock::Text {
                     text: "parent final result".into(),
                 }],
@@ -1211,13 +1194,16 @@ impl AgentProvider for TwoRoundProvider {
         let mut calls = self.calls.lock().await;
         *calls += 1;
         if *calls == 1 {
-            assert!(request.tools.iter().any(|tool| tool.name == "GetAgent"));
+            assert!(request.tools.iter().any(|tool| tool.name == "WaitFor"));
+            assert!(!request.tools.iter().any(|tool| tool.name == "GetAgent"));
             return Ok(ProviderTurnResponse {
+                normalized_token_usage: None,
                 blocks: vec![ModelBlock::ToolUse {
                     id: "tool-1".into(),
                     name: "GetAgent".into(),
                     input: json!({}),
                     kind: holon::provider::ModelToolCallKind::Function,
+                    provider_data: None,
                 }],
                 stop_reason: None,
                 input_tokens: 100,
@@ -1229,6 +1215,7 @@ impl AgentProvider for TwoRoundProvider {
             });
         }
         Ok(ProviderTurnResponse {
+            normalized_token_usage: None,
             blocks: vec![ModelBlock::Text {
                 text: "two rounds complete".into(),
             }],
@@ -1244,81 +1231,35 @@ impl AgentProvider for TwoRoundProvider {
 }
 
 #[tokio::test]
-async fn run_once_reports_completed_when_final_result_is_below_max_turns() -> Result<()> {
-    let test_config = test_config();
-    let host = RuntimeHost::new_with_provider(
-        test_config.config().clone(),
-        Arc::new(StubProvider::new("stub result")),
-    )?;
+async fn run_once_reports_completed_at_and_below_max_turns() -> Result<()> {
+    for (case, max_turns) in [
+        ("below_max_turns", Some(2)),
+        ("on_max_turn_boundary", Some(1)),
+    ] {
+        let test_config = test_config();
+        let host = RuntimeHost::new_with_provider(
+            test_config.config().clone(),
+            Arc::new(StubProvider::new("stub result")),
+        )?;
 
-    let response = run_once_with_host(
-        host,
-        RunOnceRequest {
-            max_turns: Some(2),
-            ..run_request("hello")
-        },
-    )
-    .await?;
+        let response = run_once_with_host(
+            host,
+            RunOnceRequest {
+                max_turns,
+                ..run_request("hello")
+            },
+        )
+        .await?;
 
-    assert_eq!(response.final_status, RunFinalStatus::Completed);
-    assert_eq!(response.final_text, "stub result");
-    assert_eq!(response.model_rounds, 1);
+        assert_eq!(
+            response.final_status,
+            RunFinalStatus::Completed,
+            "case={case}"
+        );
+        assert_eq!(response.final_text, "stub result", "case={case}");
+        assert_eq!(response.model_rounds, 1, "case={case}");
+    }
     Ok(())
-}
-
-#[tokio::test]
-async fn run_once_reports_completed_when_final_result_lands_on_max_turn_boundary() -> Result<()> {
-    let test_config = test_config();
-    let host = RuntimeHost::new_with_provider(
-        test_config.config().clone(),
-        Arc::new(StubProvider::new("stub result")),
-    )?;
-
-    let response = run_once_with_host(
-        host,
-        RunOnceRequest {
-            max_turns: Some(1),
-            ..run_request("hello")
-        },
-    )
-    .await?;
-
-    assert_eq!(response.final_status, RunFinalStatus::Completed);
-    assert_eq!(response.final_text, "stub result");
-    assert_eq!(response.model_rounds, 1);
-    Ok(())
-}
-
-async fn assert_run_once_reports_completed_when_final_text_arrives_after_last_allowed_model_round(
-) -> Result<()> {
-    let test_config = test_config();
-    let host = RuntimeHost::new_with_provider(
-        test_config.config().clone(),
-        Arc::new(TwoRoundProvider::new()),
-    )?;
-
-    let response = run_once_with_host(
-        host,
-        RunOnceRequest {
-            max_turns: Some(2),
-            ..run_request("two round prompt")
-        },
-    )
-    .await?;
-
-    assert_eq!(response.final_status, RunFinalStatus::Completed);
-    assert_eq!(response.final_text, "two rounds complete");
-    assert_eq!(response.model_rounds, 2);
-    Ok(())
-}
-
-#[test]
-fn run_once_reports_completed_when_final_text_arrives_after_last_allowed_model_round() -> Result<()>
-{
-    run_on_large_stack(
-        "run-once-final-text-after-last-model-round",
-        assert_run_once_reports_completed_when_final_text_arrives_after_last_allowed_model_round,
-    )
 }
 
 async fn assert_run_once_multi_round_single_turn_does_not_exceed_max_turns() -> Result<()> {
@@ -1357,8 +1298,15 @@ fn run_once_multi_round_single_turn_does_not_exceed_max_turns() -> Result<()> {
     )
 }
 
-#[tokio::test]
-async fn run_once_injects_turn_budget_warning_on_last_allowed_turn() -> Result<()> {
+#[test]
+fn run_once_injects_turn_budget_warning_on_last_allowed_turn() -> Result<()> {
+    run_on_large_stack(
+        "run-once-turn-budget-warning-on-last-allowed-turn",
+        assert_run_once_injects_turn_budget_warning_on_last_allowed_turn,
+    )
+}
+
+async fn assert_run_once_injects_turn_budget_warning_on_last_allowed_turn() -> Result<()> {
     // With max_turns=1, the single turn is the last allowed turn.
     // The budget warning is injected via the runtime_reminder projection path
     // on round 2+ within that turn.
@@ -1382,8 +1330,15 @@ async fn run_once_injects_turn_budget_warning_on_last_allowed_turn() -> Result<(
     Ok(())
 }
 
-#[tokio::test]
-async fn run_once_allows_terminal_task_result_turn_at_budget_boundary() -> Result<()> {
+#[test]
+fn run_once_allows_terminal_task_result_turn_at_budget_boundary() -> Result<()> {
+    run_on_large_stack(
+        "run-once-terminal-task-result-turn-at-budget-boundary",
+        assert_run_once_allows_terminal_task_result_turn_at_budget_boundary,
+    )
+}
+
+async fn assert_run_once_allows_terminal_task_result_turn_at_budget_boundary() -> Result<()> {
     let test_config = test_config();
     let host = RuntimeHost::new_with_provider(
         test_config.config().clone(),
@@ -1399,7 +1354,11 @@ async fn run_once_allows_terminal_task_result_turn_at_budget_boundary() -> Resul
     )
     .await?;
 
-    assert_eq!(response.final_status, RunFinalStatus::Completed);
+    assert_eq!(
+        response.final_status,
+        RunFinalStatus::Completed,
+        "{response:#?}"
+    );
     assert_eq!(response.final_text, "command task queued");
     assert_eq!(response.tasks.len(), 1);
     assert_eq!(response.tasks[0].task.kind, "command_task");
@@ -1429,6 +1388,7 @@ impl AgentProvider for BudgetWarningCheckProvider {
             // Round 1: make a no-op tool call so the budget warning is
             // injected on round 2 via the runtime_reminder projection path.
             return Ok(ProviderTurnResponse {
+                normalized_token_usage: None,
                 blocks: vec![ModelBlock::ToolUse {
                     id: "exec-1".into(),
                     name: "ExecCommand".into(),
@@ -1437,6 +1397,7 @@ impl AgentProvider for BudgetWarningCheckProvider {
                         "yield_time_ms": 0,
                     }),
                     kind: holon::provider::ModelToolCallKind::Function,
+                    provider_data: None,
                 }],
                 stop_reason: None,
                 input_tokens: 50,
@@ -1458,6 +1419,7 @@ impl AgentProvider for BudgetWarningCheckProvider {
             "no budget warning"
         };
         Ok(ProviderTurnResponse {
+            normalized_token_usage: None,
             blocks: vec![ModelBlock::Text { text: text.into() }],
             stop_reason: None,
             input_tokens: 50,
@@ -1487,6 +1449,7 @@ impl AgentProvider for WorktreeTaskProvider {
     async fn complete_turn(&self, request: ProviderTurnRequest) -> Result<ProviderTurnResponse> {
         if request.tools.is_empty() {
             return Ok(ProviderTurnResponse {
+                normalized_token_usage: None,
                 blocks: vec![ModelBlock::Text {
                     text: "worktree subagent finished".into(),
                 }],
@@ -1504,6 +1467,7 @@ impl AgentProvider for WorktreeTaskProvider {
         *calls += 1;
         if *calls == 1 {
             return Ok(ProviderTurnResponse {
+                normalized_token_usage: None,
                 blocks: vec![ModelBlock::ToolUse {
                     id: "task-1".into(),
                     name: "InvokeAgent".into(),
@@ -1515,6 +1479,7 @@ impl AgentProvider for WorktreeTaskProvider {
                         "initial_message": "inspect this worktree"
                     }),
                     kind: holon::provider::ModelToolCallKind::Function,
+                    provider_data: None,
                 }],
                 stop_reason: None,
                 input_tokens: 100,
@@ -1527,6 +1492,7 @@ impl AgentProvider for WorktreeTaskProvider {
         }
 
         Ok(ProviderTurnResponse {
+            normalized_token_usage: None,
             blocks: vec![ModelBlock::Text {
                 text: "worktree task queued".into(),
             }],
@@ -1542,27 +1508,80 @@ impl AgentProvider for WorktreeTaskProvider {
 }
 
 async fn assert_run_once_includes_worktree_task_metadata() -> Result<()> {
+    support::init_test_tracing();
+    let stage = |phase: &str| {
+        use std::io::Write;
+        // Direct stderr remains visible if libtest is killed before capture ends.
+        let _ = writeln!(
+            std::io::stderr(),
+            "run_once_worktree_metadata stage={phase}"
+        );
+    };
+    stage("fixture_start");
     let test_config = test_config();
     let workspace_dir = test_config.workspace_dir().to_path_buf();
     init_git_repo(&workspace_dir)?;
+    stage("host_start");
     let host = RuntimeHost::new_with_provider(
         test_config.config().clone(),
         Arc::new(WorktreeTaskProvider::new()),
     )?;
 
-    let response = run_once_with_host(host, run_request("create a worktree task")).await?;
+    stage("run_once_start");
+    let response = run_once_with_host(
+        host.clone(),
+        RunOnceRequest {
+            agent_id: Some("worktree-metadata-owner".into()),
+            create_agent: true,
+            ..run_request("create a worktree task")
+        },
+    )
+    .await?;
+    stage("run_once_done");
 
+    assert_eq!(response.agent_id, "worktree-metadata-owner");
     assert_eq!(response.final_status, RunFinalStatus::Completed);
     assert_eq!(response.tasks.len(), 1);
-    let worktree = response.tasks[0]
-        .worktree
-        .as_ref()
-        .expect("worktree metadata should be present");
+    let execution = host
+        .get_public_agent_for_external_ingress(&response.agent_id)
+        .await?
+        .execution_snapshot()
+        .await?;
+    assert_eq!(
+        execution.execution_root, workspace_dir,
+        "new named run_once session should bind the configured workspace: {execution:#?}"
+    );
+    assert_eq!(
+        response.tasks[0].task.status,
+        holon::types::TaskStatus::Completed,
+        "task={}, recent_tool_executions={:#?}",
+        serde_json::to_string(&response.tasks[0]).expect("serialize task summary"),
+        host.agent_storage(&response.agent_id)
+            .and_then(|storage| storage.read_recent_tool_executions(1))
+    );
+    let worktree = response.tasks[0].worktree.as_ref().unwrap_or_else(|| {
+        panic!(
+            "worktree metadata should be present: {}",
+            serde_json::to_string(&response.tasks[0]).expect("serialize task summary")
+        )
+    });
     assert!(!worktree.worktree_path.is_empty());
     assert_eq!(
         worktree.worktree_branch,
         format!("task-{}", response.tasks[0].task.task_id)
     );
+    stage("child_status_start");
+    assert_eq!(
+        host.get_public_agent_for_external_ingress(&response.agent_id)
+            .await?
+            .task_status_snapshot(&response.tasks[0].task.task_id)
+            .await?
+            .child_observability
+            .as_ref()
+            .map(|child| &child.phase),
+        Some(&holon::types::ChildAgentPhase::Terminal)
+    );
+    stage("assertions_done");
     Ok(())
 }
 
@@ -1597,14 +1616,26 @@ async fn run_once_can_target_a_persistent_named_agent_session() -> Result<()> {
         .agent_storage("bench-15")?
         .read_agent()?
         .expect("persistent agent state should be stored after the first run");
-    assert!(first_state.total_message_count > 0);
+    let first_seq = first_host
+        .runtime_db()
+        .messages()
+        .max_message_seq(Some("bench-15"))?;
+    assert!(first_seq > 0);
+    assert_eq!(
+        first_state
+            .active_workspace_entry
+            .as_ref()
+            .expect("new named run_once should bind a workspace")
+            .execution_root,
+        test_config.workspace_dir()
+    );
 
     let second_host = RuntimeHost::new_with_provider(test_config.config().clone(), provider)?;
     let listed_agents = second_host
         .list_agents()
         .await?
         .into_iter()
-        .map(|summary| summary.identity.agent_id)
+        .map(|summary| summary.identity.agent_id.clone())
         .collect::<Vec<_>>();
     assert!(listed_agents.iter().any(|id| id == "bench-15"));
 
@@ -1618,12 +1649,13 @@ async fn run_once_can_target_a_persistent_named_agent_session() -> Result<()> {
     .await?;
     assert_eq!(second.agent_id, "bench-15");
 
-    let second_state = second_host
-        .get_public_agent("bench-15")
-        .await?
-        .agent_state()
-        .await?;
-    assert!(second_state.total_message_count > first_state.total_message_count);
+    assert!(
+        second_host
+            .runtime_db()
+            .messages()
+            .max_message_seq(Some("bench-15"))?
+            > first_seq
+    );
     assert!(home_dir.join("agents").join("bench-15").exists());
     Ok(())
 }
@@ -1640,7 +1672,7 @@ async fn run_once_rejects_template_without_create_agent() -> Result<()> {
         host,
         RunOnceRequest {
             agent_id: Some("bench-15".into()),
-            template: Some("holon-reviewer".into()),
+            template: Some("code-reviewer".into()),
             ..run_request("continue existing agent")
         },
     )

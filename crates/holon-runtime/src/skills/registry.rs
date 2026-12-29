@@ -1,0 +1,476 @@
+//! Skills registry: skill root registration and catalog management.
+//!
+//! This module implements a registry for skill discovery across multiple roots,
+//! supporting user-global, agent-local, and workspace-local skill sources.
+//! It maintains registration metadata and provides catalog views with scope filtering.
+
+use anyhow::Result;
+use chrono::Utc;
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    sync::{Arc, Weak},
+    time::UNIX_EPOCH,
+};
+use tracing::warn;
+
+use crate::types::{
+    SkillCatalogEntry, SkillRootRegistration, SkillRootScanStatus, SkillRootSourceKind,
+    SkillRootWatchStatus, SkillScope,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RootInputFingerprint {
+    source_kind: SkillRootSourceKind,
+    owner_agent_id: Option<String>,
+    children: Vec<RootChildFingerprint>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RootChildFingerprint {
+    path: PathBuf,
+    kind: RootChildKind,
+    skill_file: Option<FileMetadataFingerprint>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RootChildKind {
+    File,
+    Directory,
+    Symlink,
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileMetadataFingerprint {
+    len: u64,
+    modified_ns: Option<u128>,
+}
+
+/// Read-only skills registry.
+///
+/// The registry maintains skill entries from registered roots and provides
+/// a catalog view with precedence resolution (workspace > agent > user).
+#[derive(Debug, Clone, Default)]
+pub struct SkillsRegistry {
+    roots: Arc<Vec<SkillRootRegistration>>,
+    entries: Arc<Vec<SkillCatalogEntry>>,
+    root_fingerprints: Arc<BTreeMap<PathBuf, RootInputFingerprint>>,
+}
+
+#[cfg(test)]
+impl PartialEq for SkillsRegistry {
+    fn eq(&self, other: &Self) -> bool {
+        self.roots == other.roots
+            && self.entries == other.entries
+            && self.root_fingerprints == other.root_fingerprints
+    }
+}
+#[cfg(test)]
+impl Eq for SkillsRegistry {}
+
+struct RootScanCandidate {
+    registration: SkillRootRegistration,
+    entries: Vec<SkillCatalogEntry>,
+    fingerprint: Option<RootInputFingerprint>,
+}
+
+impl SkillsRegistry {
+    /// Create a new empty registry.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn same_snapshot(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.roots, &other.roots)
+            && Arc::ptr_eq(&self.entries, &other.entries)
+            && Arc::ptr_eq(&self.root_fingerprints, &other.root_fingerprints)
+    }
+
+    /// Register a skill root and scan it for skills.
+    pub fn register_root(&mut self, registration: SkillRootRegistration) -> Result<()> {
+        self.sync_effective_roots(std::iter::once(registration))
+    }
+
+    fn prepare_registration(
+        &self,
+        registration: SkillRootRegistration,
+    ) -> Result<Option<RootScanCandidate>> {
+        if !registration.root_path.try_exists()? {
+            return Ok(None);
+        }
+
+        let root_key = normalize_path(&registration.root_path);
+        let existing_index = self.root_index(&registration.root_path);
+        let registration_changed = existing_index.is_some_and(|root_index| {
+            !same_root_registration(&self.roots[root_index], &registration)
+        });
+        let input_fingerprint = Self::root_input_fingerprint(&registration)?;
+        let input_changed = match (
+            self.root_fingerprints.get(&root_key),
+            input_fingerprint.as_ref(),
+        ) {
+            (Some(previous), Some(current)) => previous != current,
+            _ => true,
+        };
+
+        if registration_changed || input_changed {
+            return Self::prepare_root_scan(registration, input_fingerprint).map(Some);
+        }
+        Ok(None)
+    }
+
+    /// Synchronize lifecycle-owned effective roots into the registry snapshot.
+    ///
+    /// This is intentionally additive: lifecycle transitions register or refresh
+    /// the roots that are effective for an agent/workspace, while catalog readers
+    /// select from the existing snapshot without clearing roots owned by other
+    /// agents or workspaces.
+    pub fn sync_effective_roots(
+        &mut self,
+        registrations: impl IntoIterator<Item = SkillRootRegistration>,
+    ) -> Result<()> {
+        let mut candidates: Vec<RootScanCandidate> = Vec::new();
+        for registration in registrations {
+            // An effective set may name one path as both agent and workspace
+            // scope. Its last registration wins, even when unchanged from live.
+            candidates.retain(|candidate| {
+                normalize_path(&candidate.registration.root_path)
+                    != normalize_path(&registration.root_path)
+            });
+            if let Some(candidate) = self.prepare_registration(registration)? {
+                candidates.push(candidate);
+            }
+        }
+        for candidate in candidates {
+            self.install_root_scan(candidate);
+        }
+        Ok(())
+    }
+
+    /// Replace the registered roots with the provided effective set.
+    ///
+    /// This keeps shared registries scoped to the current caller's effective
+    /// roots instead of accumulating stale roots from other agents or workspaces.
+    pub fn replace_roots(&mut self, registrations: Vec<SkillRootRegistration>) -> Result<()> {
+        Arc::make_mut(&mut self.roots).clear();
+        Arc::make_mut(&mut self.entries).clear();
+        Arc::make_mut(&mut self.root_fingerprints).clear();
+        for registration in registrations {
+            if registration.root_path.exists() {
+                self.upsert_root(registration);
+            }
+        }
+        self.rescan();
+        Ok(())
+    }
+
+    /// Refresh a single registered root, replacing that root's snapshot entries.
+    ///
+    /// Ordinary scan failures remove stale entries; a resource quota failure
+    /// rejects the candidate without changing the shared root snapshot.
+    pub fn refresh_root(&mut self, root_path: &Path) -> Result<bool> {
+        let Some(root_index) = self.root_index(root_path) else {
+            return Ok(false);
+        };
+        let registration = self.roots[root_index].clone();
+        let input_fingerprint_before = Self::root_input_fingerprint(&registration)?;
+        let candidate = Self::prepare_root_scan(registration, input_fingerprint_before)?;
+        self.install_root_scan(candidate);
+        Ok(true)
+    }
+
+    fn prepare_root_scan(
+        mut registration: SkillRootRegistration,
+        input_fingerprint_before: Option<RootInputFingerprint>,
+    ) -> Result<RootScanCandidate> {
+        let (entries, scan_status) = Self::scan_root(&registration);
+        let input_fingerprint_after = Self::root_input_fingerprint(&registration)?;
+        registration.scan_status = scan_status;
+        Ok(RootScanCandidate {
+            registration,
+            entries,
+            fingerprint: if input_fingerprint_before == input_fingerprint_after {
+                input_fingerprint_after
+            } else {
+                None
+            },
+        })
+    }
+
+    fn install_root_scan(&mut self, candidate: RootScanCandidate) {
+        let RootScanCandidate {
+            mut registration,
+            entries,
+            fingerprint,
+        } = candidate;
+        Arc::make_mut(&mut self.entries)
+            .retain(|entry| !entry.path.starts_with(&registration.root_path));
+        Arc::make_mut(&mut self.entries).extend(entries);
+        let root_key = normalize_path(&registration.root_path);
+        if let Some(index) = self.root_index(&registration.root_path) {
+            if same_root_registration(&self.roots[index], &registration) {
+                std::mem::swap(
+                    &mut registration.watch_status,
+                    &mut Arc::make_mut(&mut self.roots)[index].watch_status,
+                );
+            }
+        }
+        self.upsert_root(registration);
+        if let Some(fingerprint) = fingerprint {
+            Arc::make_mut(&mut self.root_fingerprints).insert(root_key, fingerprint);
+        } else {
+            Arc::make_mut(&mut self.root_fingerprints).remove(&root_key);
+        }
+    }
+
+    /// Rescan all registered roots and replace the complete registry snapshot.
+    ///
+    /// Per-root scan failures are recorded on the root status and do not make
+    /// catalog reads fail.
+    pub fn rescan(&mut self) {
+        let mut next_entries = Vec::new();
+        Arc::make_mut(&mut self.root_fingerprints).clear();
+        for root in Arc::make_mut(&mut self.roots) {
+            let input_fingerprint_before = Self::root_input_fingerprint(root).ok().flatten();
+            let (entries, scan_status) = Self::scan_root(root);
+            let input_fingerprint_after = Self::root_input_fingerprint(root).ok().flatten();
+            next_entries.extend(entries);
+            root.scan_status = scan_status;
+            if input_fingerprint_before == input_fingerprint_after {
+                if let Some(fingerprint) = input_fingerprint_after {
+                    Arc::make_mut(&mut self.root_fingerprints)
+                        .insert(normalize_path(&root.root_path), fingerprint);
+                }
+            }
+        }
+        self.entries = Arc::new(next_entries);
+    }
+
+    /// Record watcher setup or delivery failure without affecting catalog reads.
+    pub fn record_watcher_failure(
+        &mut self,
+        root_path: impl AsRef<Path>,
+        error: impl Into<String>,
+    ) -> bool {
+        let Some(root_index) = self.root_index(root_path.as_ref()) else {
+            return false;
+        };
+        let error = error.into();
+        warn!(
+            root = %self.roots[root_index].root_path.display(),
+            error = %error,
+            "skill root watcher failed; registry will rely on manual rescan"
+        );
+        Arc::make_mut(&mut self.roots)[root_index].watch_status =
+            SkillRootWatchStatus::Failed { error };
+        true
+    }
+
+    /// Mark a registered root as actively watched.
+    pub fn record_watcher_started(&mut self, root_path: impl AsRef<Path>) -> bool {
+        let Some(root_index) = self.root_index(root_path.as_ref()) else {
+            return false;
+        };
+        Arc::make_mut(&mut self.roots)[root_index].watch_status = SkillRootWatchStatus::Watching;
+        true
+    }
+
+    fn upsert_root(&mut self, registration: SkillRootRegistration) {
+        if let Some(root_index) = self.root_index(&registration.root_path) {
+            Arc::make_mut(&mut self.roots)[root_index] = registration;
+        } else {
+            Arc::make_mut(&mut self.roots).push(registration);
+        }
+    }
+
+    fn root_index(&self, root_path: &Path) -> Option<usize> {
+        let root_path = normalize_path(root_path);
+        self.roots
+            .iter()
+            .position(|root| normalize_path(&root.root_path) == root_path)
+    }
+
+    fn root_input_fingerprint(
+        registration: &SkillRootRegistration,
+    ) -> Result<Option<RootInputFingerprint>> {
+        let mut children = Vec::new();
+        let entries = match crate::diagnostics::io_probe::read_dir(&registration.root_path) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        for child in entries {
+            let child = child?;
+            let child_path = child.path();
+            let file_type = child.file_type()?;
+            let kind = if file_type.is_file() {
+                RootChildKind::File
+            } else if file_type.is_dir() {
+                RootChildKind::Directory
+            } else if file_type.is_symlink() {
+                RootChildKind::Symlink
+            } else {
+                RootChildKind::Other
+            };
+            let skill_file = if matches!(kind, RootChildKind::Directory | RootChildKind::Symlink) {
+                skill_file_fingerprint(&child_path.join("SKILL.md"))?
+            } else {
+                None
+            };
+            children.push(RootChildFingerprint {
+                path: child_path,
+                kind,
+                skill_file,
+            });
+        }
+        children.sort_by(|left, right| left.path.cmp(&right.path));
+        Ok(Some(RootInputFingerprint {
+            source_kind: registration.source_kind.clone(),
+            owner_agent_id: registration.owner_agent_id.clone(),
+            children,
+        }))
+    }
+
+    fn scan_root(
+        registration: &SkillRootRegistration,
+    ) -> (Vec<SkillCatalogEntry>, SkillRootScanStatus) {
+        let scope = match registration.source_kind {
+            SkillRootSourceKind::UserGlobal => SkillScope::UserGlobal,
+            SkillRootSourceKind::AgentHome => SkillScope::Agent,
+            SkillRootSourceKind::Workspace => SkillScope::Workspace,
+        };
+
+        match crate::skills::load_catalog_for_root(
+            scope,
+            &registration.root_path,
+            crate::skills::skill_root_id(registration),
+        ) {
+            Ok(entries) => (
+                entries,
+                SkillRootScanStatus::Scanned {
+                    at: Utc::now().timestamp(),
+                },
+            ),
+            Err(error) => (
+                Vec::new(),
+                SkillRootScanStatus::Failed {
+                    error: error.to_string(),
+                },
+            ),
+        }
+    }
+
+    /// Get the current catalog with precedence applied.
+    pub fn catalog(&self) -> Vec<SkillCatalogEntry> {
+        self.catalog_with_filter(None)
+    }
+
+    /// Get catalog filtered by optional scope.
+    pub fn catalog_with_filter(&self, scope: Option<SkillScope>) -> Vec<SkillCatalogEntry> {
+        self.catalog_from_entries(self.entries.iter(), scope)
+    }
+
+    /// Get catalog for a caller's effective roots without mutating the registry.
+    pub fn catalog_for_roots(
+        &self,
+        roots: &[SkillRootRegistration],
+        scope: Option<SkillScope>,
+    ) -> Vec<SkillCatalogEntry> {
+        self.catalog_from_entries(
+            self.entries.iter().filter(|entry| {
+                roots
+                    .iter()
+                    .any(|root| entry.path.starts_with(&root.root_path))
+            }),
+            scope,
+        )
+    }
+
+    /// Agent-visible catalog; the shared inventory still contains install sources.
+    pub fn effective_catalog_for_roots(
+        &self,
+        roots: &[SkillRootRegistration],
+    ) -> super::EffectiveSkillCatalog {
+        let catalog_only = super::workspace_catalog_only_root(roots);
+        let entries = self.catalog_from_entries(
+            self.entries.iter().filter(|entry| {
+                if entry.scope == SkillScope::Workspace {
+                    roots.iter().any(|root| {
+                        root.source_kind == SkillRootSourceKind::Workspace
+                            && Some(root.root_path.as_path()) != catalog_only
+                            && super::workspace_skill_from_root(entry, &root.root_path)
+                    })
+                } else {
+                    roots
+                        .iter()
+                        .any(|root| entry.path.starts_with(&root.root_path))
+                }
+            }),
+            None,
+        );
+        super::EffectiveSkillCatalog {
+            entries,
+            catalog_only_roots: super::catalog_only_workspace_diagnostics(catalog_only),
+        }
+    }
+
+    fn catalog_from_entries<'a>(
+        &self,
+        entries: impl Iterator<Item = &'a SkillCatalogEntry>,
+        scope: Option<SkillScope>,
+    ) -> Vec<SkillCatalogEntry> {
+        let selected_by_name: BTreeMap<String, &SkillCatalogEntry> = entries
+            .filter(|entry| scope.is_none_or(|filter_scope| entry.scope == filter_scope))
+            .fold(BTreeMap::new(), |mut acc, entry| {
+                let existing = acc.get(&entry.name);
+                if existing.map_or(true, |existing| {
+                    crate::skills::skill_wins_catalog_selection(entry, existing)
+                }) {
+                    acc.insert(entry.name.clone(), entry);
+                }
+                acc
+            });
+        selected_by_name.into_values().cloned().collect()
+    }
+
+    /// Get all registered roots.
+    pub fn roots(&self) -> &[SkillRootRegistration] {
+        &self.roots
+    }
+}
+
+fn same_root_registration(left: &SkillRootRegistration, right: &SkillRootRegistration) -> bool {
+    left.source_kind == right.source_kind
+        && left.owner_agent_id == right.owner_agent_id
+        && left.standalone_workspace_skills == right.standalone_workspace_skills
+        && normalize_path(&left.root_path) == normalize_path(&right.root_path)
+}
+
+fn skill_file_fingerprint(path: &Path) -> Result<Option<FileMetadataFingerprint>> {
+    match fs::metadata(path) {
+        Ok(metadata) => Ok(Some(file_metadata_fingerprint(&metadata))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn file_metadata_fingerprint(metadata: &fs::Metadata) -> FileMetadataFingerprint {
+    FileMetadataFingerprint {
+        len: metadata.len(),
+        modified_ns: metadata
+            .modified()
+            .ok()
+            .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+            .map(|duration| duration.as_nanos()),
+    }
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    path.components().collect()
+}
+
+#[cfg(holon_lib_test_shard = "c")]
+#[cfg(test)]
+mod tests;

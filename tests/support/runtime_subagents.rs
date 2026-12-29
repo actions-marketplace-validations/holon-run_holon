@@ -8,6 +8,7 @@
 // provider implementations and shared harness helpers have been moved to
 // runtime_providers.rs and runtime_helpers.rs respectively.
 
+use crate::support::runtime_helpers::ready_agent_summary;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -55,6 +56,7 @@ use crate::support::runtime_providers::{
     VerboseRuntimeFailureProvider, WakeHintProvider, WorktreeCapturingProvider,
     WorktreeLifecycleProvider,
 };
+use crate::support::runtime_tasks::TaskResultReentryProvider;
 use crate::support::{
     attach_default_workspace, eventually, eventually_async, eventually_for, TestConfigBuilder,
 };
@@ -62,10 +64,10 @@ use crate::support::{
 // ============================================================================
 // Runtime subagents domain test support
 pub async fn task_output_returns_subagent_result_text() -> Result<()> {
-    let host = RuntimeHost::new_with_provider(
-        test_config(),
-        Arc::new(StubProvider::new("subagent final result")),
-    )?;
+    let provider = Arc::new(TaskResultReentryProvider::new(Arc::new(StubProvider::new(
+        "subagent final result",
+    ))));
+    let host = RuntimeHost::new_with_provider(test_config(), provider.clone())?;
     let runtime = host.default_runtime().await?;
     let registry = ToolRegistry::new(runtime.workspace_root());
 
@@ -78,6 +80,9 @@ pub async fn task_output_returns_subagent_result_text() -> Result<()> {
         )
         .await?;
 
+    provider
+        .observe_result(&runtime, &task.id, "subagent final result")
+        .await?;
     let (result, _) = registry
         .execute(
             &runtime,
@@ -85,16 +90,16 @@ pub async fn task_output_returns_subagent_result_text() -> Result<()> {
             &AuthorityClass::OperatorInstruction,
             &ToolCall {
                 id: "tool-task-output-subagent".into(),
-                name: "TaskOutput".into(),
+                name: "TaskStatus".into(),
                 input: json!({ "task_id": task.id }),
             },
         )
         .await?;
     let value: serde_json::Value = parse_tool_result_payload(&result)?;
-    assert_eq!(value["retrieval_status"], "success");
+    assert_eq!(value["task"]["task_id"], task.id);
     assert_eq!(value["task"]["kind"], "child_agent_task");
     assert_eq!(value["task"]["status"], "completed");
-    assert_eq!(value["task"]["output_truncated"], false);
+    assert!(value["task"].get("output_preview").is_none());
     assert!(value["task"]
         .get("exit_status")
         .is_none_or(serde_json::Value::is_null));
@@ -104,10 +109,6 @@ pub async fn task_output_returns_subagent_result_text() -> Result<()> {
         .get("artifacts")
         .and_then(|value| value.as_array())
         .is_none_or(|artifacts| artifacts.is_empty()));
-    assert!(value["task"]["output_preview"]
-        .as_str()
-        .expect("subagent output should be text")
-        .contains("subagent final result"));
     let supervision = &value["task"]["child_supervision"];
     assert_eq!(supervision["parent_agent_id"], "default");
     assert!(supervision["child_agent_id"].as_str().is_some());
@@ -115,6 +116,72 @@ pub async fn task_output_returns_subagent_result_text() -> Result<()> {
     assert_eq!(supervision["workspace_mode"], "inherit");
     assert_eq!(supervision["cleanup_owner"], "supervision_task");
     assert_eq!(supervision["followup_target"], "parent_supervisor");
+    Ok(())
+}
+
+/// #5044 acceptance: a committed child running update interleaved between
+/// the parent provider's exact-handle WaitFor and the parent settlement must
+/// not abort the valid parent wait. The parent input is processed, exactly
+/// one wait is observed with one success receipt, and the exact result is
+/// consumed exactly once.
+pub async fn parent_waitfor_survives_child_running_update_interleave() -> Result<()> {
+    let provider = Arc::new(TaskResultReentryProvider::new(Arc::new(StubProvider::new(
+        "subagent final result",
+    ))));
+    let host = RuntimeHost::new_with_provider(test_config(), provider.clone())?;
+    let runtime = host.default_runtime().await?;
+
+    let task = runtime
+        .schedule_child_agent_task(
+            "delegate bounded work".into(),
+            "return a bounded result".into(),
+            AuthorityClass::OperatorInstruction,
+            holon::types::ChildAgentWorkspaceMode::Inherit,
+        )
+        .await?;
+
+    provider
+        .observe_result_with_interleaved_running_update(&runtime, &task.id, "subagent final result")
+        .await?;
+
+    // Exactly one original result for the exact task.
+    let results = runtime
+        .storage()
+        .read_recent_messages(50)?
+        .into_iter()
+        .filter(|message| {
+            message.kind == MessageKind::TaskResult
+                && message.task_id.as_deref() == Some(task.id.as_str())
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(results.len(), 1, "the exact task must have one result");
+
+    // Exactly one WaitFor settlement, and it must be a success receipt.
+    let wait_records = runtime
+        .storage()
+        .read_recent_tool_executions(50)?
+        .into_iter()
+        .filter(|record| record.tool_name == "WaitFor" && record.input["resource"] == task.id)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        wait_records.len(),
+        1,
+        "the exact-handle WaitFor must settle exactly once"
+    );
+    assert_eq!(
+        wait_records[0].status,
+        holon::types::ToolExecutionStatus::Success,
+        "the WaitFor must succeed, not abort: {:?}",
+        wait_records[0].status
+    );
+
+    // The parent settlement input was processed with the exact result.
+    let requests = provider.captured_requests().await;
+    assert!(
+        requests[1].contains(task.id.as_str()) && requests[1].contains("subagent final result"),
+        "the parent reentry must carry the exact result: {}",
+        requests[1]
+    );
     Ok(())
 }
 
@@ -165,8 +232,61 @@ pub async fn invoke_agent_receipt_projects_child_supervision_boundary() -> Resul
     Ok(())
 }
 
+struct HeldChildProvider {
+    recording: RecordingPromptProvider,
+    first: std::sync::atomic::AtomicBool,
+    started: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+impl HeldChildProvider {
+    fn new(replies: &[&str]) -> Self {
+        Self {
+            recording: RecordingPromptProvider::new(replies),
+            first: std::sync::atomic::AtomicBool::new(true),
+            started: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        }
+    }
+
+    async fn wait_for_first_turn_started(&self, timeout: Duration) -> Result<()> {
+        tokio::time::timeout(timeout, self.started.notified())
+            .await
+            .map_err(|_| anyhow::anyhow!("timed out waiting for held child turn to start"))
+    }
+
+    fn release_first_turn(&self) {
+        self.release.notify_one();
+    }
+}
+
+#[async_trait]
+impl AgentProvider for HeldChildProvider {
+    async fn complete_turn(&self, request: ProviderTurnRequest) -> Result<ProviderTurnResponse> {
+        let first = self.first.swap(false, std::sync::atomic::Ordering::AcqRel);
+        let response = self.recording.complete_turn(request).await?;
+        if first {
+            self.started.notify_one();
+            self.release.notified().await;
+        }
+        Ok(response)
+    }
+}
+
+struct ReleaseFirstTurnGuard(Arc<HeldChildProvider>);
+
+impl Drop for ReleaseFirstTurnGuard {
+    fn drop(&mut self) {
+        self.0.release_first_turn();
+    }
+}
+
 pub async fn subagent_task_updates_parent_state_and_child_summary_during_lifecycle() -> Result<()> {
-    let host = RuntimeHost::new_with_provider(test_config(), Arc::new(DelegatedBoundaryProvider))?;
+    let provider = Arc::new(HeldChildProvider::new(&[
+        "slow child result",
+        "parent handled child result",
+    ]));
+    let host = RuntimeHost::new_with_provider(test_config(), provider.clone())?;
     let runtime = host.default_runtime().await?;
 
     let task = runtime
@@ -177,6 +297,7 @@ pub async fn subagent_task_updates_parent_state_and_child_summary_during_lifecyc
             holon::types::ChildAgentWorkspaceMode::Inherit,
         )
         .await?;
+    let release_guard = ReleaseFirstTurnGuard(provider.clone());
 
     let state = runtime.agent_state().await?;
     assert_ne!(state.status, AgentStatus::AwaitingTask);
@@ -187,30 +308,47 @@ pub async fn subagent_task_updates_parent_state_and_child_summary_during_lifecyc
         .any(|record| record.id == task.id
             && record.wait_policy() == holon::types::TaskWaitPolicy::Background));
 
-    let mut saw_child_summary = false;
-    for _ in 0..20 {
-        let summary = runtime.agent_summary().await?;
-        if let Some(child) = summary.active_children.iter().find(|child| {
-            child.identity.delegated_from_task_id.as_deref() == Some(task.id.as_str())
-        }) {
-            if matches!(child.observability.phase, ChildAgentPhase::Running) {
-                saw_child_summary = true;
-                assert_eq!(child.identity.kind, AgentKind::Child);
-                assert_eq!(child.identity.parent_agent_id.as_deref(), Some("default"));
-                assert_eq!(
-                    child.identity.delegated_from_task_id.as_deref(),
-                    Some(task.id.as_str())
-                );
-                assert!(child.observability.last_result_brief.is_none());
-                break;
-            }
-        }
-        sleep(Duration::from_millis(50)).await;
+    if let Err(error) = provider
+        .wait_for_first_turn_started(Duration::from_secs(10))
+        .await
+    {
+        return Err(error.context(format!(
+            "child did not reach provider; data_dir={:?}; task={:?}; parent={:?}",
+            runtime.storage().data_dir(),
+            runtime.task_status_snapshot(&task.id).await,
+            runtime.agent_summary().await,
+        )));
     }
-    assert!(
-        saw_child_summary,
-        "expected child agent summary while delegated task runs"
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let running_child = loop {
+        let summary = ready_agent_summary(&runtime).await?;
+        if let Some(child) = summary
+            .active_children
+            .iter()
+            .find(|child| {
+                child.identity.delegated_from_task_id.as_deref() == Some(task.id.as_str())
+                    && matches!(child.observability.phase, ChildAgentPhase::Running)
+            })
+            .cloned()
+        {
+            break Some(child);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            break None;
+        }
+        sleep(Duration::from_millis(20)).await;
+    };
+    let child = running_child.expect("expected child agent summary while delegated task runs");
+    assert_eq!(child.identity.kind, AgentKind::Child);
+    assert_eq!(child.identity.parent_agent_id.as_deref(), Some("default"));
+    assert_eq!(
+        child.identity.delegated_from_task_id.as_deref(),
+        Some(task.id.as_str())
     );
+    assert!(child.observability.last_result_brief.is_none());
+
+    drop(release_guard);
 
     eventually_for(Duration::from_secs(30), || {
         let tasks = runtime.storage().latest_task_records()?;
@@ -224,7 +362,7 @@ pub async fn subagent_task_updates_parent_state_and_child_summary_during_lifecyc
     assert_eq!(output.task.status, holon::types::TaskStatus::Completed);
     assert!(output.task.output_preview.contains("slow child result"));
 
-    let final_summary = runtime.agent_summary().await?;
+    let final_summary = ready_agent_summary(&runtime).await?;
     assert!(matches!(
         final_summary.agent.status,
         AgentStatus::AwakeIdle | AgentStatus::Asleep
@@ -235,10 +373,7 @@ pub async fn subagent_task_updates_parent_state_and_child_summary_during_lifecyc
 }
 
 pub async fn parent_continues_processing_while_private_child_runs() -> Result<()> {
-    let provider = Arc::new(
-        RecordingPromptProvider::new(&["child result", "parent handled"])
-            .with_first_delay(Duration::from_millis(500)),
-    );
+    let provider = Arc::new(HeldChildProvider::new(&["child result", "parent handled"]));
     let host = RuntimeHost::new_with_provider(test_config(), provider.clone())?;
     let runtime = host.default_runtime().await?;
 
@@ -251,6 +386,19 @@ pub async fn parent_continues_processing_while_private_child_runs() -> Result<()
         )
         .await?;
 
+    let started = wait_until_async_for(Duration::from_secs(2), || {
+        let provider = provider.clone();
+        async move { Ok(!provider.recording.captured_requests().await.is_empty()) }
+    })
+    .await;
+    if let Err(error) = started {
+        return Err(error.context(format!(
+            "child did not reach provider; data_dir={:?}; task={:?}; parent={:?}",
+            runtime.storage().data_dir(),
+            runtime.task_status_snapshot(&task.id).await,
+            runtime.agent_summary().await,
+        )));
+    }
     runtime
         .enqueue(MessageEnvelope::new(
             "default",
@@ -267,12 +415,12 @@ pub async fn parent_continues_processing_while_private_child_runs() -> Result<()
         ))
         .await?;
 
-    wait_until_async_for(Duration::from_secs(2), || {
+    let overlap = wait_until_async_for(Duration::from_secs(2), || {
         let provider = provider.clone();
         let runtime = runtime.clone();
         let task_id = task.id.clone();
         async move {
-            let requests = provider.captured_requests().await;
+            let requests = provider.recording.captured_requests().await;
             let saw_parent_turn = requests.iter().any(|request| {
                 request
                     .prompt_text
@@ -289,13 +437,19 @@ pub async fn parent_continues_processing_while_private_child_runs() -> Result<()
             Ok(saw_parent_turn && child_still_active)
         }
     })
-    .await?;
+    .await;
+    provider.release.notify_one();
+    overlap?;
 
     Ok(())
 }
 
 pub async fn subagent_task_status_exposes_live_and_terminal_child_observability() -> Result<()> {
-    let host = RuntimeHost::new_with_provider(test_config(), Arc::new(DelegatedBoundaryProvider))?;
+    let provider = Arc::new(HeldChildProvider::new(&[
+        "slow child result",
+        "parent handled child result",
+    ]));
+    let host = RuntimeHost::new_with_provider(test_config(), provider.clone())?;
     let runtime = host.default_runtime().await?;
 
     let task = runtime
@@ -306,6 +460,19 @@ pub async fn subagent_task_status_exposes_live_and_terminal_child_observability(
             holon::types::ChildAgentWorkspaceMode::Inherit,
         )
         .await?;
+    let release_guard = ReleaseFirstTurnGuard(provider.clone());
+
+    if let Err(error) = provider
+        .wait_for_first_turn_started(Duration::from_secs(10))
+        .await
+    {
+        return Err(error.context(format!(
+            "child did not reach provider; data_dir={:?}; task={:?}; parent={:?}",
+            runtime.storage().data_dir(),
+            runtime.task_status_snapshot(&task.id).await,
+            runtime.agent_summary().await,
+        )));
+    }
 
     wait_until_async_for(Duration::from_secs(30), || {
         let runtime = runtime.clone();
@@ -350,6 +517,8 @@ pub async fn subagent_task_status_exposes_live_and_terminal_child_observability(
         live_child.phase,
         ChildAgentPhase::Running | ChildAgentPhase::Waiting
     ));
+
+    drop(release_guard);
 
     wait_until_async_for(Duration::from_secs(30), || {
         let runtime = runtime.clone();
@@ -491,6 +660,14 @@ pub async fn subagent_task_failure_propagates_failed_output_to_parent() -> Resul
 pub async fn multiple_subagent_tasks_do_not_cross_contaminate_outputs() -> Result<()> {
     let host = RuntimeHost::new_with_provider(test_config(), Arc::new(DelegatedBoundaryProvider))?;
     let runtime = host.default_runtime().await?;
+    // Stabilize the parent's initial catalogue before the two concurrent children.
+    // Inventory conflict/failure behavior is covered separately.
+    runtime
+        .preview_prompt(
+            "Prepare the parent before concurrent child output isolation.".into(),
+            AuthorityClass::OperatorInstruction,
+        )
+        .await?;
 
     let alpha = runtime
         .schedule_child_agent_task(

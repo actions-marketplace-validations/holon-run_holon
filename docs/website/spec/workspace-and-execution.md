@@ -9,9 +9,10 @@ order: 70
 This page defines the current contract for workspace identity, execution
 roots, worktree isolation, and host-local execution policy.
 
-> **Last verified:** 2026-07-18 against `src/types.rs`
+> **Last verified:** 2026-09-13 against `crates/holon-runtime/src/types.rs`
 > `ActiveWorkspaceEntry`, `WorkspaceOccupancyRecord`, `WorktreeSession`,
-> `ExecutionSnapshot`, and `src/runtime/workspace.rs`.
+> `ExecutionSnapshot` in `crates/holon-domain/src/execution_types.rs`, and
+> `crates/holon-runtime/src/runtime/workspace.rs`.
 
 ## Source RFCs
 
@@ -93,19 +94,24 @@ reuses a runtime-managed linked worktree from an explicit `branch` and
 - Switching away retains the worktree artifact.
 - `RemoveWorktree` performs clean-only removal and optional
   merge-proven branch deletion.
-- Worktrees use the host-local filesystem (git worktrees or temp directories);
-  they are not containerized sandboxes.
+- Worktrees use git worktrees on the host-local filesystem; they are not
+  containerized sandboxes.
 
 ## Execution snapshot (`ExecutionSnapshot`)
 
 The `ExecutionSnapshot` in `AgentSummary` captures the current execution
 context:
 
-- Active run id
-- Active workspace id and occupancy
-- Execution root and cwd
-- Worktree session (if applicable)
-- Host-local policy flags
+- Execution profile and policy snapshot (backend, process-execution,
+  background-task, and managed-worktree flags)
+- Attached workspaces and registered execution roots
+- Active workspace id, anchor, execution root, execution root id, and cwd
+- Projection kind and access mode
+- Worktree root when the execution root is a worktree
+
+The surrounding `AgentSummary` also reports the active run id
+(`agent.current_run_id`), the active workspace occupancy, and the worktree
+session.
 
 ## Host-local policy
 
@@ -118,11 +124,50 @@ filesystem with the agent user's permissions. Key constraints:
 - The `execution_environment` summary in model context describes the current
   policy snapshot as a transparency contract, not a hard sandbox guarantee.
 
+## File references and output delivery contract
+
+Holon defines an explicit contract for output delivery and cross-surface file
+references:
+
+### Self-contained output delivery
+
+Agent delivery is brief-centric. Final briefs and assistant messages must be
+self-contained: an operator should understand outcomes, verification status,
+risks, and required actions without digging into intermediate tool logs or
+opening referenced files. File references serve as entry points to supporting
+artifacts, not substitutes for the result summary itself.
+
+### Surface-specific file reference formats
+
+The appropriate reference form depends on the output surface where it appears:
+
+- **Project Markdown (same execution root)**: Use document-relative paths
+  (e.g., `./sub/doc.md` or `../sibling.md`).
+- **Local records crossing roots**: Use confirmed execution-host absolute paths
+  (e.g., `/home/user/...`).
+- **Briefs and assistant Markdown**: Use confirmed execution-host absolute paths
+  for Markdown links and inline code paths. Do not invent machine-specific paths
+  when location metadata is unconfirmed.
+- **Public channels or shared documentation**: Prefer portable relative paths
+  or published URLs; avoid leaking machine-specific host paths.
+- **Legacy `workspace://` URIs**: Supported for backward compatibility across
+  resolvers and Web GUI previews (`workspace://<workspace_id>/<path>?root=<execution_root_id>`),
+  but deprecated as the default format for newly generated agent output.
+
+### Location resolution
+
+The runtime exposes `POST /api/file-references/resolve` to resolve absolute paths,
+legacy workspace URIs, and relative paths (with explicit `base_file`) against
+registered workspaces and execution roots. It deduplicates file roots by filesystem
+anchor with canonical workspace priority so references remain unambiguous across
+worktrees.
+
 ## Known gaps
 
 - Runtime task-owned worktree cleanup and agent-owned explicit cleanup still
   use separate orchestration paths.
 - Workspace occupancy is advisory; the runtime does not enforce exclusive
   write access at the filesystem level.
-- Isolated worktrees use git worktrees; non-git workspaces fall back to temp
-  directories with weaker cleanup guarantees.
+- Managed worktrees require a git workspace and are created with
+  `git worktree add`; the runtime has no isolated-workspace path for non-git
+  directories.

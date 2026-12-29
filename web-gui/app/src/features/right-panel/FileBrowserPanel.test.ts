@@ -7,7 +7,7 @@ import {
   isLargePreview,
   isPdfFile,
   isVideoFile,
-  markdownLinkTarget,
+  markdownFileReference,
   type FileSortKey,
 } from "./FileBrowserPanel";
 import type { WorkspaceFileEntry } from "../../runtime/types";
@@ -83,38 +83,11 @@ describe("compareFileEntries", () => {
   });
 });
 
-describe("markdownLinkTarget", () => {
-  it("keeps page-internal anchors", () => {
-    expect(markdownLinkTarget("#section", "docs/readme.md")).toEqual({ kind: "anchor" });
-  });
 
-  it("routes workspace URIs to the workspace link flow", () => {
-    expect(markdownLinkTarget("workspace://ws_1/docs/a.md", "docs/readme.md")).toEqual({
-      kind: "workspace-uri",
-      workspaceId: "ws_1",
-      path: "docs/a.md",
-    });
-  });
-
-  it("resolves relative links against the directory of the rendered file", () => {
-    expect(markdownLinkTarget("sibling.md", "docs/readme.md")).toEqual({
-      kind: "workspace-relative",
-      path: "docs/sibling.md",
-    });
-    expect(markdownLinkTarget("../images/chart%201.png", "docs/nested/report.md")).toEqual({
-      kind: "workspace-relative",
-      path: "docs/images/chart 1.png",
-    });
-    expect(markdownLinkTarget("other.md", "readme.md")).toEqual({
-      kind: "workspace-relative",
-      path: "other.md",
-    });
-  });
-
-  it("leaves external and unresolvable links external", () => {
-    expect(markdownLinkTarget("https://example.com", "docs/readme.md")).toEqual({ kind: "external" });
-    expect(markdownLinkTarget("mailto:a@b.c", "docs/readme.md")).toEqual({ kind: "external" });
-    expect(markdownLinkTarget("../../../escape.md", "docs/readme.md")).toEqual({ kind: "external" });
-    expect(markdownLinkTarget(undefined, "docs/readme.md")).toEqual({ kind: "external" });
+describe("markdownFileReference", () => {
+  it("preserves workspace and execution-root identity with encoded path segments", () => {
+    expect(markdownFileReference("ws_1", "out dir/chart(1).png", "root:wt/path")).toBe(
+      "[chart(1).png](workspace://ws_1/out%20dir/chart%281%29.png?root=root%3Awt%2Fpath)",
+    );
   });
 });

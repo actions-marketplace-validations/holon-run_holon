@@ -21,6 +21,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/agents/brief-read-states": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Brief read states
+         * @description Return the authoritative per-Agent Brief read cursor and exact unread count for the current principal and visibility scope.
+         */
+        get: operations["briefReadStates"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/agents/list": {
         parameters: {
             query?: never;
@@ -30,7 +50,7 @@ export interface paths {
         };
         /**
          * List agents
-         * @description Return lightweight public agent entries.
+         * @description Return lightweight visible agent entries. Supports explicit lineage_parent (canonical lineage only), supervisor_id (direct supervision children, non-recursive, including alive non-hot children), and all (include alive non-hot visible entries, excluding deleted/retired).
          */
         get: operations["listAgents"];
         put?: never;
@@ -50,7 +70,7 @@ export interface paths {
         };
         /**
          * Agent roster snapshot
-         * @description Authoritative roster snapshot (RFC: observer sync): all-or-nothing membership with per-Agent event windows and latest Brief anchors from one committed read view. Served only while the agents.roster-snapshot.v1 capability is advertised; route registration alone is never sufficient.
+         * @description Authoritative roster snapshot (RFC: observer sync): active Independent Agents and currently active or attention-worthy SupervisionAttached Agents, with per-Agent event windows and latest Brief anchors from one committed read view. Served only while the agents.roster-snapshot.v1 capability is advertised.
          */
         get: operations["agentsSnapshot"];
         put?: never;
@@ -70,9 +90,69 @@ export interface paths {
         };
         /**
          * Get agent
-         * @description Return the canonical public AgentSummary read model.
+         * @description Return the compact public agent status projection by default. detail=full is deprecated (#5336): it still returns the complete AgentSummary read model during the deprecation window, but will be removed in a future breaking release; prefer compact plus dedicated detail queries.
          */
         get: operations["getAgent"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/agents/{agent_id}/avatar": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Versioned agent avatar
+         * @description Read deterministic built-in artwork without loading the Agent. Session and current target access are checked before cached or conditional responses. See RFC agent-avatar-resources.
+         */
+        get: operations["agentAvatar"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/agents/{agent_id}/brief-read-cursor": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Mark Briefs read
+         * @description Advance one Agent's Brief read cursor monotonically. Requested cursors beyond the committed event head are clamped to that head.
+         */
+        post: operations["markBriefRead"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/agents/{agent_id}/brief-read-state": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Brief read state
+         * @description Return the authoritative Brief read cursor and exact unread count for one visible public Agent.
+         */
+        get: operations["briefReadState"];
         put?: never;
         post?: never;
         delete?: never;
@@ -141,6 +221,66 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/agents/{agent_id}/conversation": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Conversation summary snapshot
+         * @description Bounded conversation turn summaries, active turns, pending inputs, coverage boundary, and event head from one committed read transaction. Query parameters: limit and opaque before cursor. Served only while agents.conversation-read.v1 is advertised.
+         */
+        get: operations["agentConversation"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/agents/{agent_id}/conversation/locate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Locate a canonical conversation source
+         * @description Resolve exact message or Brief ownership and a bounded bidirectional history window without mutating read markers. Non-conversation and pending sources are explicit.
+         */
+        post: operations["agentConversationLocate"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/agents/{agent_id}/conversation/stream": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Conversation change stream
+         * @description Return bounded, coalesced conversation projection batches over Server-Sent Events. Resume with the opaque after query parameter or Last-Event-ID. Only checkpoint events carry an SSE id; clients persist it only after consuming the complete batch. Retention, epoch, schema, and query-version mismatches require a fresh snapshot. Served only while agents.conversation-read.v1 is advertised.
+         */
+        get: operations["agentConversationStream"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/agents/{agent_id}/enqueue": {
         parameters: {
             query?: never;
@@ -170,7 +310,7 @@ export interface paths {
         };
         /**
          * Agent event page
-         * @description Return a bounded page of versioned runtime event envelopes. Query parameters: before_seq, after_seq, limit, order, max_level. Identity is (event_log_epoch, agent_id, event_seq); unknown kinds retain their opaque payload. While events.projection-effect.v1 is advertised every envelope carries the additive projection_effect classification derived from the runtime event registry (envelope contract version 3); a max_level-filtered page changes presentation only and is never proof of raw continuity.
+         * @description Return a bounded page of versioned runtime event envelopes. Query parameters: before_seq, after_seq, limit, order, event_kind. Display-level filtering is client-side only. Identity is (event_log_epoch, agent_id, event_seq); unknown kinds retain their opaque payload. Every delivered envelope carries the additive projection_effect classification (envelope contract version 3): registry kinds by exact kind/schema/version, recognizable legacy events as display_invalidation; an event_kind-filtered page changes event inclusion only and is never proof of raw continuity. A page containing an event the daemon cannot safely classify (unknown typed kind, schema mismatch, future version, or corrupt row) fails with HTTP 422 code unsafe_event_gap carrying agent_id, event_seq, kind, reason, and event_log_epoch and no event bodies: this blocks only the owning Agent, is distinct from cursor_not_found, and resolves only via an authoritative snapshot or a compatible runtime version. The page declares the envelope contract version once as a top-level contract_version field; envelopes carry payload_schema only for typed events and no longer repeat contract_version, payload_schema_version, or provenance.
          */
         get: operations["agentEvents"];
         put?: never;
@@ -190,7 +330,7 @@ export interface paths {
         };
         /**
          * Agent event stream
-         * @description Return Server-Sent Events carrying raw StreamEventEnvelope JSON data. Query parameters: after_seq, limit. SSE id is event_seq; SSE event is the audit event kind; missing replay cursors return cursor_not_found before the stream opens, carrying event_log_epoch, oldest_retained_seq, and event_head_seq from one committed read view so clients can distinguish a retained-prefix gap from an epoch change. Envelopes carry the additive projection_effect field while events.projection-effect.v1 is advertised. If the receiver lags, the server closes the stream so clients can backfill after the last contiguous SSE id before reconnecting. Breaking change: the projection query parameter and StreamEventEnvelope.projection field have been removed.
+         * @description Return Server-Sent Events carrying raw StreamEventEnvelope JSON data. Query parameters: after_seq, limit. SSE id is event_seq; SSE event is the audit event kind; missing replay cursors return cursor_not_found before the stream opens, carrying event_log_epoch, oldest_retained_seq, and event_head_seq from one committed read view so clients can distinguish a retained-prefix gap from an epoch change. Every delivered envelope carries the projection_effect classification per the event page contract; an event the daemon cannot safely classify is never sent or crossed: the stream stops before it, and reconnects from the last safe position stay blocked with 422 unsafe_event_gap until an authoritative snapshot or a compatible runtime version resolves the gap (only the owning Agent is blocked). If the receiver lags, the server closes the stream so clients can backfill after the last contiguous SSE id before reconnecting. Breaking change: the projection query parameter, StreamEventEnvelope.projection, StreamEventEnvelope.contract_version, and StreamEventEnvelope.provenance have been removed; the envelope contract version is declared once by the x-holon-event-contract-version response header, and payload_schema is present only on typed events.
          */
         get: operations["agentEventsStream"];
         put?: never;
@@ -221,6 +361,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/agents/{agent_id}/messages/{message_id}/withdraw": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Withdraw unexecuted operator input
+         * @description Atomically withdraw one operator-submitted input that execution has not claimed yet; the input never enters model context or triggers execution. Competes with claim and interject admission via compare-and-set; idempotent retries keep the first withdrawal timestamp.
+         */
+        post: operations["agentMessageWithdraw"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/agents/{agent_id}/messages:batchGet": {
         parameters: {
             query?: never;
@@ -241,6 +401,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/agents/{agent_id}/model": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Agent model
+         * @description Return the agent model read state (source, runtime default, effective/requested/active routes, fallback chain, overrides, service tier, and resolved policy) exactly as the full summary .model object, without building a full or compact agent summary. Loaded agents are served from in-memory state; unloaded agents read only persisted model material without activating a runtime.
+         */
+        get: operations["agentModel"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/agents/{agent_id}/projection-snapshot": {
         parameters: {
             query?: never;
@@ -250,11 +430,111 @@ export interface paths {
         };
         /**
          * Agent projection snapshot
-         * @description Per-Agent canonical projection snapshot (RFC: observer sync): compact current state plus revision anchors at one committed consistency boundary. snapshot_through_seq equals the committed per-Agent event head of the same view; clients replay only event_seq greater than it. Served only while the agents.projection-snapshot.v1 capability is advertised; route registration alone is never sufficient.
+         * @description Per-Agent canonical projection snapshot for an active Agent, including subagents (RFC: observer sync): compact current state plus revision anchors at one committed consistency boundary. snapshot_through_seq equals the committed per-Agent event head of the same view; clients replay only event_seq greater than it. Served only while the agents.projection-snapshot.v1 capability is advertised; route registration alone is never sufficient.
          */
         get: operations["agentProjectionSnapshot"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/agents/{agent_id}/queue/messages": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List pending queue messages
+         * @description Metadata-only dispatch-ordered view of pending queue entries (queued or interrupted) for one agent. Filters: priority, origin_kind, created_before, cursor, limit. Never returns message bodies. Offset cursor pagination is a diagnostic snapshot, not a stable log.
+         */
+        get: operations["agentQueueMessages"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/agents/{agent_id}/queue/messages/{message_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Inspect one pending queue message
+         * @description Extended metadata-only diagnostics for one pending queue entry: ordering hint, available actions (promote/inject/discard), injection request state, and blocking notes (task-rejoin, recovery, operator barriers).
+         */
+        get: operations["agentQueueMessageInspect"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/agents/{agent_id}/queue/messages/{message_id}/discard": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Discard a pending queue message
+         * @description Discard one pending queue entry with an explicit reason. Operator input requires confirm=true and keeps the withdrawal guarantee (terminal withdrawn, body deleted, idempotent). Other origins end in terminal dropped with the body retained for audit; timer wakes, task-result rejoins, and recovery-owned entries are explicitly rejected. Legacy audit event: queue_message_discarded.
+         */
+        post: operations["agentQueueMessageDiscard"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/agents/{agent_id}/queue/messages/{message_id}/inject": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Request safe-point injection
+         * @description Request delivery of one queued message into the currently open turn at the next attachment safe point. The request is an ordering hint only: all ordinary live-input attachment rules still apply and the message is delivered exactly once. Rejections are explicit (no open turn, turn changed, or the message does not meet interjection conditions) and never retarget another turn. Legacy audit event: queue_message_inject_requested.
+         */
+        post: operations["agentQueueMessageInject"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/agents/{agent_id}/queue/messages/{message_id}/promote": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Promote a pending queue message
+         * @description Promote one pending entry to the head of the next priority class. Durable: the ordering hint survives restart via the dispatch-order table. Idempotent: an entry already at the head reports promoted=false and still triggers scheduler re-evaluation. The message remains queued; admission still depends on scheduler state and dependency readiness. Legacy audit event: queue_message_promoted.
+         */
+        post: operations["agentQueueMessagePromote"];
         delete?: never;
         options?: never;
         head?: never;
@@ -330,9 +610,29 @@ export interface paths {
         };
         /**
          * Agent status
-         * @description Return the public AgentSummary read model.
+         * @description Return the compact public agent status projection by default. detail=full is deprecated (#5336): it still returns the complete AgentSummary read model during the deprecation window, but will be removed in a future breaking release; prefer compact plus dedicated detail queries.
          */
         get: operations["agentStatus"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/agents/{agent_id}/subagents": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List subagents
+         * @description Read a page of active identities attached to the requested supervisor without waking them. An Independent root returns flattened descendants; an attached supervisor returns direct children. Order: updated_at descending, then agent_id ascending.
+         */
+        get: operations["listSubagents"];
         put?: never;
         post?: never;
         delete?: never;
@@ -349,8 +649,8 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * List active tasks
-         * @description Return active task records. Query parameter: limit.
+         * List tasks
+         * @description Return active task records by default, or bounded terminal task records. Query parameters: status (active or terminal), limit (terminal defaults to and is capped at 20).
          */
         get: operations["agentTasks"];
         put?: never;
@@ -410,7 +710,7 @@ export interface paths {
         };
         /**
          * List timers
-         * @description Return recent timer records. Query parameter: limit.
+         * @description Return timer records. Select all, active, or terminal (completed/cancelled) history before applying limit.
          */
         get: operations["agentTimers"];
         put?: never;
@@ -541,6 +841,66 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/agents/{agent_id}/turns/{turn_id}/activities": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Conversation turn activity snapshot
+         * @description Bounded activity records for one turn, including typed detail coverage, coverage boundary, and event head from one committed read transaction. Query parameters: limit and opaque before cursor. Served only while agents.conversation-read.v1 is advertised.
+         */
+        get: operations["agentConversationActivities"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/agents/{agent_id}/turns/{turn_id}/content": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Delete turn conversation content
+         * @description Delete one turn's conversation content in one transaction: set the first content_deleted_at, remove turn-exclusive evidence, erase embedded body copies in retained tables, and invalidate derived context. Turn identity, timing, ownership, and settlement references survive. Idempotent retries keep the first timestamp. Active, unsettled, shared, or sealed turns are rejected with typed body-free conflicts. See RFC conversation-turn-deletion.
+         */
+        delete: operations["agentTurnContentDelete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/agents/{agent_id}/turns/{turn_id}/deletion-preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Turn deletion impact preview
+         * @description Body-free confirmation impact scope for deleting one turn's conversation content: input, Brief, tool-call, and transcript counts, whether the turn is already deleted, and derived-content handling notes. Served only while agents.conversation-turn-deletion.v1 is advertised.
+         */
+        get: operations["agentTurnDeletionPreview"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/agents/{agent_id}/work-items": {
         parameters: {
             query?: never;
@@ -550,7 +910,7 @@ export interface paths {
         };
         /**
          * List work items
-         * @description Return latest work item records for the agent. Query parameter: limit.
+         * @description Return work item records for the agent. Select all, active (including completing), or terminal history before applying limit.
          */
         get: operations["agentWorkItems"];
         put?: never;
@@ -621,6 +981,106 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/auth/device/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Cancel Holon cross-device CLI login
+         * @description Cancel a pending or unclaimed cross-device CLI authorization transaction using its private device_code.
+         */
+        post: operations["deviceLoginCancel"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/auth/device/decision": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Approve or deny cross-device CLI login
+         * @description Explicitly approve or deny a previously inspected cross-device CLI authorization using an authenticated Web OIDC browser session, same-origin anti-CSRF headers, and the session-bound confirmation_token.
+         */
+        post: operations["deviceLoginDecision"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/auth/device/lookup": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Inspect cross-device CLI login request
+         * @description Look up a pending cross-device CLI authorization by user_code using an authenticated Web OIDC browser session and same-origin anti-CSRF headers.
+         */
+        post: operations["deviceLoginLookup"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/auth/device/poll": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Poll Holon cross-device CLI login
+         * @description Poll a pending cross-device CLI authorization with the private device_code. Returns pending/slow_down status or atomically claims one independent Holon Session (`NativeSessionResponse`) once approved.
+         */
+        post: operations["deviceLoginPoll"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/auth/device/start": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Start Holon cross-device CLI login
+         * @description Create a short-lived in-memory cross-device CLI authorization transaction in OIDC mode. Returns same-origin `/device` verification_uri, user_code, private device_code, expires_in, and interval.
+         */
+        post: operations["deviceLoginStart"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/auth/method": {
         parameters: {
             query?: never;
@@ -630,11 +1090,111 @@ export interface paths {
         };
         /**
          * Authentication method
-         * @description Return the configured authentication mode used by the Web login page.
+         * @description Return the configured authentication mode and independent CLI OIDC login capabilities (`native_oidc_loopback`, `device_login`).
          */
         get: operations["authMethod"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/auth/pairing/issue": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Issue pairing ticket
+         * @description Issue a short-lived, single-use local pairing ticket. Requires an explicit control token or session.
+         */
+        post: operations["pairingIssue"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/auth/pairing/redeem": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Redeem pairing ticket
+         * @description Exchange a one-time pairing ticket for a browser session cookie.
+         */
+        post: operations["pairingRedeem"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/auth/pairing/redeem/native": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Redeem native pairing ticket
+         * @description Exchange a one-time pairing ticket for a native session credential.
+         */
+        post: operations["pairingRedeemNative"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/auth/session/exchange": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Exchange session credential
+         * @description Exchange a static or bootstrap credential for a revocable session credential and browser session cookie.
+         */
+        post: operations["sessionExchange"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/auth/session/exchange/native": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Exchange native session credential
+         * @description Exchange a static or bootstrap credential for a revocable session credential and native session response.
+         */
+        post: operations["sessionExchangeNative"];
         delete?: never;
         options?: never;
         head?: never;
@@ -672,7 +1232,7 @@ export interface paths {
         put?: never;
         /**
          * Start OAuth device login
-         * @description Request a provider OAuth device code and start a background job that persists the OAuth credential profile after user authorization. Supported providers include openai-codex and xai.
+         * @description Request a provider OAuth device code and start a background job that persists the OAuth credential profile after user authorization. Supported providers include openai-codex, xai, and github-copilot (which uses a bundled public OAuth app by default, with optional client id overrides).
          */
         post: operations["startOAuthDeviceLogin"];
         delete?: never;
@@ -701,26 +1261,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/callbacks/enqueue/{callback_token}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Callback enqueue ingress
-         * @description Capability-token callback ingress for enqueue delivery. The token is a secret path segment and examples intentionally use a placeholder.
-         */
-        post: operations["callbackEnqueue"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/callbacks/wake/{callback_token}": {
         parameters: {
             query?: never;
@@ -731,10 +1271,94 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Callback wake ingress
-         * @description Capability-token callback ingress for wake delivery. The token is a secret path segment and examples intentionally use a placeholder.
+         * Callback wake ingress (deprecated)
+         * @description Deprecated compatibility alias for /api/inbox/webhooks/{webhook_token}. Resolves inbox webhook tokens first and falls back to active legacy external triggers, committing events into the Event Inbox ledger and returning Deprecation: true.
          */
         post: operations["callbackWake"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/content-reports": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Report AI content
+         * @description Save an authenticated user's report about user-visible AI content.
+         */
+        post: operations["createContentReport"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/agent-deletions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List agent deletions needing attention
+         * @description List deletion jobs parked in needs_attention with full diagnostics (deletion_id, agent_id, phase, attempts, failure_kind, last_error, workspace_conflict) for operator triage. The status filter currently accepts only needs_attention; resolving a job stays on the per-agent resolve endpoint.
+         */
+        get: operations["listAgentDeletions"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/agent-deletions/resources": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List deletion resources
+         * @description Authenticated operator only. Lists unresolved resources after identity completion by default. Supply both original deletion_id and incarnation for history, including settled roots. Pass include_incomplete=true to include handed-off records before identity completion read-only (disposal remains forbidden until identity completion), and optional execution_root_id to filter one resource.
+         */
+        get: operations["listDeletionResources"];
+        put?: never;
+        /**
+         * Retry one retained root
+         * @description Authenticated operator only. Accept one versioned retry for an eligible retryable retained root after identity completion. Never forces removal or reopens identity deletion.
+         */
+        post: operations["retryDeletionResource"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/agent-deletions/{deletion_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get durable agent deletion record
+         * @description Read a durable deletion record by deletion_id, including its agent_force_delete_requested audit, handoff policy/migration metadata, linked terminal status, recovery decisions, and resource counts. Survives AgentHome removal, runtime-history GC, and same-ID reincarnation.
+         */
+        get: operations["getAgentDeletionRecord"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -773,9 +1397,213 @@ export interface paths {
         post?: never;
         /**
          * Delete agent
-         * @description Fence a public self-owned agent and create or return its durable deletion job.
+         * @description Fence an agent and create or return its durable deletion job. Supplying expected_incarnation without force selects the shared safe cleanup admission for ephemeral supervision-attached children. Supplying force=true previews (dry_run=true) or executes (confirm=true, expected_incarnation, reason) explicit control-plane force delete for a currently supervised private ephemeral child, archiving user deliverables by default and recording a durable agent_force_delete_requested audit.
          */
         delete: operations["deleteAgent"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/agents/{agent_id}/acp-interactions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List pending ACP interactions
+         * @description List pending ACP permission and elicitation requests for a loaded agent.
+         */
+        get: operations["listAcpInteractions"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/agents/{agent_id}/acp-interactions/{interaction_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Resolve ACP interaction
+         * @description Answer one pending ACP permission or elicitation request with an operator decision or form content.
+         */
+        post: operations["resolveAcpInteraction"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/agents/{agent_id}/acp-model": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Save an ACP model or thinking-level request
+         * @description Set or clear the ACP model and/or thinking_level request for the current agent incarnation, without starting an agent or contacting the harness. A successful response acknowledges storage only.
+         */
+        post: operations["setAgentAcpModel"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/agents/{agent_id}/acp-model/refresh": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Refresh ACP model and thinking-level choices
+         * @description Probe the agent's configured ACP harness profile in an isolated, read-only process to refresh cached selectable model and thinking-level choices without activating the agent or mutating its session state.
+         */
+        post: operations["refreshAgentAcpModels"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/agents/{agent_id}/cleanup-preflight": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Preflight safe agent cleanup
+         * @description Run a read-only safe cleanup preflight for an explicit agent_id and expected_incarnation without writing, fencing, or waking the target runtime.
+         */
+        get: operations["preflightAgentCleanup"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/agents/{agent_id}/connectors": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List agent connectors
+         * @description List enabled connector instances bound to the target agent with at least one event or tool exposure, without exposing raw credentials or URLs.
+         */
+        get: operations["listAgentConnectors"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/agents/{agent_id}/connectors/{connector_id}/binding": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Ensure agent connector binding
+         * @description Add tool and event grants to the target agent's binding to one registered connector instance. Empty tool and event arrays grant all tools; an event-only binding adds no tool grant. The write commits synchronously; there is no offline deferred-write mode.
+         */
+        put: operations["ensureAgentConnectorBinding"];
+        post?: never;
+        /**
+         * Remove agent connector binding grants
+         * @description Remove the selected tool and event grants from the exact agent binding. Empty tool and event arrays remove the whole binding.
+         */
+        delete: operations["removeAgentConnectorBinding"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/agents/{agent_id}/connectors/{connector_id}/sync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Sync one agent connector
+         * @description Refresh the catalog of one enabled connector already bound to the target agent and return one result row (with a secret-free error object when synced is false). Unbound connectors fail closed with 403 grant_denied; the route never registers instances or creates bindings and keeps generic control admission.
+         */
+        post: operations["syncAgentConnector"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/agents/{agent_id}/connectors/{connector_id}/tools": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List agent connector tools
+         * @description Discover tools exposed by a connector instance bound to the target agent and filter them to the agent's granted tool set.
+         */
+        get: operations["listAgentConnectorTools"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/agents/{agent_id}/connectors/{connector_id}/tools/call": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Invoke agent connector tool
+         * @description Execute one granted tool call inside the runtime host using Holon-managed credentials.
+         */
+        post: operations["callAgentConnectorTool"];
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -795,6 +1623,26 @@ export interface paths {
          * @description Submit a lifecycle control action.
          */
         post: operations["controlAgent"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/agents/{agent_id}/conversation/shadow-diagnostics": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Conversation shadow diagnostics
+         * @description Control-authenticated, metadata-only bounded comparison of canonical turn/source metadata and the conversation projection from one deferred read transaction. It never returns Brief bodies, transcript/tool payloads, or a second event ledger. Query parameter: turn_limit.
+         */
+        get: operations["agentConversationShadowDiagnostics"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -870,11 +1718,75 @@ export interface paths {
         };
         /**
          * Agent deletion status
-         * @description Return the identity tombstone and current or completed deletion job.
+         * @description Return the identity tombstone and current or completed deletion job. Resource counts settle separately from identity completion.
          */
         get: operations["agentDeleteStatus"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/agents/{agent_id}/deletion/migrate-policy-preflight": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Preflight deletion handoff policy migration
+         * @description Read-only preflight for explicitly migrating a paused pre-handoff Workspace deletion job from an identifiable policy_version (1) to 2 without skipping Workspace or bypassing #5597 reverify-workspace.
+         */
+        get: operations["preflightDeletionPolicyMigration"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/agents/{agent_id}/deletion/repair": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Inspect agent deletion repair
+         * @description Return a read-only audit diagnosis for historical deletion limbo without mutating identity, deletion, queue, task, or workspace state.
+         */
+        get: operations["inspectAgentDeletionRepair"];
+        put?: never;
+        /**
+         * Apply agent deletion repair
+         * @description Dry-run or apply an evidence-guarded repair for historical deletion limbo. Applying requires the exact evidence snapshot and dry-run confirmation token.
+         */
+        post: operations["applyAgentDeletionRepair"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/agents/{agent_id}/deletion/resolve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Resolve stopped agent deletion
+         * @description Abandon returns a stopped identity to active. Quarantine-worktree preserves the checkout, resolves an exact registration and resumes a workspace ownership stop or releases residue after deletion. Resume-workspace retains an unowned registration and resumes only the specified deletion job after verifying checkout absence. Retain-conflicting-root isolates a conflicting root registration untouched without mutating Git or disk and releases only proven stopped-target references so the original job can continue. Reverify-workspace re-verifies a stopped Workspace occupancy conflict or legacy released_at format false-positive on the original job against current evidence without skipping phases or resetting the retry budget. Migrate-handoff-policy explicitly migrates a paused pre-handoff Workspace job from policy_version 1 to 2 after read-only preflight confirmation. Retry-archive retries a failed archive phase without changing the archive destination.
+         */
+        post: operations["resolveAgentDeletion"];
         delete?: never;
         options?: never;
         head?: never;
@@ -890,11 +1802,379 @@ export interface paths {
         };
         /**
          * Agent detail
-         * @description Return the canonical Agent identity, lifecycle, profile, and deletion detail.
+         * @description Return the canonical Agent identity, lifecycle, profile, and deletion detail. Active subagents are addressable by ID even when omitted from the roster.
          */
         get: operations["agentDetail"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/agents/{agent_id}/enqueue": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Enqueue internal follow-up
+         * @description Enqueue an internal follow-up message for the target agent using the Enqueue tool contract and self-enqueue authority cap.
+         */
+        post: operations["controlEnqueueAgent"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/agents/{agent_id}/external-triggers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List external triggers
+         * @description Read-only diagnostic list of retained active and revoked external triggers for the target agent. Cursor pagination over (created_at desc, external_trigger_id desc) with an optional exact 16-hex token fingerprint filter. Returns metadata and fingerprints only; tokens, full hashes, and callback URLs are never included. The top-level callback_base_url_is_loopback flag reports whether the configured callback host is localhost, 127.0.0.1, or ::1; it does not establish that any other host is publicly reachable.
+         */
+        get: operations["listExternalTriggers"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/agents/{agent_id}/external-triggers/ensure": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Ensure external trigger
+         * @description Idempotently return the target agent's single active default wake_hint external trigger, provisioning a new one when no active default remains. The response contains the sensitive trigger_url and uses Cache-Control: no-store. Reusing an existing verified capability records a sanitized audit event without the URL or token; concurrent requests never provision a second active default.
+         */
+        post: operations["ensureExternalTrigger"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/agents/{agent_id}/external-triggers/revoke": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Revoke external trigger
+         * @description Revoke the target agent's current active default external trigger, or one explicit external trigger owned by the agent. An omitted body or empty JSON object revokes the current default and returns revoked: null when no active default remains. An explicit unknown or foreign external_trigger_id returns 404. A later ensure provisions a fresh token.
+         */
+        post: operations["revokeExternalTrigger"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/agents/{agent_id}/external-triggers/{external_trigger_id}/reveal": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Reveal external trigger token
+         * @description Read the stored plain-text callback token for one active external trigger. Uses ordinary control admission like ensure, including trusted-local access and supported sessions. No additional static control token is required. Responses use Cache-Control: no-store. Answers 404 when the target or trigger is absent, 409 trigger_not_active when revoked, and 409 token_unavailable when no stored token can be safely verified against its hash.
+         */
+        post: operations["revealExternalTrigger"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/agents/{agent_id}/inbox/ack": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Acknowledge inbox entries
+         * @description Idempotently acknowledges explicit entry IDs or the unfiltered prefix through a position. In prefix mode, read_next optionally reads a page in the same transaction. The page cursor defaults to through_position; its filters never restrict the acknowledgement.
+         */
+        post: operations["ackInboxEntries"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/agents/{agent_id}/inbox/context": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read an anchored inbox context window
+         * @description Reads the anchor and nearest preceding and following entries in the same recorded conversation, in ascending position order. This does not acknowledge entries. A missing or expired anchor returns 404.
+         */
+        get: operations["getInboxContext"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/agents/{agent_id}/inbox/entries": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read inbox entries
+         * @description Reads a bounded page of entry metadata without acknowledging entries. Grouping applies within the page only.
+         */
+        get: operations["listInboxEntries"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/agents/{agent_id}/inbox/entries/{entry_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get inbox entry
+         * @description Reads an entry owned by the target agent. If present, the payload has exactly one of payload_json, payload_text or payload_base64. Returns 404 for an unknown or foreign entry ID.
+         */
+        get: operations["getInboxEntry"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/agents/{agent_id}/inbox/lookup": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Look up inbox deliveries by business key
+         * @description Requires exactly one of entity_key and operation_key. Returns read-only metadata in ascending position order, including acknowledged deliveries. A miss does not establish that an operation was never processed.
+         */
+        get: operations["lookupInboxBusinessKey"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/agents/{agent_id}/inbox/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get inbox status
+         * @description Returns the watermarks, unread counters, wake hold and binding health for the target agent. Does not start the agent or modify its inbox.
+         */
+        get: operations["getInboxStatus"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/agents/{agent_id}/inbox/subscriptions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List MCP inbox subscriptions
+         * @description List MCP event subscription bindings owned by the target agent.
+         */
+        get: operations["listInboxSubscriptions"];
+        put?: never;
+        /**
+         * Add MCP inbox subscription
+         * @description Validate operator grants and server event descriptor, then idempotently open or resume an MCP event subscription for the target agent.
+         */
+        post: operations["addInboxSubscription"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/agents/{agent_id}/inbox/subscriptions/{binding_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get MCP inbox subscription status
+         * @description Return current status, checkpoint, health, and lifecycle metadata for one MCP event subscription owned by the target agent.
+         */
+        get: operations["getInboxSubscriptionStatus"];
+        put?: never;
+        post?: never;
+        /**
+         * Remove MCP inbox subscription
+         * @description Fence the subscription generation and cancel armed wait claims before stopping the background MCP poll/stream worker.
+         */
+        delete: operations["removeInboxSubscription"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/agents/{agent_id}/inbox/webhooks": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List inbox webhooks
+         * @description Sanitized listing of the target agent's dedicated inbox webhook bindings: binding IDs, names, status, generation, window policy, token fingerprints, optional UTC RFC 3339 binding created_at/updated_at timestamps, and health. Never returns tokens or webhook URLs.
+         */
+        get: operations["listInboxWebhooks"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/agents/{agent_id}/inbox/webhooks/ensure": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Ensure inbox webhook
+         * @description Idempotently create or update a named inbox webhook binding and return its capability webhook_url. Submitting an existing active binding updates its settings and reuses the current token (rotated=false); creating a new binding or reactivating a revoked binding issues a new token (rotated=true). The response contains the sensitive webhook_url and uses Cache-Control: no-store.
+         */
+        post: operations["ensureInboxWebhook"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/agents/{agent_id}/inbox/webhooks/revoke": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Revoke inbox webhook
+         * @description Revoke a named inbox webhook binding. The generation bump fences the token and inbound tokens stop resolving. A later ensure reactivates the binding with a fresh token.
+         */
+        post: operations["revokeInboxWebhook"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/agents/{agent_id}/inbox/webhooks/rotate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Rotate inbox webhook token
+         * @description Rotate the token of a named inbox webhook binding, bumping its generation so the previous token stops resolving immediately. The response contains the new sensitive webhook_url and uses Cache-Control: no-store.
+         */
+        post: operations["rotateInboxWebhook"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/agents/{agent_id}/invoke": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Invoke agent
+         * @description Invoke an existing agent or create and invoke a supervised subagent as the path agent, returning a tracked invocation task handle.
+         */
+        post: operations["controlInvokeAgent"];
         delete?: never;
         options?: never;
         head?: never;
@@ -956,7 +2236,7 @@ export interface paths {
         head?: never;
         /**
          * Rename agent
-         * @description Update the public display name without changing the technical agent identity or lifecycle target.
+         * @description Update the display name of an active Agent, including a subagent, without changing its ID or incarnation. Display names need not be unique. A declared caller is an audit trace, not an authorization grant.
          */
         patch: operations["renameAgent"];
         trace?: never;
@@ -1001,6 +2281,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/control/agents/{agent_id}/promote": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Promote subagent
+         * @description Atomically promote a supervised subagent in place to a self-owned, persistent, independent agent while preserving its ID, incarnation, lineage, home, history, memory, work items, and workspace bindings. Rejects when the target is executing, has an in-flight invocation, or has an unsettled task result. A declared caller is an audit trace, not an authorization grant.
+         */
+        post: operations["promoteAgent"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/control/agents/{agent_id}/prompt": {
         parameters: {
             query?: never;
@@ -1015,6 +2315,66 @@ export interface paths {
          * @description Submit a trusted operator prompt through the control plane.
          */
         post: operations["controlPrompt"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/agents/{agent_id}/quarantine/retry": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Retry one agent constructor
+         * @description Retry the normal constructor and bootstrap gate for an agent isolated by provider recovery evidence. Requires trusted local or authenticated operator control. Does not repair or bypass evidence.
+         */
+        post: operations["retryConstructorQuarantine"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/agents/{agent_id}/queue/dead-letters/{message_id}/ack": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Acknowledge dead letter
+         * @description Idempotently hide a current-incarnation dead letter from the default view without changing delivery state or audit history. Requires trusted local control or authenticated operator control.
+         */
+        post: operations["acknowledgeQueueDeadLetter"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/agents/{agent_id}/queue/dispositions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List queue dispositions
+         * @description Return metadata-only dispositions and counts for the current agent incarnation. Requires trusted local control or authenticated operator control.
+         */
+        get: operations["queueDispositions"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1070,7 +2430,7 @@ export interface paths {
         };
         /**
          * Inspect scheduler repair state
-         * @description Return active waits and queued wake-only messages eligible for an explicit scheduler repair transition.
+         * @description Return active waits, queued wake-only messages, current source-revision drift, and retained-source repair-block diagnostics. Inspection does not authorize replay.
          */
         get: operations["inspectSchedulerRepair"];
         put?: never;
@@ -1079,6 +2439,26 @@ export interface paths {
          * @description Dry-run or apply one OCC-guarded scheduler repair operation. Non-dry-run requests create and verify a SQLite backup before committing and emit an audit event.
          */
         post: operations["applySchedulerRepair"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/agents/{agent_id}/send-message": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Send agent message
+         * @description Send a direct agent-to-agent message as the path agent using the shared agent messaging service and caller authority.
+         */
+        post: operations["controlSendAgentMessage"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1096,7 +2476,7 @@ export interface paths {
         put?: never;
         /**
          * Disable agent skill
-         * @description Disable a skill for an agent.
+         * @description Uninstall an agent-local skill installation for an agent. Does not manage workspace or shared user-library skills (returns 409 skill_not_agent_installed when only provided by those sources) and reports any remaining effective source after removal.
          */
         post: operations["disableSkill"];
         delete?: never;
@@ -1156,7 +2536,7 @@ export interface paths {
         put?: never;
         /**
          * Uninstall skill compatibility alias
-         * @description Compatibility alias for disabling an agent skill.
+         * @description Compatibility alias for /skills/disable (uninstalls an agent-local skill installation with the same error and remaining-source contract).
          */
         post: operations["uninstallSkill"];
         delete?: never;
@@ -1245,6 +2625,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/control/agents/{agent_id}/timers/{timer_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Edit timer content
+         * @description Update only the display title or trigger instruction. Omitted fields stay unchanged; null clears the value. The schedule and already queued wakes are not changed.
+         */
+        patch: operations["editTimerContent"];
+        trace?: never;
+    };
     "/api/control/agents/{agent_id}/timers/{timer_id}/cancel": {
         parameters: {
             query?: never;
@@ -1256,9 +2656,93 @@ export interface paths {
         put?: never;
         /**
          * Cancel timer
-         * @description Cancel an active timer. Cancellation is idempotent for already-cancelled timers; completed or missing timers return a shared error envelope.
+         * @description Cancel an active or paused timer. Cancellation is idempotent for already-cancelled timers; completed or missing timers return a shared error envelope.
          */
         post: operations["cancelTimer"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/agents/{agent_id}/timers/{timer_id}/pause": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Pause timer
+         * @description Pause future triggers without retracting an already committed timer wake. Repeated pauses preserve the frozen delay; terminal timers return a conflict.
+         */
+        post: operations["pauseTimer"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/agents/{agent_id}/timers/{timer_id}/resume": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Resume timer
+         * @description Resume from the frozen delay or the next calendar match, without making up missed triggers. Repeated resumes do not reschedule; terminal timers return a conflict.
+         */
+        post: operations["resumeTimer"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/agents/{agent_id}/timezone": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get agent timezone
+         * @description Return the effective agent timezone.
+         */
+        get: operations["getAgentTimezone"];
+        put?: never;
+        /**
+         * Set agent timezone
+         * @description Set an IANA timezone override.
+         */
+        post: operations["setAgentTimezone"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/agents/{agent_id}/timezone/clear": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Clear agent timezone
+         * @description Restore runtime timezone fallback.
+         */
+        post: operations["clearAgentTimezone"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1425,6 +2909,598 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/control/agents/{agent_id}/workspace/state": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Workspace state
+         * @description Read the target agent's active workspace, execution root, cwd, attached workspaces, registered worktrees, and non-exclusive usage (`intent: read|write`, `exclusive: false`, independent `effective_access`). Defaults to `include_removed=false`, `include_git_status=false`, and `refresh=false`, omitting inactive soft-deleted tombstones and skipping per-worktree `git status` subprocesses unless explicitly requested. Concurrent writers on the same root can interfere; create a separate worktree when isolation matters. Contract parity with the GetWorkspaceState built-in tool; the tool is not removed. Declared caller headers are traces, not authorization.
+         */
+        get: operations["workspaceState"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/agents/{agent_id}/workspace/switch": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Switch workspace
+         * @description Switch the target agent's active workspace projection. Body aligned with SwitchWorkspaceArgs: exactly one of workspace_id, execution_root_id, or path, with optional cwd and non-exclusive intent (`read` or `write`). Explicit `exclusive: true` or legacy `access_mode: exclusive_write` is rejected before mutation; concurrent writers on the same root can interfere, so create a separate worktree when isolation matters. Reuses the SwitchWorkspace runtime validation and switch logic; the built-in tool is not removed.
+         */
+        post: operations["switchWorkspace"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/agents/{agent_id}/worktrees": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Create worktree
+         * @description Create or safely reuse a managed worktree from an attached workspace when filesystem isolation from concurrent writers matters. Body aligned with CreateWorktreeArgs; registered-worktree and unmerged-branch protections of the shared runtime path apply unchanged.
+         */
+        post: operations["createWorktree"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/agents/{agent_id}/worktrees/remove": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Remove worktree
+         * @description Remove a registered worktree. Body aligned with RemoveWorktreeArgs: exactly one of execution_root_id or path. Removal refuses dirty, locked, unregistered, canonical, or live-referenced roots and keeps unmerged branches; the built-in tool is not removed.
+         */
+        post: operations["removeWorktree"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/connector-packages": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List installed connector packages
+         * @description List packages in the local connector package store with their locked source, version, target, and auth type. Served from the local store only; no catalog access.
+         */
+        get: operations["listConnectorPackages"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/connector-packages/catalog": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List the connector catalog
+         * @description Discover connector packages from the built-in catalog origin. Read-only discovery of ids, versions, targets, auth, capabilities, and operations; nothing is installed and no credentials are involved.
+         */
+        get: operations["listConnectorCatalog"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/connector-packages/catalog/{connector_id}/icon": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get connector catalog icon
+         * @description Fetch the optional catalog-level service logo for one connector. Authenticated control-plane read; returns 128x128 PNG bytes or 404 connector_icon_not_found when the catalog declares no icon.
+         */
+        get: operations["getConnectorCatalogIcon"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/connector-packages/import": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Import a custom connector package
+         * @description Import a custom OpenAPI 3 document from a file, paste, or anonymous HTTPS URL into the custom package store. The document is validated (single document, in-document references only, one of none or bearer auth), the manifest is completed, and the full local copy is digest-locked; the URL fetch follows host outbound rules, never follows redirects, never sends credentials, and never persists URL parameters. Importing grants no permissions; a same version with different content is rejected.
+         */
+        post: operations["importConnectorPackage"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/connector-packages/install": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Install a connector package
+         * @description Download one catalog version into $HOLON_HOME/connector-packages after verifying every file against the index digests and checking client compatibility. Installing a package grants no tool permissions; instances, credential profiles, and agent bindings are separate explicit steps.
+         */
+        post: operations["installConnectorPackage"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/connector-packages/oauth/device/{job_id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Cancel connector package OAuth Device Code login
+         * @description Cancel an active connector package OAuth Device Code login job so no credential profile is persisted and the profile ID can be retried immediately.
+         */
+        post: operations["cancelConnectorPackageOAuthDeviceLogin"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/connector-packages/{source}/{id}/{version}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Uninstall a connector package
+         * @description Remove one installed package. Blocked with 409 package_in_use while any connector instance still references the exact version; credential profiles and other packages are never touched.
+         */
+        delete: operations["uninstallConnectorPackage"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/connector-packages/{source}/{id}/{version}/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Export connector package files
+         * @description Return the secret-free declarative files of an installed package for contribution: exactly the files recorded in the package lock, for example the manifest, document, and any extra files such as a README, each re-verified against the lock first. Credential profiles, grants, bindings, and the local lock file are never exported.
+         */
+        get: operations["exportConnectorPackage"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/connector-packages/{source}/{id}/{version}/oauth/device": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Check connector package OAuth Device Code support
+         * @description Discover whether an installed OAuth connector package supports OAuth Device Code login via discovered device_authorization_endpoint or a verified official Remote MCP package auth.deviceCode fallback. Read-only; never registers clients, creates credentials, or modifies configuration.
+         */
+        get: operations["getConnectorPackageOAuthDeviceCapabilities"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/connector-packages/{source}/{id}/{version}/oauth/device/start": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Start connector package OAuth Device Code login
+         * @description Start an OAuth Device Code login flow for an installed OAuth connector package, returning the verification URI, user code, expiry, and background polling job. Persists the new OAuth credential profile only after authorization succeeds.
+         */
+        post: operations["startConnectorPackageOAuthDeviceLogin"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/connectors": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List connector instances
+         * @description List registered connector instances with sanitized registration metadata only; raw URLs and credential values are never returned and credential profiles are reported by reference.
+         */
+        get: operations["listConnectors"];
+        put?: never;
+        /**
+         * Sync connector catalogs
+         * @description Refresh the catalogs of enabled connector instances in the daemon and return HTTP 200 with per-instance results (each row with synced: false includes a secret-free error object; bulk sync executes targets independently without rolling back successful catalogs). Omit connector_id in the JSON body to sync all enabled instances. Requires shared management admission.
+         */
+        post: operations["syncConnectors"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/connectors/normalize": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Normalize connector access configuration
+         * @description Idempotently materialize legacy connector bindings into canonical connectors.access on disk through an audited configuration transaction without deleting legacy bindings.
+         */
+        post: operations["normalizeConnectors"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/connectors/{connector_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get connector instance
+         * @description Return one registered connector instance with its editable definition (including stdio env for authenticated control-plane operators), bindings, and locally cached catalog summary, or 404 connector_not_found.
+         */
+        get: operations["getConnector"];
+        /**
+         * Ensure connector instance
+         * @description Create or update one connector instance registration and return its sanitized view. Enabled manual MCP stdio connectors validate that the configured command exists and is executable before committing, failing with 400 connector_command_unavailable otherwise. The write commits synchronously with no offline deferred-write mode, and requires shared management admission: trusted Unix socket, valid control token, or authenticated session.
+         */
+        put: operations["ensureConnector"];
+        post?: never;
+        /**
+         * Delete connector instance
+         * @description Remove one connector instance registration and its agent bindings in one configuration transaction. Referenced credential profiles are not deleted. Requires shared management admission.
+         */
+        delete: operations["deleteConnector"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/connectors/{connector_id}/enabled": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Set connector instance enabled
+         * @description Enable or disable one connector instance without deleting the registration or credential profile. Enabling a manual MCP stdio connector validates that the configured command exists and is executable before committing, failing with 400 connector_command_unavailable otherwise. Both changes require shared management admission.
+         */
+        put: operations["setConnectorEnabled"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/connectors/{connector_id}/launch-approval": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Approve or revoke MCP package command launch
+         * @description Explicitly approve or revoke launching the declared stdio command for an MCP package connector instance. Approving verifies the local package lock, manifest command/args, required typed config, and non-HTTP-bound credential profile without spawning a subprocess; revoking evicts active pooled sessions.
+         */
+        put: operations["setConnectorLaunchApproval"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/connectors/{connector_id}/rollback": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Roll back a package-backed connector instance
+         * @description Switch a package-backed instance back to an already installed older version. The target is read from the local package store with no catalog access; the same diff and confirmation rules as upgrade apply before the atomic configuration switch.
+         */
+        post: operations["rollbackConnectorPackage"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/connectors/{connector_id}/sessions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List active connector MCP sessions
+         * @description List active pooled MCP tool sessions for an explicit connector instance across all agents, or filter by an explicit agent_id query parameter. Declared caller context is for audit tracing only and never restricts visibility to self.
+         */
+        get: operations["listConnectorSessions"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/connectors/{connector_id}/sessions/kill": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Kill one connector MCP session
+         * @description Evict and close one active pooled MCP tool session matching the exact session_key under the target connector instance. The next tool call rebuilds the session using existing pool logic.
+         */
+        post: operations["killConnectorSession"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/connectors/{connector_id}/sessions/restart": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Restart all connector MCP sessions
+         * @description Evict all pooled MCP tool sessions and cancel/rebuild all active MCP subscription poll/stream workers for the target connector instance without modifying binding generation, remote checkpoints, or connector configuration.
+         */
+        post: operations["restartConnectorSessions"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/connectors/{connector_id}/upgrade": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Upgrade a package-backed connector instance
+         * @description Switch a package-backed instance to a newer catalog version. Without confirm this stages and verifies the target and returns the diff plus required confirmations; with confirm it installs the target package and commits the switch in one audited configuration transaction, keeping the old package for rollback. Target or auth changes and new operations covered by existing bindings require explicit item-by-item confirmation.
+         */
+        post: operations["upgradeConnectorPackage"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/network/tailscale/serve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Tailscale Serve status
+         * @description Return the desired and actual Tailscale Serve state, including conflicts.
+         */
+        get: operations["tailscaleServeStatus"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/network/tailscale/serve/disable": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Disable Tailscale Serve
+         * @description Disable the Holon root Serve rule without removing another rule, then persist the desired state.
+         */
+        post: operations["disableTailscaleServe"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/network/tailscale/serve/enable": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Enable Tailscale Serve
+         * @description Enable the Holon root Serve rule without replacing a conflicting rule, then persist the desired state.
+         */
+        post: operations["enableTailscaleServe"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/remote-invocations/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read a remote invocation
+         * @description Read the first explicit reply under the authenticated principal and current target policy.
+         */
+        get: operations["controlRemoteInvocation"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/remote-messages": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Accept a remote message
+         * @description Deliver an ordinary message to an existing target. Invoke returns a recoverable invocation ID, not a task.
+         */
+        post: operations["controlRemoteMessage"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/control/runtime/config": {
         parameters: {
             query?: never;
@@ -1513,6 +3589,74 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/control/runtime/decision/local-onnx/preset/{preset}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Local ONNX preset status
+         * @description Return the managed-cache status for a local ONNX decision preset.
+         */
+        get: operations["runtimeDecisionLocalOnnxPreset"];
+        put?: never;
+        /**
+         * Download local ONNX preset
+         * @description Explicitly download and verify a local ONNX decision preset into the managed cache.
+         */
+        post: operations["runtimeDecisionLocalOnnxPresetDownload"];
+        /**
+         * Cancel local ONNX preset download
+         * @description Remove an incomplete managed-cache download without changing Decision configuration.
+         */
+        delete: operations["runtimeDecisionLocalOnnxPresetCancel"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/runtime/decision/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Test Decision provider
+         * @description Run a fixed, side-effect-free Decision provider smoke test without returning credentials or mutating configuration.
+         */
+        post: operations["testDecision"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/runtime/metrics": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Runtime OpenMetrics
+         * @description Return a bounded, low-cardinality OpenMetrics snapshot for runtime performance and diagnostics; reader pools use only fixed labels.
+         */
+        get: operations["runtimeMetrics"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/control/runtime/performance": {
         parameters: {
             query?: never;
@@ -1522,7 +3666,7 @@ export interface paths {
         };
         /**
          * Runtime performance diagnostics
-         * @description Return bounded in-process performance diagnostics for HTTP, projections, DB, and scheduler activity.
+         * @description Return bounded in-process performance diagnostics for HTTP, projections, DB, reader pools, and scheduler activity.
          */
         get: operations["runtimePerformance"];
         put?: never;
@@ -1621,8 +3765,8 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Search recent runtime traces
-         * @description Search the bounded in-memory recent trace ring by trace or span attributes.
+         * Search runtime traces
+         * @description Search the bounded in-memory recent trace ring and retained persistent diagnostics by trace or span attributes.
          */
         get: operations["runtimeTraceSearch"];
         put?: never;
@@ -1642,7 +3786,7 @@ export interface paths {
         };
         /**
          * Runtime trace waterfall
-         * @description Return the recorded span waterfall for one recent trace.
+         * @description Return the recorded span waterfall for a recent or retained persistent trace.
          */
         get: operations["runtimeTrace"];
         put?: never;
@@ -1693,6 +3837,106 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/control/workspaces": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List registered workspaces
+         * @description Read the caller's own workspace bindings, an explicitly selected agent's bindings, or the complete registry. A declared agent caller may only read its own bindings. Without a declared caller, select exactly one of agent or all=true.
+         */
+        get: operations["listWorkspaces"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/workspaces/repair": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Repair workspace registration
+         * @description Repair one unreferenced legacy workspace registration, without attaching or switching any agent.
+         */
+        post: operations["repairWorkspace"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/workspaces/{workspace_id}/reconcile": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Reconcile worktree registrations
+         * @description Preview stale registrations for one workspace. With apply=true, independently recheck and archive eligible registrations without changing Git or files.
+         */
+        post: operations["reconcileWorkspaceRoots"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/desktop/capabilities": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Desktop capabilities
+         * @description Explicit desktop integration available on the daemon host for authorized callers. Independent of the caller's network location; does not prove the browser and runtime share a filesystem.
+         */
+        get: operations["desktopCapabilities"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/desktop/reveal": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Reveal a file in Finder
+         * @description Requires explicit desktop integration, control authorization, and matching Origin. Local mode without required credentials also requires a loopback Host. Resolves the registered file locator before invoking Finder on the daemon host; authenticated remote callers are allowed.
+         */
+        post: operations["desktopReveal"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/enqueue": {
         parameters: {
             query?: never;
@@ -1721,12 +3965,32 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Global event stream
-         * @description Return Server-Sent Events carrying raw StreamEventEnvelope JSON data for all public agents. This live stream uses the in-memory event watcher and does not provide historical replay or a global cursor. If the receiver lags, the server closes the stream; clients must backfill each agent from its last contiguous event_seq before reconnecting.
+         * Global refresh hints
+         * @description Return SSE agent_roster_hint discovery records and notifications.changed ({"v":1}) only when the authenticated control recipient's inbox changes. This live stream carries no cursor, brief text, or replay. Re-read the authoritative snapshots on connect or reconnect.
          */
         get: operations["eventsStream"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/file-references/resolve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Resolve file references
+         * @description Resolve absolute paths, historical workspace URIs, or relative paths with an explicit base file into registered workspace and execution-root locations.
+         */
+        post: operations["resolveFileReferences"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1747,6 +4011,26 @@ export interface paths {
         get: operations["handshake"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/inbox/webhooks/{webhook_token}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Inbox webhook ingress
+         * @description Dedicated capability-token ingress for the event inbox ledger. Standard headers select idempotency key, event name, group key, subject, and wake class. Commits the entry to the inbox database without taking the runtime write lock and returns 202 with the disposition; an asynchronous bridge delivers one merged wake.
+         */
+        post: operations["inboxWebhookIngress"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1833,6 +4117,46 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/models/providers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List model providers
+         * @description Return the resolved Provider projection filtered by availability and media capability.
+         */
+        get: operations["modelProviders"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/models/providers/{provider}/models": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List models for one provider
+         * @description Return the resolved model projection for one provider id from `/models/providers`, filtered by availability and media operation and paged by `model_ref` cursor. Unknown providers return `unknown_provider`; stale cursors return `invalid_cursor`.
+         */
+        get: operations["providerModels"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/models/refresh": {
         parameters: {
             query?: never;
@@ -1847,6 +4171,46 @@ export interface paths {
          * @description Discover models for providers with missing or expired caches, then return the model catalog and runtime availability.
          */
         post: operations["refreshModels"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/notifications/pending": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Pending operator input
+         * @description Return the complete actionable wait snapshot for the authenticated control recipient. Opening or reading a target does not resolve the wait. Cache-Control: no-store.
+         */
+        get: operations["pendingNotifications"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/notifications/recent": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Recent operator notifications
+         * @description Return at most 100 notifications from the last 30 days for the authenticated control recipient, newest first. One entry per brief and recipient. Cache-Control: no-store.
+         */
+        get: operations["recentNotifications"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -2062,7 +4426,7 @@ export interface paths {
         };
         /**
          * Default agent status alias
-         * @description Compatibility alias for the default agent status route.
+         * @description Compatibility alias for the default agent status route. detail=full is deprecated (#5336): it still returns the complete AgentSummary read model during the deprecation window, but will be removed in a future breaking release; prefer compact plus dedicated detail queries.
          */
         get: operations["defaultStatus"];
         put?: never;
@@ -2173,26 +4537,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/webhooks/generic/{agent_id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Generic webhook
-         * @description Convert an arbitrary JSON webhook body into a trusted integration message.
-         */
-        post: operations["genericWebhook"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/workspaces/{workspace_id}/files": {
         parameters: {
             query?: never;
@@ -2261,6 +4605,54 @@ export interface components {
         AbortCurrentRunRequest: {
             [key: string]: unknown;
         };
+        /** AckDeadLetterRequest */
+        AckDeadLetterRequest: {
+            /** Format: uint64 */
+            identity_incarnation: number;
+        };
+        /** @enum {string} */
+        AcpModelAttempt: "pending" | "accepted" | "confirmed" | "failed";
+        AcpModelChoice: {
+            id: string;
+            name: string;
+        };
+        /** @enum {string} */
+        AcpModelChoicesSource: "live" | "cached";
+        /** @enum {string} */
+        AcpModelSource: "agent" | "profile" | "harness";
+        AcpModelView: {
+            attempt?: components["schemas"]["AcpModelAttempt"] | null;
+            can_refresh_choices?: boolean;
+            choices: components["schemas"]["AcpModelChoice"][];
+            choices_source?: components["schemas"]["AcpModelChoicesSource"] | null;
+            current_model?: string | null;
+            current_thinking_level?: string | null;
+            failure?: string | null;
+            last_confirmed_model?: string | null;
+            last_confirmed_thinking_level?: string | null;
+            requested_model?: string | null;
+            requested_thinking_level?: string | null;
+            source: components["schemas"]["AcpModelSource"];
+            thinking_attempt?: components["schemas"]["AcpModelAttempt"] | null;
+            thinking_choices?: components["schemas"]["AcpThinkingChoice"][];
+            thinking_failure?: string | null;
+            thinking_source?: components["schemas"]["AcpModelSource"] | null;
+        };
+        AcpThinkingChoice: {
+            name: string;
+            value: string;
+        };
+        ActiveWorkspaceEntry: {
+            access_mode: components["schemas"]["WorkspaceAccessMode"];
+            cwd: string;
+            execution_root: string;
+            execution_root_id: string;
+            occupancy_id?: string | null;
+            projection_kind: components["schemas"]["WorkspaceProjectionKind"];
+            projection_metadata?: components["schemas"]["WorkspaceProjectionMetadata"] | null;
+            workspace_anchor: string;
+            workspace_id: string;
+        };
         /** AddSkillRequest */
         AddSkillRequest: {
             kind: {
@@ -2305,15 +4697,1187 @@ export interface components {
             hydration_tombstones: components["schemas"]["AgentHydrationKey"][];
             latest_brief: components["schemas"]["AgentLatestBrief"] | null;
         };
-        /** AgentDeletionResponse */
-        AgentDeletionResponse: {
-            created: boolean;
+        /** AgentCleanupPreflightResponse */
+        AgentCleanupPreflightResponse: {
+            ok: boolean;
+            /**
+             * @description Structured read-only preflight outcome shared by `DeleteAgent(dry_run=true)`
+             *      and the control-plane safe cleanup preflight endpoint (#5526).
+             */
+            preflight: {
+                agent_id: string;
+                blocker?: string | null;
+                existing_job?: {
+                    /** @description Cleanup scope recorded when an operator abandoned the job. */
+                    abandon_cleanup?: {
+                        /** @description Phases that had already completed when the job stopped. */
+                        completed_phases: ("fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize")[];
+                        /**
+                         * @description True when the private-history purge proof is current and no residue
+                         *      was found at abandonment time.
+                         */
+                        private_history_cleared: boolean;
+                        /** @description True when deletion phases or private-history/lineage artifacts remain. */
+                        residual_artifacts: boolean;
+                        /**
+                         * Format: uint64
+                         * @description Number of canonical lineage child records still attached at
+                         *      abandonment time.
+                         */
+                        retained_lineage_children: number;
+                    } | null;
+                    agent_id: string;
+                    /** @description Explicit user-retained export, outside the deleted AgentHome. */
+                    archive_path?: string | null;
+                    /** Format: uint32 */
+                    attempts: number;
+                    /** @default false */
+                    cascade_supervised_children: boolean;
+                    /** @description Resource dispositions, independent of the identity's deletion status. */
+                    cleanup_deferred?: string[];
+                    /** Format: date-time */
+                    completed_at?: string | null;
+                    /** Format: date-time */
+                    created_at: string;
+                    deletion_id: string;
+                    execution_blockers?: {
+                        agent_id: string;
+                        attempt_id?: string | null;
+                        /** Format: uint64 */
+                        incarnation: number;
+                        /** @description `live_execution`, `stale_projection`, or `unknown_execution`. */
+                        kind: string;
+                        message: string;
+                        /** @default [] */
+                        recovery_steps: string[];
+                        run_id?: string | null;
+                        task_id?: string | null;
+                        task_status?: string | null;
+                        turn_id?: string | null;
+                    }[];
+                    /** Format: uint64 */
+                    expected_identity_revision: number;
+                    failure_kind?: ("terminal_invariant" | "retry_budget_exhausted") | null;
+                    /**
+                     * @description Durable content-free audit record for an explicit control-plane force delete
+                     *      (`agent_force_delete_requested`) (#5575). Retained independently of AgentHome
+                     *      removal and runtime-history GC, and queryable by `deletion_id`.
+                     */
+                    force_delete_audit?: {
+                        /** @default [] */
+                        cascade_descendants: {
+                            agent_id: string;
+                            /** Format: uint64 */
+                            incarnation: number;
+                        }[];
+                        cascade_supervised_children: boolean;
+                        /** @description Original command monitor leases that must prove exit before advancing Fence. */
+                        command_leases?: {
+                            [key: string]: string;
+                        };
+                        /** @description Trusted control-plane principal derived strictly from control admission. */
+                        control_principal: string;
+                        /**
+                         * @description Separately labeled declared caller provenance (`HOLON_CALLER_AGENT_ID` /
+                         *      `X-Holon-Caller-Agent-Id`), never used as an authorization credential.
+                         */
+                        declared_caller_agent_id?: string | null;
+                        deletion_id: string;
+                        /**
+                         * @description Content-free summary of work and resources covered by a force-delete request
+                         *      (#5575). Never copies full messages, prompts, or sensitive payloads.
+                         */
+                        disposition_summary: {
+                            /** Format: uint */
+                            active_waits: number;
+                            archive_enabled: boolean;
+                            archive_path?: string | null;
+                            /** @default [] */
+                            external_root_ids: string[];
+                            had_pending_wake_hint: boolean;
+                            /** Format: uint */
+                            open_work_items: number;
+                            /** Format: uint */
+                            pending_deliveries: number;
+                            /** Format: uint */
+                            pending_timer_wakes: number;
+                            /** Format: uint */
+                            pending_timers: number;
+                            /** Format: uint */
+                            queued_inputs: number;
+                            /** Format: uint */
+                            unfinished_inbound_tasks: number;
+                        };
+                        event_kind: string;
+                        /** Format: date-time */
+                        original_sleeping_until?: string | null;
+                        reason: string;
+                        /** Format: date-time */
+                        requested_at: string;
+                        target_agent_id: string;
+                        /** Format: uint64 */
+                        target_incarnation: number;
+                    } | null;
+                    last_error?: string | null;
+                    /** @default delete */
+                    mode: ("delete" | "cleanup_repair") | "parent_cleanup";
+                    /** Format: date-time */
+                    next_attempt_at?: string | null;
+                    /** @enum {string} */
+                    phase: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize";
+                    /**
+                     * @description Durable receipt for explicitly migrating a paused pre-handoff Workspace
+                     *      deletion job from an identifiable handoff policy version (v1) to v2 (#5602).
+                     *      Bound strictly to the original job, incarnation, policy versions, and live
+                     *      evidence digest from read-only preflight; never skips Workspace.
+                     */
+                    policy_migration?: {
+                        /** Format: date-time */
+                        consumed_at?: string | null;
+                        evidence_sha256: string;
+                        /** Format: uint32 */
+                        from_policy_version: number;
+                        /** Format: uint64 */
+                        incarnation: number;
+                        /** Format: date-time */
+                        invalidated_at?: string | null;
+                        /** Format: date-time */
+                        migrated_at: string;
+                        operator: string;
+                        reason: string;
+                        /** Format: date-time */
+                        stopped_at: string;
+                        /** Format: uint32 */
+                        to_policy_version: number;
+                    } | null;
+                    /**
+                     * @description Durable evidence recorded when `--force` reaches its logical terminal state
+                     *      while provable physical cleanup has not finished. A quarantined job keeps
+                     *      the blocker and a content-free follow-up action so operators can continue
+                     *      cleanup without re-creating the identity.
+                     */
+                    quarantine?: {
+                        /**
+                         * Format: uint32
+                         * @description Number of attempts made before quarantine.
+                         */
+                        attempts: number;
+                        /** @description Stable classification for the blocker, if known. */
+                        failure_kind?: ("terminal_invariant" | "retry_budget_exhausted") | null;
+                        /** @description Operator-facing command or action that can continue cleanup. */
+                        next_action: string;
+                        /**
+                         * @description Phase that was executing when cleanup was parked.
+                         * @enum {string}
+                         */
+                        phase: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize";
+                        /** Format: date-time */
+                        quarantined_at: string;
+                        /** @description Bounded explanation copied from the failed phase, never full payloads. */
+                        reason: string;
+                        required_input?: ("ownership_resolution" | "abandon_decision" | "retry_quarantined" | "repair_reconcile" | "manual_intervention" | "unclassified") | null;
+                        /**
+                         * @description Whether retained resources or workload records were observed. `None`
+                         *      means the quarantine path did not perform a residue inspection.
+                         */
+                        residue_retained?: boolean | null;
+                    } | null;
+                    requested_by: string;
+                    /** @description Explicit operator input required to continue a stopped job. */
+                    required_input?: ("ownership_resolution" | "abandon_decision" | "retry_quarantined" | "repair_reconcile" | "manual_intervention" | "unclassified") | null;
+                    /**
+                     * Format: date-time
+                     * @description When the residue scanner last verified the private-history purge for
+                     *      a Completed job (or the pipeline itself completed it under the current
+                     *      deletion flow). Completed jobs carrying this marker are skipped by the
+                     *      legacy residue scan; marker-less historical Completed jobs converge by
+                     *      getting the marker after one verification pass.
+                     */
+                    residue_verified_at?: string | null;
+                    status: ("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "quarantined" | "abandoned";
+                    /** Format: date-time */
+                    updated_at: string;
+                    /**
+                     * @description Content-free structured diagnostic attached when Workspace handoff stops on
+                     *      a deterministic registration or occupancy conflict (#5574). Never embeds raw
+                     *      `payload_json`.
+                     */
+                    workspace_conflict?: {
+                        conflict_type: string;
+                        execution_root_id?: string | null;
+                        next_step: string;
+                        payload_execution_root_id?: string | null;
+                    } | null;
+                    /**
+                     * @description Durable receipt for isolating one conflicting registration row as a retained
+                     *      resource without rewriting the ambiguous registration or touching Git/disk
+                     *      (#5574). Scoped strictly to this job, incarnation, root, and snapshot digest.
+                     */
+                    workspace_conflict_resolution?: {
+                        conflict_type: string;
+                        /** Format: date-time */
+                        consumed_at?: string | null;
+                        /** Format: date-time */
+                        decided_at: string;
+                        evidence_sha256: string;
+                        execution_root_id: string;
+                        /** Format: uint64 */
+                        incarnation: number;
+                        /** Format: date-time */
+                        invalidated_at?: string | null;
+                        /** Format: date-time */
+                        stopped_at: string;
+                    } | null;
+                    /**
+                     * @description Additional audited conflict-root retention receipts when multiple
+                     *      conflicting registrations are isolated sequentially on the same job
+                     *      (#5843). Single-root jobs keep this empty for wire compatibility.
+                     */
+                    workspace_conflict_resolutions?: {
+                        conflict_type: string;
+                        /** Format: date-time */
+                        consumed_at?: string | null;
+                        /** Format: date-time */
+                        decided_at: string;
+                        evidence_sha256: string;
+                        execution_root_id: string;
+                        /** Format: uint64 */
+                        incarnation: number;
+                        /** Format: date-time */
+                        invalidated_at?: string | null;
+                        /** Format: date-time */
+                        stopped_at: string;
+                    }[];
+                    /** @description Durable receipt, not authority to skip a root on any other job or stop. */
+                    workspace_resume?: {
+                        /** Format: date-time */
+                        consumed_at?: string | null;
+                        /** Format: date-time */
+                        decided_at: string;
+                        evidence_sha256: string;
+                        execution_root_id: string;
+                        /** Format: uint64 */
+                        incarnation: number;
+                        /** Format: date-time */
+                        invalidated_at?: string | null;
+                        /** Format: date-time */
+                        stopped_at: string;
+                    } | null;
+                    /**
+                     * @description Durable receipt for explicitly re-verifying a stopped Workspace occupancy
+                     *      conflict / legacy `released_at` false-positive on the original deletion job
+                     *      (#5597). Scoped strictly to this job, incarnation, stopped checkpoint, and
+                     *      live evidence digest; never skips phases or resets the general retry budget.
+                     */
+                    workspace_reverify?: {
+                        /** Format: date-time */
+                        consumed_at?: string | null;
+                        /** Format: date-time */
+                        decided_at: string;
+                        evidence_sha256: string;
+                        /** Format: uint64 */
+                        incarnation: number;
+                        /** Format: date-time */
+                        invalidated_at?: string | null;
+                        legacy_occupancy_ids: string[];
+                        /** Format: date-time */
+                        stopped_at: string;
+                    } | null;
+                } | null;
+                /** Format: uint64 */
+                expected_incarnation: number;
+                message: string;
+                missing_evidence?: string[];
+                reason_code: string;
+                recovery_hint?: string | null;
+                /** @description Content-free summary for an already authorized deletion receipt. */
+                resources?: {
+                    /** Format: uint64 */
+                    checking: number;
+                    operator_required: boolean;
+                    /** Format: uint64 */
+                    pending: number;
+                    /** Format: uint64 */
+                    removed: number;
+                    /** Format: uint64 */
+                    resolved_elsewhere: number;
+                    /** Format: uint64 */
+                    retained: number;
+                } | null;
+                safe_to_submit: boolean;
+                unmet_conditions?: string[];
+                /**
+                 * @description Read-only preflight classification for explicit safe cleanup of an ephemeral
+                 *      supervision-attached child identity (#5526).
+                 */
+                verdict: "eligible" | "existing_job" | "not_applicable" | "insufficient_evidence" | "blocked" | "stale_incarnation";
+            };
+        };
+        /** AgentDeletionListResponse */
+        AgentDeletionListResponse: {
+            /**
+             * @description Deletion jobs parked in `needs_attention`, newest update first.
+             *      Each job carries the diagnostic six: deletion_id, agent_id, phase,
+             *      attempts, failure_kind, and last_error.
+             */
+            deletions: {
+                /** @description Cleanup scope recorded when an operator abandoned the job. */
+                abandon_cleanup?: {
+                    /** @description Phases that had already completed when the job stopped. */
+                    completed_phases: ("fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize")[];
+                    /**
+                     * @description True when the private-history purge proof is current and no residue
+                     *      was found at abandonment time.
+                     */
+                    private_history_cleared: boolean;
+                    /** @description True when deletion phases or private-history/lineage artifacts remain. */
+                    residual_artifacts: boolean;
+                    /**
+                     * Format: uint64
+                     * @description Number of canonical lineage child records still attached at
+                     *      abandonment time.
+                     */
+                    retained_lineage_children: number;
+                } | null;
+                agent_id: string;
+                /** @description Explicit user-retained export, outside the deleted AgentHome. */
+                archive_path?: string | null;
+                /** Format: uint32 */
+                attempts: number;
+                /** @default false */
+                cascade_supervised_children: boolean;
+                /** @description Resource dispositions, independent of the identity's deletion status. */
+                cleanup_deferred?: string[];
+                /** Format: date-time */
+                completed_at?: string | null;
+                /** Format: date-time */
+                created_at: string;
+                deletion_id: string;
+                execution_blockers?: {
+                    agent_id: string;
+                    attempt_id?: string | null;
+                    /** Format: uint64 */
+                    incarnation: number;
+                    /** @description `live_execution`, `stale_projection`, or `unknown_execution`. */
+                    kind: string;
+                    message: string;
+                    /** @default [] */
+                    recovery_steps: string[];
+                    run_id?: string | null;
+                    task_id?: string | null;
+                    task_status?: string | null;
+                    turn_id?: string | null;
+                }[];
+                /** Format: uint64 */
+                expected_identity_revision: number;
+                failure_kind?: ("terminal_invariant" | "retry_budget_exhausted") | null;
+                /**
+                 * @description Durable content-free audit record for an explicit control-plane force delete
+                 *      (`agent_force_delete_requested`) (#5575). Retained independently of AgentHome
+                 *      removal and runtime-history GC, and queryable by `deletion_id`.
+                 */
+                force_delete_audit?: {
+                    /** @default [] */
+                    cascade_descendants: {
+                        agent_id: string;
+                        /** Format: uint64 */
+                        incarnation: number;
+                    }[];
+                    cascade_supervised_children: boolean;
+                    /** @description Original command monitor leases that must prove exit before advancing Fence. */
+                    command_leases?: {
+                        [key: string]: string;
+                    };
+                    /** @description Trusted control-plane principal derived strictly from control admission. */
+                    control_principal: string;
+                    /**
+                     * @description Separately labeled declared caller provenance (`HOLON_CALLER_AGENT_ID` /
+                     *      `X-Holon-Caller-Agent-Id`), never used as an authorization credential.
+                     */
+                    declared_caller_agent_id?: string | null;
+                    deletion_id: string;
+                    /**
+                     * @description Content-free summary of work and resources covered by a force-delete request
+                     *      (#5575). Never copies full messages, prompts, or sensitive payloads.
+                     */
+                    disposition_summary: {
+                        /** Format: uint */
+                        active_waits: number;
+                        archive_enabled: boolean;
+                        archive_path?: string | null;
+                        /** @default [] */
+                        external_root_ids: string[];
+                        had_pending_wake_hint: boolean;
+                        /** Format: uint */
+                        open_work_items: number;
+                        /** Format: uint */
+                        pending_deliveries: number;
+                        /** Format: uint */
+                        pending_timer_wakes: number;
+                        /** Format: uint */
+                        pending_timers: number;
+                        /** Format: uint */
+                        queued_inputs: number;
+                        /** Format: uint */
+                        unfinished_inbound_tasks: number;
+                    };
+                    event_kind: string;
+                    /** Format: date-time */
+                    original_sleeping_until?: string | null;
+                    reason: string;
+                    /** Format: date-time */
+                    requested_at: string;
+                    target_agent_id: string;
+                    /** Format: uint64 */
+                    target_incarnation: number;
+                } | null;
+                last_error?: string | null;
+                /** @default delete */
+                mode: ("delete" | "cleanup_repair") | "parent_cleanup";
+                /** Format: date-time */
+                next_attempt_at?: string | null;
+                /** @enum {string} */
+                phase: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize";
+                /**
+                 * @description Durable receipt for explicitly migrating a paused pre-handoff Workspace
+                 *      deletion job from an identifiable handoff policy version (v1) to v2 (#5602).
+                 *      Bound strictly to the original job, incarnation, policy versions, and live
+                 *      evidence digest from read-only preflight; never skips Workspace.
+                 */
+                policy_migration?: {
+                    /** Format: date-time */
+                    consumed_at?: string | null;
+                    evidence_sha256: string;
+                    /** Format: uint32 */
+                    from_policy_version: number;
+                    /** Format: uint64 */
+                    incarnation: number;
+                    /** Format: date-time */
+                    invalidated_at?: string | null;
+                    /** Format: date-time */
+                    migrated_at: string;
+                    operator: string;
+                    reason: string;
+                    /** Format: date-time */
+                    stopped_at: string;
+                    /** Format: uint32 */
+                    to_policy_version: number;
+                } | null;
+                /**
+                 * @description Durable evidence recorded when `--force` reaches its logical terminal state
+                 *      while provable physical cleanup has not finished. A quarantined job keeps
+                 *      the blocker and a content-free follow-up action so operators can continue
+                 *      cleanup without re-creating the identity.
+                 */
+                quarantine?: {
+                    /**
+                     * Format: uint32
+                     * @description Number of attempts made before quarantine.
+                     */
+                    attempts: number;
+                    /** @description Stable classification for the blocker, if known. */
+                    failure_kind?: ("terminal_invariant" | "retry_budget_exhausted") | null;
+                    /** @description Operator-facing command or action that can continue cleanup. */
+                    next_action: string;
+                    /**
+                     * @description Phase that was executing when cleanup was parked.
+                     * @enum {string}
+                     */
+                    phase: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize";
+                    /** Format: date-time */
+                    quarantined_at: string;
+                    /** @description Bounded explanation copied from the failed phase, never full payloads. */
+                    reason: string;
+                    required_input?: ("ownership_resolution" | "abandon_decision" | "retry_quarantined" | "repair_reconcile" | "manual_intervention" | "unclassified") | null;
+                    /**
+                     * @description Whether retained resources or workload records were observed. `None`
+                     *      means the quarantine path did not perform a residue inspection.
+                     */
+                    residue_retained?: boolean | null;
+                } | null;
+                requested_by: string;
+                /** @description Explicit operator input required to continue a stopped job. */
+                required_input?: ("ownership_resolution" | "abandon_decision" | "retry_quarantined" | "repair_reconcile" | "manual_intervention" | "unclassified") | null;
+                /**
+                 * Format: date-time
+                 * @description When the residue scanner last verified the private-history purge for
+                 *      a Completed job (or the pipeline itself completed it under the current
+                 *      deletion flow). Completed jobs carrying this marker are skipped by the
+                 *      legacy residue scan; marker-less historical Completed jobs converge by
+                 *      getting the marker after one verification pass.
+                 */
+                residue_verified_at?: string | null;
+                status: ("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "quarantined" | "abandoned";
+                /** Format: date-time */
+                updated_at: string;
+                /**
+                 * @description Content-free structured diagnostic attached when Workspace handoff stops on
+                 *      a deterministic registration or occupancy conflict (#5574). Never embeds raw
+                 *      `payload_json`.
+                 */
+                workspace_conflict?: {
+                    conflict_type: string;
+                    execution_root_id?: string | null;
+                    next_step: string;
+                    payload_execution_root_id?: string | null;
+                } | null;
+                /**
+                 * @description Durable receipt for isolating one conflicting registration row as a retained
+                 *      resource without rewriting the ambiguous registration or touching Git/disk
+                 *      (#5574). Scoped strictly to this job, incarnation, root, and snapshot digest.
+                 */
+                workspace_conflict_resolution?: {
+                    conflict_type: string;
+                    /** Format: date-time */
+                    consumed_at?: string | null;
+                    /** Format: date-time */
+                    decided_at: string;
+                    evidence_sha256: string;
+                    execution_root_id: string;
+                    /** Format: uint64 */
+                    incarnation: number;
+                    /** Format: date-time */
+                    invalidated_at?: string | null;
+                    /** Format: date-time */
+                    stopped_at: string;
+                } | null;
+                /**
+                 * @description Additional audited conflict-root retention receipts when multiple
+                 *      conflicting registrations are isolated sequentially on the same job
+                 *      (#5843). Single-root jobs keep this empty for wire compatibility.
+                 */
+                workspace_conflict_resolutions?: {
+                    conflict_type: string;
+                    /** Format: date-time */
+                    consumed_at?: string | null;
+                    /** Format: date-time */
+                    decided_at: string;
+                    evidence_sha256: string;
+                    execution_root_id: string;
+                    /** Format: uint64 */
+                    incarnation: number;
+                    /** Format: date-time */
+                    invalidated_at?: string | null;
+                    /** Format: date-time */
+                    stopped_at: string;
+                }[];
+                /** @description Durable receipt, not authority to skip a root on any other job or stop. */
+                workspace_resume?: {
+                    /** Format: date-time */
+                    consumed_at?: string | null;
+                    /** Format: date-time */
+                    decided_at: string;
+                    evidence_sha256: string;
+                    execution_root_id: string;
+                    /** Format: uint64 */
+                    incarnation: number;
+                    /** Format: date-time */
+                    invalidated_at?: string | null;
+                    /** Format: date-time */
+                    stopped_at: string;
+                } | null;
+                /**
+                 * @description Durable receipt for explicitly re-verifying a stopped Workspace occupancy
+                 *      conflict / legacy `released_at` false-positive on the original deletion job
+                 *      (#5597). Scoped strictly to this job, incarnation, stopped checkpoint, and
+                 *      live evidence digest; never skips phases or resets the general retry budget.
+                 */
+                workspace_reverify?: {
+                    /** Format: date-time */
+                    consumed_at?: string | null;
+                    /** Format: date-time */
+                    decided_at: string;
+                    evidence_sha256: string;
+                    /** Format: uint64 */
+                    incarnation: number;
+                    /** Format: date-time */
+                    invalidated_at?: string | null;
+                    legacy_occupancy_ids: string[];
+                    /** Format: date-time */
+                    stopped_at: string;
+                } | null;
+            }[];
+            ok: boolean;
+        };
+        /** AgentDeletionRecordResponse */
+        AgentDeletionRecordResponse: {
+            ok: boolean;
+            /**
+             * @description Durable deletion record view queryable by `deletion_id`, surviving AgentHome
+             *      removal, runtime-history GC, and same-ID reincarnation (#5575).
+             */
+            record: {
+                agent_id: string;
+                /** Format: date-time */
+                completed_at?: string | null;
+                deletion_id: string;
+                /**
+                 * @description Durable content-free audit record for an explicit control-plane force delete
+                 *      (`agent_force_delete_requested`) (#5575). Retained independently of AgentHome
+                 *      removal and runtime-history GC, and queryable by `deletion_id`.
+                 */
+                force_delete_audit?: {
+                    /** @default [] */
+                    cascade_descendants: {
+                        agent_id: string;
+                        /** Format: uint64 */
+                        incarnation: number;
+                    }[];
+                    cascade_supervised_children: boolean;
+                    /** @description Original command monitor leases that must prove exit before advancing Fence. */
+                    command_leases?: {
+                        [key: string]: string;
+                    };
+                    /** @description Trusted control-plane principal derived strictly from control admission. */
+                    control_principal: string;
+                    /**
+                     * @description Separately labeled declared caller provenance (`HOLON_CALLER_AGENT_ID` /
+                     *      `X-Holon-Caller-Agent-Id`), never used as an authorization credential.
+                     */
+                    declared_caller_agent_id?: string | null;
+                    deletion_id: string;
+                    /**
+                     * @description Content-free summary of work and resources covered by a force-delete request
+                     *      (#5575). Never copies full messages, prompts, or sensitive payloads.
+                     */
+                    disposition_summary: {
+                        /** Format: uint */
+                        active_waits: number;
+                        archive_enabled: boolean;
+                        archive_path?: string | null;
+                        /** @default [] */
+                        external_root_ids: string[];
+                        had_pending_wake_hint: boolean;
+                        /** Format: uint */
+                        open_work_items: number;
+                        /** Format: uint */
+                        pending_deliveries: number;
+                        /** Format: uint */
+                        pending_timer_wakes: number;
+                        /** Format: uint */
+                        pending_timers: number;
+                        /** Format: uint */
+                        queued_inputs: number;
+                        /** Format: uint */
+                        unfinished_inbound_tasks: number;
+                    };
+                    event_kind: string;
+                    /** Format: date-time */
+                    original_sleeping_until?: string | null;
+                    reason: string;
+                    /** Format: date-time */
+                    requested_at: string;
+                    target_agent_id: string;
+                    /** Format: uint64 */
+                    target_incarnation: number;
+                } | null;
+                /** Format: date-time */
+                handed_off_at?: string | null;
+                identity_blocker?: string | null;
+                /** Format: uint64 */
+                incarnation: number;
+                job?: {
+                    /** @description Cleanup scope recorded when an operator abandoned the job. */
+                    abandon_cleanup?: {
+                        /** @description Phases that had already completed when the job stopped. */
+                        completed_phases: ("fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize")[];
+                        /**
+                         * @description True when the private-history purge proof is current and no residue
+                         *      was found at abandonment time.
+                         */
+                        private_history_cleared: boolean;
+                        /** @description True when deletion phases or private-history/lineage artifacts remain. */
+                        residual_artifacts: boolean;
+                        /**
+                         * Format: uint64
+                         * @description Number of canonical lineage child records still attached at
+                         *      abandonment time.
+                         */
+                        retained_lineage_children: number;
+                    } | null;
+                    agent_id: string;
+                    /** @description Explicit user-retained export, outside the deleted AgentHome. */
+                    archive_path?: string | null;
+                    /** Format: uint32 */
+                    attempts: number;
+                    /** @default false */
+                    cascade_supervised_children: boolean;
+                    /** @description Resource dispositions, independent of the identity's deletion status. */
+                    cleanup_deferred?: string[];
+                    /** Format: date-time */
+                    completed_at?: string | null;
+                    /** Format: date-time */
+                    created_at: string;
+                    deletion_id: string;
+                    execution_blockers?: {
+                        agent_id: string;
+                        attempt_id?: string | null;
+                        /** Format: uint64 */
+                        incarnation: number;
+                        /** @description `live_execution`, `stale_projection`, or `unknown_execution`. */
+                        kind: string;
+                        message: string;
+                        /** @default [] */
+                        recovery_steps: string[];
+                        run_id?: string | null;
+                        task_id?: string | null;
+                        task_status?: string | null;
+                        turn_id?: string | null;
+                    }[];
+                    /** Format: uint64 */
+                    expected_identity_revision: number;
+                    failure_kind?: ("terminal_invariant" | "retry_budget_exhausted") | null;
+                    /**
+                     * @description Durable content-free audit record for an explicit control-plane force delete
+                     *      (`agent_force_delete_requested`) (#5575). Retained independently of AgentHome
+                     *      removal and runtime-history GC, and queryable by `deletion_id`.
+                     */
+                    force_delete_audit?: {
+                        /** @default [] */
+                        cascade_descendants: {
+                            agent_id: string;
+                            /** Format: uint64 */
+                            incarnation: number;
+                        }[];
+                        cascade_supervised_children: boolean;
+                        /** @description Original command monitor leases that must prove exit before advancing Fence. */
+                        command_leases?: {
+                            [key: string]: string;
+                        };
+                        /** @description Trusted control-plane principal derived strictly from control admission. */
+                        control_principal: string;
+                        /**
+                         * @description Separately labeled declared caller provenance (`HOLON_CALLER_AGENT_ID` /
+                         *      `X-Holon-Caller-Agent-Id`), never used as an authorization credential.
+                         */
+                        declared_caller_agent_id?: string | null;
+                        deletion_id: string;
+                        /**
+                         * @description Content-free summary of work and resources covered by a force-delete request
+                         *      (#5575). Never copies full messages, prompts, or sensitive payloads.
+                         */
+                        disposition_summary: {
+                            /** Format: uint */
+                            active_waits: number;
+                            archive_enabled: boolean;
+                            archive_path?: string | null;
+                            /** @default [] */
+                            external_root_ids: string[];
+                            had_pending_wake_hint: boolean;
+                            /** Format: uint */
+                            open_work_items: number;
+                            /** Format: uint */
+                            pending_deliveries: number;
+                            /** Format: uint */
+                            pending_timer_wakes: number;
+                            /** Format: uint */
+                            pending_timers: number;
+                            /** Format: uint */
+                            queued_inputs: number;
+                            /** Format: uint */
+                            unfinished_inbound_tasks: number;
+                        };
+                        event_kind: string;
+                        /** Format: date-time */
+                        original_sleeping_until?: string | null;
+                        reason: string;
+                        /** Format: date-time */
+                        requested_at: string;
+                        target_agent_id: string;
+                        /** Format: uint64 */
+                        target_incarnation: number;
+                    } | null;
+                    last_error?: string | null;
+                    /** @default delete */
+                    mode: ("delete" | "cleanup_repair") | "parent_cleanup";
+                    /** Format: date-time */
+                    next_attempt_at?: string | null;
+                    /** @enum {string} */
+                    phase: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize";
+                    /**
+                     * @description Durable receipt for explicitly migrating a paused pre-handoff Workspace
+                     *      deletion job from an identifiable handoff policy version (v1) to v2 (#5602).
+                     *      Bound strictly to the original job, incarnation, policy versions, and live
+                     *      evidence digest from read-only preflight; never skips Workspace.
+                     */
+                    policy_migration?: {
+                        /** Format: date-time */
+                        consumed_at?: string | null;
+                        evidence_sha256: string;
+                        /** Format: uint32 */
+                        from_policy_version: number;
+                        /** Format: uint64 */
+                        incarnation: number;
+                        /** Format: date-time */
+                        invalidated_at?: string | null;
+                        /** Format: date-time */
+                        migrated_at: string;
+                        operator: string;
+                        reason: string;
+                        /** Format: date-time */
+                        stopped_at: string;
+                        /** Format: uint32 */
+                        to_policy_version: number;
+                    } | null;
+                    /**
+                     * @description Durable evidence recorded when `--force` reaches its logical terminal state
+                     *      while provable physical cleanup has not finished. A quarantined job keeps
+                     *      the blocker and a content-free follow-up action so operators can continue
+                     *      cleanup without re-creating the identity.
+                     */
+                    quarantine?: {
+                        /**
+                         * Format: uint32
+                         * @description Number of attempts made before quarantine.
+                         */
+                        attempts: number;
+                        /** @description Stable classification for the blocker, if known. */
+                        failure_kind?: ("terminal_invariant" | "retry_budget_exhausted") | null;
+                        /** @description Operator-facing command or action that can continue cleanup. */
+                        next_action: string;
+                        /**
+                         * @description Phase that was executing when cleanup was parked.
+                         * @enum {string}
+                         */
+                        phase: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize";
+                        /** Format: date-time */
+                        quarantined_at: string;
+                        /** @description Bounded explanation copied from the failed phase, never full payloads. */
+                        reason: string;
+                        required_input?: ("ownership_resolution" | "abandon_decision" | "retry_quarantined" | "repair_reconcile" | "manual_intervention" | "unclassified") | null;
+                        /**
+                         * @description Whether retained resources or workload records were observed. `None`
+                         *      means the quarantine path did not perform a residue inspection.
+                         */
+                        residue_retained?: boolean | null;
+                    } | null;
+                    requested_by: string;
+                    /** @description Explicit operator input required to continue a stopped job. */
+                    required_input?: ("ownership_resolution" | "abandon_decision" | "retry_quarantined" | "repair_reconcile" | "manual_intervention" | "unclassified") | null;
+                    /**
+                     * Format: date-time
+                     * @description When the residue scanner last verified the private-history purge for
+                     *      a Completed job (or the pipeline itself completed it under the current
+                     *      deletion flow). Completed jobs carrying this marker are skipped by the
+                     *      legacy residue scan; marker-less historical Completed jobs converge by
+                     *      getting the marker after one verification pass.
+                     */
+                    residue_verified_at?: string | null;
+                    status: ("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "quarantined" | "abandoned";
+                    /** Format: date-time */
+                    updated_at: string;
+                    /**
+                     * @description Content-free structured diagnostic attached when Workspace handoff stops on
+                     *      a deterministic registration or occupancy conflict (#5574). Never embeds raw
+                     *      `payload_json`.
+                     */
+                    workspace_conflict?: {
+                        conflict_type: string;
+                        execution_root_id?: string | null;
+                        next_step: string;
+                        payload_execution_root_id?: string | null;
+                    } | null;
+                    /**
+                     * @description Durable receipt for isolating one conflicting registration row as a retained
+                     *      resource without rewriting the ambiguous registration or touching Git/disk
+                     *      (#5574). Scoped strictly to this job, incarnation, root, and snapshot digest.
+                     */
+                    workspace_conflict_resolution?: {
+                        conflict_type: string;
+                        /** Format: date-time */
+                        consumed_at?: string | null;
+                        /** Format: date-time */
+                        decided_at: string;
+                        evidence_sha256: string;
+                        execution_root_id: string;
+                        /** Format: uint64 */
+                        incarnation: number;
+                        /** Format: date-time */
+                        invalidated_at?: string | null;
+                        /** Format: date-time */
+                        stopped_at: string;
+                    } | null;
+                    /**
+                     * @description Additional audited conflict-root retention receipts when multiple
+                     *      conflicting registrations are isolated sequentially on the same job
+                     *      (#5843). Single-root jobs keep this empty for wire compatibility.
+                     */
+                    workspace_conflict_resolutions?: {
+                        conflict_type: string;
+                        /** Format: date-time */
+                        consumed_at?: string | null;
+                        /** Format: date-time */
+                        decided_at: string;
+                        evidence_sha256: string;
+                        execution_root_id: string;
+                        /** Format: uint64 */
+                        incarnation: number;
+                        /** Format: date-time */
+                        invalidated_at?: string | null;
+                        /** Format: date-time */
+                        stopped_at: string;
+                    }[];
+                    /** @description Durable receipt, not authority to skip a root on any other job or stop. */
+                    workspace_resume?: {
+                        /** Format: date-time */
+                        consumed_at?: string | null;
+                        /** Format: date-time */
+                        decided_at: string;
+                        evidence_sha256: string;
+                        execution_root_id: string;
+                        /** Format: uint64 */
+                        incarnation: number;
+                        /** Format: date-time */
+                        invalidated_at?: string | null;
+                        /** Format: date-time */
+                        stopped_at: string;
+                    } | null;
+                    /**
+                     * @description Durable receipt for explicitly re-verifying a stopped Workspace occupancy
+                     *      conflict / legacy `released_at` false-positive on the original deletion job
+                     *      (#5597). Scoped strictly to this job, incarnation, stopped checkpoint, and
+                     *      live evidence digest; never skips phases or resets the general retry budget.
+                     */
+                    workspace_reverify?: {
+                        /** Format: date-time */
+                        consumed_at?: string | null;
+                        /** Format: date-time */
+                        decided_at: string;
+                        evidence_sha256: string;
+                        /** Format: uint64 */
+                        incarnation: number;
+                        /** Format: date-time */
+                        invalidated_at?: string | null;
+                        legacy_occupancy_ids: string[];
+                        /** Format: date-time */
+                        stopped_at: string;
+                    } | null;
+                } | null;
+                /** @enum {string} */
+                phase: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize";
+                /** @description Durable audit summary of an explicit handoff policy migration (#5602). */
+                policy_migration?: {
+                    /** Format: uint32 */
+                    from_policy_version: number;
+                    /** Format: date-time */
+                    migrated_at: string;
+                    migrated_by: string;
+                    reason: string;
+                    /** Format: uint32 */
+                    to_policy_version: number;
+                } | null;
+                /** Format: uint32 */
+                policy_version?: number | null;
+                /** @default [] */
+                recovery_decisions: {
+                    /** Format: date-time */
+                    decided_at: string;
+                    decision: string;
+                    execution_root_id?: string | null;
+                    operator: string;
+                }[];
+                /** @description Content-free summary for an already authorized deletion receipt. */
+                resources?: {
+                    /** Format: uint64 */
+                    checking: number;
+                    operator_required: boolean;
+                    /** Format: uint64 */
+                    pending: number;
+                    /** Format: uint64 */
+                    removed: number;
+                    /** Format: uint64 */
+                    resolved_elsewhere: number;
+                    /** Format: uint64 */
+                    retained: number;
+                } | null;
+                status: ("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "quarantined" | "abandoned";
+            };
+        };
+        /**
+         * AgentDeletionRepairRequest
+         * @description Request to inspect (dry-run) or apply the deletion repair/reconcile entry.
+         */
+        AgentDeletionRepairRequest: {
+            /** @default false */
+            apply: boolean;
+            confirmation_token?: string | null;
+            deletion_id?: string | null;
+            evidence_hash: string;
+            /** Format: uint64 */
+            evidence_revision: number;
+            /** Format: uint64 */
+            expected_incarnation: number;
+            /** Format: uint64 */
+            identity_revision: number;
+            /** Format: uint64 */
+            job_revision: number;
+            /** @enum {string} */
+            observed_phase: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize";
+        };
+        /**
+         * AgentDeletionRepairResponse
+         * @description Result of dry-run or applied deletion repair/reconcile.
+         */
+        AgentDeletionRepairResponse: {
+            after: {
+                deletion_id?: string | null;
+                deletion_status?: (("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "quarantined" | "abandoned") | null;
+                /** @enum {string} */
+                identity_status: "active" | "deleting" | "deleted";
+                /** @enum {string|null} */
+                observed_phase?: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize" | null;
+                projection_status: string;
+            };
+            agent_id: string;
+            applied: boolean;
+            audit_id?: string | null;
+            before: {
+                deletion_id?: string | null;
+                deletion_status?: (("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "quarantined" | "abandoned") | null;
+                /** @enum {string} */
+                identity_status: "active" | "deleting" | "deleted";
+                /** @enum {string|null} */
+                observed_phase?: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize" | null;
+                projection_status: string;
+            };
+            /**
+             * @description Read-only diagnosis for an identity with a missing canonical projection or
+             *      a stopped deletion job eligible for reconcile.
+             */
+            diagnostic: {
+                after: {
+                    deletion_id?: string | null;
+                    deletion_status?: (("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "quarantined" | "abandoned") | null;
+                    /** @enum {string} */
+                    identity_status: "active" | "deleting" | "deleted";
+                    /** @enum {string|null} */
+                    observed_phase?: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize" | null;
+                    projection_status: string;
+                };
+                agent_id: string;
+                before: {
+                    deletion_id?: string | null;
+                    deletion_status?: (("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "quarantined" | "abandoned") | null;
+                    /** @enum {string} */
+                    identity_status: "active" | "deleting" | "deleted";
+                    /** @enum {string|null} */
+                    observed_phase?: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize" | null;
+                    projection_status: string;
+                };
+                blockers?: string[];
+                canonical_relations_status: string;
+                confirmation_token?: string | null;
+                deletion_id?: string | null;
+                deletion_job: string;
+                deletion_status?: (("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "quarantined" | "abandoned") | null;
+                evidence_hash: string;
+                /** Format: uint64 */
+                evidence_revision: number;
+                /** Format: uint64 */
+                expected_incarnation: number;
+                /** Format: uint64 */
+                identity_revision: number;
+                /** @enum {string} */
+                identity_status: "active" | "deleting" | "deleted";
+                invariants: {
+                    never_restore_active: boolean;
+                    workspace_handoff_guarded: boolean;
+                };
+                irreversible_cleanup_started: boolean;
+                /** Format: uint64 */
+                job_revision?: number | null;
+                /**
+                 * @description Historical job metadata accepted as legacy residue for a sealed-ID
+                 *      cleanup. Only present when the finished job still carries
+                 *      `completed_at` / stale `required_input`. These fields are metadata,
+                 *      never cleanup proof, and must deserialize to the same list on replay.
+                 */
+                legacy_job_metadata?: string[];
+                missing_evidence?: string[];
+                /**
+                 * @description Closed next-action vocabulary; never emits a rejected `abandon`.
+                 * @enum {string}
+                 */
+                next_action: "repair_reconcile" | "finish_deleted_cleanup" | "inspect_only" | "retry_quarantined" | "manual_intervention";
+                /** @enum {string|null} */
+                observed_phase?: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize" | null;
+                projection_status: string;
+                runtime_presence: string;
+                safe_to_delete: boolean;
+                safe_to_repair: boolean;
+                /** @description All local projections cleared for the sealed ID, across observers and incarnations. */
+                sealed_id_cleanup?: {
+                    /**
+                     * Format: uint64
+                     * @description Target-scoped (`audit_events.agent_id = <agent_id>`) `agent_recreated`
+                     *      rows across incarnations queued for permanent deletion (#6047).
+                     * @default 0
+                     */
+                    agent_recreated_audits: number;
+                    /**
+                     * @description Explicit warning when target-scoped lifecycle `audit_events` rows will
+                     *      be permanently erased; only the sanitized host-scoped summary survives commit.
+                     */
+                    audit_erasure_notice?: string | null;
+                    /**
+                     * Format: uint64
+                     * @description Target-scoped (`audit_events.agent_id = <agent_id>`) `deletion_quiesce`
+                     *      rows across incarnations queued for permanent deletion (#6047).
+                     * @default 0
+                     */
+                    deletion_quiesce_audits: number;
+                    /** Format: uint64 */
+                    inbox_causes: number;
+                    /** Format: uint64 */
+                    inbox_records: number;
+                    /** Format: uint64 */
+                    index_cursors: number;
+                    /**
+                     * @description True when one or more target-scoped lifecycle `audit_events` rows will
+                     *      be permanently deleted without payload archival.
+                     * @default false
+                     */
+                    irreversible_audit_erasure: boolean;
+                    /** Format: uint64 */
+                    notifications: number;
+                    /** Format: uint64 */
+                    read_cursors: number;
+                } | null;
+                /** @enum {string} */
+                state: "history_limbo";
+                /**
+                 * @description Closed verdict vocabulary for historical deletion limbo / repair diagnostics.
+                 * @enum {string}
+                 */
+                verdict: "repair_required" | "manual_intervention" | "blocked_workspace_handoff";
+            };
+            dry_run: boolean;
+            idempotent: boolean;
+        };
+        /** AgentDeletionResolveResponse */
+        AgentDeletionResolveResponse: {
+            /** @description Cleanup scope reported when an operator abandons a stopped deletion. */
+            cleanup: {
+                /** @description Phases that had already completed when the job stopped. */
+                completed_phases: ("fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize")[];
+                /**
+                 * @description True when the private-history purge proof is current and no residue
+                 *      was found at abandonment time.
+                 */
+                private_history_cleared: boolean;
+                /** @description True when deletion phases or private-history/lineage artifacts remain. */
+                residual_artifacts: boolean;
+                /**
+                 * Format: uint64
+                 * @description Number of canonical lineage child records still attached at
+                 *      abandonment time.
+                 */
+                retained_lineage_children: number;
+            };
             identity: {
                 agent_id: string;
                 /**
-                 * @description True when this identity satisfies the backend rename guard (public,
-                 *      self-owned, not the configured default agent). UI surfaces use this to
-                 *      show the rename entry point; the rename endpoint stays authoritative.
+                 * @description True for an active Agent. The rename endpoint still checks control authorization.
                  * @default false
                  */
                 can_rename: boolean;
@@ -2334,36 +5898,616 @@ export interface components {
                 status: "active" | "deleting" | "deleted";
             };
             job: {
+                /** @description Cleanup scope recorded when an operator abandoned the job. */
+                abandon_cleanup?: {
+                    /** @description Phases that had already completed when the job stopped. */
+                    completed_phases: ("fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize")[];
+                    /**
+                     * @description True when the private-history purge proof is current and no residue
+                     *      was found at abandonment time.
+                     */
+                    private_history_cleared: boolean;
+                    /** @description True when deletion phases or private-history/lineage artifacts remain. */
+                    residual_artifacts: boolean;
+                    /**
+                     * Format: uint64
+                     * @description Number of canonical lineage child records still attached at
+                     *      abandonment time.
+                     */
+                    retained_lineage_children: number;
+                } | null;
                 agent_id: string;
+                /** @description Explicit user-retained export, outside the deleted AgentHome. */
+                archive_path?: string | null;
                 /** Format: uint32 */
                 attempts: number;
-                cascade_private_children: boolean;
+                /** @default false */
+                cascade_supervised_children: boolean;
+                /** @description Resource dispositions, independent of the identity's deletion status. */
+                cleanup_deferred?: string[];
                 /** Format: date-time */
                 completed_at?: string | null;
                 /** Format: date-time */
                 created_at: string;
                 deletion_id: string;
+                execution_blockers?: {
+                    agent_id: string;
+                    attempt_id?: string | null;
+                    /** Format: uint64 */
+                    incarnation: number;
+                    /** @description `live_execution`, `stale_projection`, or `unknown_execution`. */
+                    kind: string;
+                    message: string;
+                    /** @default [] */
+                    recovery_steps: string[];
+                    run_id?: string | null;
+                    task_id?: string | null;
+                    task_status?: string | null;
+                    turn_id?: string | null;
+                }[];
                 /** Format: uint64 */
                 expected_identity_revision: number;
+                failure_kind?: ("terminal_invariant" | "retry_budget_exhausted") | null;
+                /**
+                 * @description Durable content-free audit record for an explicit control-plane force delete
+                 *      (`agent_force_delete_requested`) (#5575). Retained independently of AgentHome
+                 *      removal and runtime-history GC, and queryable by `deletion_id`.
+                 */
+                force_delete_audit?: {
+                    /** @default [] */
+                    cascade_descendants: {
+                        agent_id: string;
+                        /** Format: uint64 */
+                        incarnation: number;
+                    }[];
+                    cascade_supervised_children: boolean;
+                    /** @description Original command monitor leases that must prove exit before advancing Fence. */
+                    command_leases?: {
+                        [key: string]: string;
+                    };
+                    /** @description Trusted control-plane principal derived strictly from control admission. */
+                    control_principal: string;
+                    /**
+                     * @description Separately labeled declared caller provenance (`HOLON_CALLER_AGENT_ID` /
+                     *      `X-Holon-Caller-Agent-Id`), never used as an authorization credential.
+                     */
+                    declared_caller_agent_id?: string | null;
+                    deletion_id: string;
+                    /**
+                     * @description Content-free summary of work and resources covered by a force-delete request
+                     *      (#5575). Never copies full messages, prompts, or sensitive payloads.
+                     */
+                    disposition_summary: {
+                        /** Format: uint */
+                        active_waits: number;
+                        archive_enabled: boolean;
+                        archive_path?: string | null;
+                        /** @default [] */
+                        external_root_ids: string[];
+                        had_pending_wake_hint: boolean;
+                        /** Format: uint */
+                        open_work_items: number;
+                        /** Format: uint */
+                        pending_deliveries: number;
+                        /** Format: uint */
+                        pending_timer_wakes: number;
+                        /** Format: uint */
+                        pending_timers: number;
+                        /** Format: uint */
+                        queued_inputs: number;
+                        /** Format: uint */
+                        unfinished_inbound_tasks: number;
+                    };
+                    event_kind: string;
+                    /** Format: date-time */
+                    original_sleeping_until?: string | null;
+                    reason: string;
+                    /** Format: date-time */
+                    requested_at: string;
+                    target_agent_id: string;
+                    /** Format: uint64 */
+                    target_incarnation: number;
+                } | null;
                 last_error?: string | null;
+                /** @default delete */
+                mode: ("delete" | "cleanup_repair") | "parent_cleanup";
+                /** Format: date-time */
+                next_attempt_at?: string | null;
                 /** @enum {string} */
-                phase: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "index" | "home" | "finalize";
+                phase: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize";
+                /**
+                 * @description Durable receipt for explicitly migrating a paused pre-handoff Workspace
+                 *      deletion job from an identifiable handoff policy version (v1) to v2 (#5602).
+                 *      Bound strictly to the original job, incarnation, policy versions, and live
+                 *      evidence digest from read-only preflight; never skips Workspace.
+                 */
+                policy_migration?: {
+                    /** Format: date-time */
+                    consumed_at?: string | null;
+                    evidence_sha256: string;
+                    /** Format: uint32 */
+                    from_policy_version: number;
+                    /** Format: uint64 */
+                    incarnation: number;
+                    /** Format: date-time */
+                    invalidated_at?: string | null;
+                    /** Format: date-time */
+                    migrated_at: string;
+                    operator: string;
+                    reason: string;
+                    /** Format: date-time */
+                    stopped_at: string;
+                    /** Format: uint32 */
+                    to_policy_version: number;
+                } | null;
+                /**
+                 * @description Durable evidence recorded when `--force` reaches its logical terminal state
+                 *      while provable physical cleanup has not finished. A quarantined job keeps
+                 *      the blocker and a content-free follow-up action so operators can continue
+                 *      cleanup without re-creating the identity.
+                 */
+                quarantine?: {
+                    /**
+                     * Format: uint32
+                     * @description Number of attempts made before quarantine.
+                     */
+                    attempts: number;
+                    /** @description Stable classification for the blocker, if known. */
+                    failure_kind?: ("terminal_invariant" | "retry_budget_exhausted") | null;
+                    /** @description Operator-facing command or action that can continue cleanup. */
+                    next_action: string;
+                    /**
+                     * @description Phase that was executing when cleanup was parked.
+                     * @enum {string}
+                     */
+                    phase: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize";
+                    /** Format: date-time */
+                    quarantined_at: string;
+                    /** @description Bounded explanation copied from the failed phase, never full payloads. */
+                    reason: string;
+                    required_input?: ("ownership_resolution" | "abandon_decision" | "retry_quarantined" | "repair_reconcile" | "manual_intervention" | "unclassified") | null;
+                    /**
+                     * @description Whether retained resources or workload records were observed. `None`
+                     *      means the quarantine path did not perform a residue inspection.
+                     */
+                    residue_retained?: boolean | null;
+                } | null;
                 requested_by: string;
-                /** @enum {string} */
-                status: "pending" | "running" | "retryable_failed" | "completed";
+                /** @description Explicit operator input required to continue a stopped job. */
+                required_input?: ("ownership_resolution" | "abandon_decision" | "retry_quarantined" | "repair_reconcile" | "manual_intervention" | "unclassified") | null;
+                /**
+                 * Format: date-time
+                 * @description When the residue scanner last verified the private-history purge for
+                 *      a Completed job (or the pipeline itself completed it under the current
+                 *      deletion flow). Completed jobs carrying this marker are skipped by the
+                 *      legacy residue scan; marker-less historical Completed jobs converge by
+                 *      getting the marker after one verification pass.
+                 */
+                residue_verified_at?: string | null;
+                status: ("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "quarantined" | "abandoned";
                 /** Format: date-time */
                 updated_at: string;
+                /**
+                 * @description Content-free structured diagnostic attached when Workspace handoff stops on
+                 *      a deterministic registration or occupancy conflict (#5574). Never embeds raw
+                 *      `payload_json`.
+                 */
+                workspace_conflict?: {
+                    conflict_type: string;
+                    execution_root_id?: string | null;
+                    next_step: string;
+                    payload_execution_root_id?: string | null;
+                } | null;
+                /**
+                 * @description Durable receipt for isolating one conflicting registration row as a retained
+                 *      resource without rewriting the ambiguous registration or touching Git/disk
+                 *      (#5574). Scoped strictly to this job, incarnation, root, and snapshot digest.
+                 */
+                workspace_conflict_resolution?: {
+                    conflict_type: string;
+                    /** Format: date-time */
+                    consumed_at?: string | null;
+                    /** Format: date-time */
+                    decided_at: string;
+                    evidence_sha256: string;
+                    execution_root_id: string;
+                    /** Format: uint64 */
+                    incarnation: number;
+                    /** Format: date-time */
+                    invalidated_at?: string | null;
+                    /** Format: date-time */
+                    stopped_at: string;
+                } | null;
+                /**
+                 * @description Additional audited conflict-root retention receipts when multiple
+                 *      conflicting registrations are isolated sequentially on the same job
+                 *      (#5843). Single-root jobs keep this empty for wire compatibility.
+                 */
+                workspace_conflict_resolutions?: {
+                    conflict_type: string;
+                    /** Format: date-time */
+                    consumed_at?: string | null;
+                    /** Format: date-time */
+                    decided_at: string;
+                    evidence_sha256: string;
+                    execution_root_id: string;
+                    /** Format: uint64 */
+                    incarnation: number;
+                    /** Format: date-time */
+                    invalidated_at?: string | null;
+                    /** Format: date-time */
+                    stopped_at: string;
+                }[];
+                /** @description Durable receipt, not authority to skip a root on any other job or stop. */
+                workspace_resume?: {
+                    /** Format: date-time */
+                    consumed_at?: string | null;
+                    /** Format: date-time */
+                    decided_at: string;
+                    evidence_sha256: string;
+                    execution_root_id: string;
+                    /** Format: uint64 */
+                    incarnation: number;
+                    /** Format: date-time */
+                    invalidated_at?: string | null;
+                    /** Format: date-time */
+                    stopped_at: string;
+                } | null;
+                /**
+                 * @description Durable receipt for explicitly re-verifying a stopped Workspace occupancy
+                 *      conflict / legacy `released_at` false-positive on the original deletion job
+                 *      (#5597). Scoped strictly to this job, incarnation, stopped checkpoint, and
+                 *      live evidence digest; never skips phases or resets the general retry budget.
+                 */
+                workspace_reverify?: {
+                    /** Format: date-time */
+                    consumed_at?: string | null;
+                    /** Format: date-time */
+                    decided_at: string;
+                    evidence_sha256: string;
+                    /** Format: uint64 */
+                    incarnation: number;
+                    /** Format: date-time */
+                    invalidated_at?: string | null;
+                    legacy_occupancy_ids: string[];
+                    /** Format: date-time */
+                    stopped_at: string;
+                } | null;
             };
             ok: boolean;
+        };
+        /** AgentDeletionResponse */
+        AgentDeletionResponse: {
+            /**
+             * @description Advisory declared-caller mismatch warning from the safe cleanup
+             *      admission (#4770 rule 1). Never affects the authorization outcome.
+             */
+            caller_supervision_warning?: string | null;
+            created: boolean;
+            identity: {
+                agent_id: string;
+                /**
+                 * @description True for an active Agent. The rename endpoint still checks control authorization.
+                 * @default false
+                 */
+                can_rename: boolean;
+                delegated_from_task_id?: string | null;
+                /**
+                 * Format: uint64
+                 * @description Monotonic incarnation counter; 1 for the original identity and +1
+                 *      for every explicit recreation of the same agent id after a fully
+                 *      completed deletion.
+                 * @default 1
+                 */
+                incarnation: number;
+                is_default_agent: boolean;
+                lineage_parent_agent_id?: string | null;
+                name?: string | null;
+                parent_agent_id?: string | null;
+                /** @enum {string} */
+                status: "active" | "deleting" | "deleted";
+            };
+            job: {
+                /** @description Cleanup scope recorded when an operator abandoned the job. */
+                abandon_cleanup?: {
+                    /** @description Phases that had already completed when the job stopped. */
+                    completed_phases: ("fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize")[];
+                    /**
+                     * @description True when the private-history purge proof is current and no residue
+                     *      was found at abandonment time.
+                     */
+                    private_history_cleared: boolean;
+                    /** @description True when deletion phases or private-history/lineage artifacts remain. */
+                    residual_artifacts: boolean;
+                    /**
+                     * Format: uint64
+                     * @description Number of canonical lineage child records still attached at
+                     *      abandonment time.
+                     */
+                    retained_lineage_children: number;
+                } | null;
+                agent_id: string;
+                /** @description Explicit user-retained export, outside the deleted AgentHome. */
+                archive_path?: string | null;
+                /** Format: uint32 */
+                attempts: number;
+                /** @default false */
+                cascade_supervised_children: boolean;
+                /** @description Resource dispositions, independent of the identity's deletion status. */
+                cleanup_deferred?: string[];
+                /** Format: date-time */
+                completed_at?: string | null;
+                /** Format: date-time */
+                created_at: string;
+                deletion_id: string;
+                execution_blockers?: {
+                    agent_id: string;
+                    attempt_id?: string | null;
+                    /** Format: uint64 */
+                    incarnation: number;
+                    /** @description `live_execution`, `stale_projection`, or `unknown_execution`. */
+                    kind: string;
+                    message: string;
+                    /** @default [] */
+                    recovery_steps: string[];
+                    run_id?: string | null;
+                    task_id?: string | null;
+                    task_status?: string | null;
+                    turn_id?: string | null;
+                }[];
+                /** Format: uint64 */
+                expected_identity_revision: number;
+                failure_kind?: ("terminal_invariant" | "retry_budget_exhausted") | null;
+                /**
+                 * @description Durable content-free audit record for an explicit control-plane force delete
+                 *      (`agent_force_delete_requested`) (#5575). Retained independently of AgentHome
+                 *      removal and runtime-history GC, and queryable by `deletion_id`.
+                 */
+                force_delete_audit?: {
+                    /** @default [] */
+                    cascade_descendants: {
+                        agent_id: string;
+                        /** Format: uint64 */
+                        incarnation: number;
+                    }[];
+                    cascade_supervised_children: boolean;
+                    /** @description Original command monitor leases that must prove exit before advancing Fence. */
+                    command_leases?: {
+                        [key: string]: string;
+                    };
+                    /** @description Trusted control-plane principal derived strictly from control admission. */
+                    control_principal: string;
+                    /**
+                     * @description Separately labeled declared caller provenance (`HOLON_CALLER_AGENT_ID` /
+                     *      `X-Holon-Caller-Agent-Id`), never used as an authorization credential.
+                     */
+                    declared_caller_agent_id?: string | null;
+                    deletion_id: string;
+                    /**
+                     * @description Content-free summary of work and resources covered by a force-delete request
+                     *      (#5575). Never copies full messages, prompts, or sensitive payloads.
+                     */
+                    disposition_summary: {
+                        /** Format: uint */
+                        active_waits: number;
+                        archive_enabled: boolean;
+                        archive_path?: string | null;
+                        /** @default [] */
+                        external_root_ids: string[];
+                        had_pending_wake_hint: boolean;
+                        /** Format: uint */
+                        open_work_items: number;
+                        /** Format: uint */
+                        pending_deliveries: number;
+                        /** Format: uint */
+                        pending_timer_wakes: number;
+                        /** Format: uint */
+                        pending_timers: number;
+                        /** Format: uint */
+                        queued_inputs: number;
+                        /** Format: uint */
+                        unfinished_inbound_tasks: number;
+                    };
+                    event_kind: string;
+                    /** Format: date-time */
+                    original_sleeping_until?: string | null;
+                    reason: string;
+                    /** Format: date-time */
+                    requested_at: string;
+                    target_agent_id: string;
+                    /** Format: uint64 */
+                    target_incarnation: number;
+                } | null;
+                last_error?: string | null;
+                /** @default delete */
+                mode: ("delete" | "cleanup_repair") | "parent_cleanup";
+                /** Format: date-time */
+                next_attempt_at?: string | null;
+                /** @enum {string} */
+                phase: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize";
+                /**
+                 * @description Durable receipt for explicitly migrating a paused pre-handoff Workspace
+                 *      deletion job from an identifiable handoff policy version (v1) to v2 (#5602).
+                 *      Bound strictly to the original job, incarnation, policy versions, and live
+                 *      evidence digest from read-only preflight; never skips Workspace.
+                 */
+                policy_migration?: {
+                    /** Format: date-time */
+                    consumed_at?: string | null;
+                    evidence_sha256: string;
+                    /** Format: uint32 */
+                    from_policy_version: number;
+                    /** Format: uint64 */
+                    incarnation: number;
+                    /** Format: date-time */
+                    invalidated_at?: string | null;
+                    /** Format: date-time */
+                    migrated_at: string;
+                    operator: string;
+                    reason: string;
+                    /** Format: date-time */
+                    stopped_at: string;
+                    /** Format: uint32 */
+                    to_policy_version: number;
+                } | null;
+                /**
+                 * @description Durable evidence recorded when `--force` reaches its logical terminal state
+                 *      while provable physical cleanup has not finished. A quarantined job keeps
+                 *      the blocker and a content-free follow-up action so operators can continue
+                 *      cleanup without re-creating the identity.
+                 */
+                quarantine?: {
+                    /**
+                     * Format: uint32
+                     * @description Number of attempts made before quarantine.
+                     */
+                    attempts: number;
+                    /** @description Stable classification for the blocker, if known. */
+                    failure_kind?: ("terminal_invariant" | "retry_budget_exhausted") | null;
+                    /** @description Operator-facing command or action that can continue cleanup. */
+                    next_action: string;
+                    /**
+                     * @description Phase that was executing when cleanup was parked.
+                     * @enum {string}
+                     */
+                    phase: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize";
+                    /** Format: date-time */
+                    quarantined_at: string;
+                    /** @description Bounded explanation copied from the failed phase, never full payloads. */
+                    reason: string;
+                    required_input?: ("ownership_resolution" | "abandon_decision" | "retry_quarantined" | "repair_reconcile" | "manual_intervention" | "unclassified") | null;
+                    /**
+                     * @description Whether retained resources or workload records were observed. `None`
+                     *      means the quarantine path did not perform a residue inspection.
+                     */
+                    residue_retained?: boolean | null;
+                } | null;
+                requested_by: string;
+                /** @description Explicit operator input required to continue a stopped job. */
+                required_input?: ("ownership_resolution" | "abandon_decision" | "retry_quarantined" | "repair_reconcile" | "manual_intervention" | "unclassified") | null;
+                /**
+                 * Format: date-time
+                 * @description When the residue scanner last verified the private-history purge for
+                 *      a Completed job (or the pipeline itself completed it under the current
+                 *      deletion flow). Completed jobs carrying this marker are skipped by the
+                 *      legacy residue scan; marker-less historical Completed jobs converge by
+                 *      getting the marker after one verification pass.
+                 */
+                residue_verified_at?: string | null;
+                status: ("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "quarantined" | "abandoned";
+                /** Format: date-time */
+                updated_at: string;
+                /**
+                 * @description Content-free structured diagnostic attached when Workspace handoff stops on
+                 *      a deterministic registration or occupancy conflict (#5574). Never embeds raw
+                 *      `payload_json`.
+                 */
+                workspace_conflict?: {
+                    conflict_type: string;
+                    execution_root_id?: string | null;
+                    next_step: string;
+                    payload_execution_root_id?: string | null;
+                } | null;
+                /**
+                 * @description Durable receipt for isolating one conflicting registration row as a retained
+                 *      resource without rewriting the ambiguous registration or touching Git/disk
+                 *      (#5574). Scoped strictly to this job, incarnation, root, and snapshot digest.
+                 */
+                workspace_conflict_resolution?: {
+                    conflict_type: string;
+                    /** Format: date-time */
+                    consumed_at?: string | null;
+                    /** Format: date-time */
+                    decided_at: string;
+                    evidence_sha256: string;
+                    execution_root_id: string;
+                    /** Format: uint64 */
+                    incarnation: number;
+                    /** Format: date-time */
+                    invalidated_at?: string | null;
+                    /** Format: date-time */
+                    stopped_at: string;
+                } | null;
+                /**
+                 * @description Additional audited conflict-root retention receipts when multiple
+                 *      conflicting registrations are isolated sequentially on the same job
+                 *      (#5843). Single-root jobs keep this empty for wire compatibility.
+                 */
+                workspace_conflict_resolutions?: {
+                    conflict_type: string;
+                    /** Format: date-time */
+                    consumed_at?: string | null;
+                    /** Format: date-time */
+                    decided_at: string;
+                    evidence_sha256: string;
+                    execution_root_id: string;
+                    /** Format: uint64 */
+                    incarnation: number;
+                    /** Format: date-time */
+                    invalidated_at?: string | null;
+                    /** Format: date-time */
+                    stopped_at: string;
+                }[];
+                /** @description Durable receipt, not authority to skip a root on any other job or stop. */
+                workspace_resume?: {
+                    /** Format: date-time */
+                    consumed_at?: string | null;
+                    /** Format: date-time */
+                    decided_at: string;
+                    evidence_sha256: string;
+                    execution_root_id: string;
+                    /** Format: uint64 */
+                    incarnation: number;
+                    /** Format: date-time */
+                    invalidated_at?: string | null;
+                    /** Format: date-time */
+                    stopped_at: string;
+                } | null;
+                /**
+                 * @description Durable receipt for explicitly re-verifying a stopped Workspace occupancy
+                 *      conflict / legacy `released_at` false-positive on the original deletion job
+                 *      (#5597). Scoped strictly to this job, incarnation, stopped checkpoint, and
+                 *      live evidence digest; never skips phases or resets the general retry budget.
+                 */
+                workspace_reverify?: {
+                    /** Format: date-time */
+                    consumed_at?: string | null;
+                    /** Format: date-time */
+                    decided_at: string;
+                    evidence_sha256: string;
+                    /** Format: uint64 */
+                    incarnation: number;
+                    /** Format: date-time */
+                    invalidated_at?: string | null;
+                    legacy_occupancy_ids: string[];
+                    /** Format: date-time */
+                    stopped_at: string;
+                } | null;
+            };
+            ok: boolean;
+            /** @enum {string|null} */
+            outcome?: "accepted" | "completed" | null;
+            /** @description Content-free summary for an already authorized deletion receipt. */
+            resources?: {
+                /** Format: uint64 */
+                checking: number;
+                operator_required: boolean;
+                /** Format: uint64 */
+                pending: number;
+                /** Format: uint64 */
+                removed: number;
+                /** Format: uint64 */
+                resolved_elsewhere: number;
+                /** Format: uint64 */
+                retained: number;
+            } | null;
         };
         /** AgentDeletionStatusResponse */
         AgentDeletionStatusResponse: {
             identity: {
                 agent_id: string;
                 /**
-                 * @description True when this identity satisfies the backend rename guard (public,
-                 *      self-owned, not the configured default agent). UI surfaces use this to
-                 *      show the rename entry point; the rename endpoint stays authoritative.
+                 * @description True for an active Agent. The rename endpoint still checks control authorization.
                  * @default false
                  */
                 can_rename: boolean;
@@ -2384,25 +6528,297 @@ export interface components {
                 status: "active" | "deleting" | "deleted";
             };
             job?: {
+                /** @description Cleanup scope recorded when an operator abandoned the job. */
+                abandon_cleanup?: {
+                    /** @description Phases that had already completed when the job stopped. */
+                    completed_phases: ("fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize")[];
+                    /**
+                     * @description True when the private-history purge proof is current and no residue
+                     *      was found at abandonment time.
+                     */
+                    private_history_cleared: boolean;
+                    /** @description True when deletion phases or private-history/lineage artifacts remain. */
+                    residual_artifacts: boolean;
+                    /**
+                     * Format: uint64
+                     * @description Number of canonical lineage child records still attached at
+                     *      abandonment time.
+                     */
+                    retained_lineage_children: number;
+                } | null;
                 agent_id: string;
+                /** @description Explicit user-retained export, outside the deleted AgentHome. */
+                archive_path?: string | null;
                 /** Format: uint32 */
                 attempts: number;
-                cascade_private_children: boolean;
+                /** @default false */
+                cascade_supervised_children: boolean;
+                /** @description Resource dispositions, independent of the identity's deletion status. */
+                cleanup_deferred?: string[];
                 /** Format: date-time */
                 completed_at?: string | null;
                 /** Format: date-time */
                 created_at: string;
                 deletion_id: string;
+                execution_blockers?: {
+                    agent_id: string;
+                    attempt_id?: string | null;
+                    /** Format: uint64 */
+                    incarnation: number;
+                    /** @description `live_execution`, `stale_projection`, or `unknown_execution`. */
+                    kind: string;
+                    message: string;
+                    /** @default [] */
+                    recovery_steps: string[];
+                    run_id?: string | null;
+                    task_id?: string | null;
+                    task_status?: string | null;
+                    turn_id?: string | null;
+                }[];
                 /** Format: uint64 */
                 expected_identity_revision: number;
+                failure_kind?: ("terminal_invariant" | "retry_budget_exhausted") | null;
+                /**
+                 * @description Durable content-free audit record for an explicit control-plane force delete
+                 *      (`agent_force_delete_requested`) (#5575). Retained independently of AgentHome
+                 *      removal and runtime-history GC, and queryable by `deletion_id`.
+                 */
+                force_delete_audit?: {
+                    /** @default [] */
+                    cascade_descendants: {
+                        agent_id: string;
+                        /** Format: uint64 */
+                        incarnation: number;
+                    }[];
+                    cascade_supervised_children: boolean;
+                    /** @description Original command monitor leases that must prove exit before advancing Fence. */
+                    command_leases?: {
+                        [key: string]: string;
+                    };
+                    /** @description Trusted control-plane principal derived strictly from control admission. */
+                    control_principal: string;
+                    /**
+                     * @description Separately labeled declared caller provenance (`HOLON_CALLER_AGENT_ID` /
+                     *      `X-Holon-Caller-Agent-Id`), never used as an authorization credential.
+                     */
+                    declared_caller_agent_id?: string | null;
+                    deletion_id: string;
+                    /**
+                     * @description Content-free summary of work and resources covered by a force-delete request
+                     *      (#5575). Never copies full messages, prompts, or sensitive payloads.
+                     */
+                    disposition_summary: {
+                        /** Format: uint */
+                        active_waits: number;
+                        archive_enabled: boolean;
+                        archive_path?: string | null;
+                        /** @default [] */
+                        external_root_ids: string[];
+                        had_pending_wake_hint: boolean;
+                        /** Format: uint */
+                        open_work_items: number;
+                        /** Format: uint */
+                        pending_deliveries: number;
+                        /** Format: uint */
+                        pending_timer_wakes: number;
+                        /** Format: uint */
+                        pending_timers: number;
+                        /** Format: uint */
+                        queued_inputs: number;
+                        /** Format: uint */
+                        unfinished_inbound_tasks: number;
+                    };
+                    event_kind: string;
+                    /** Format: date-time */
+                    original_sleeping_until?: string | null;
+                    reason: string;
+                    /** Format: date-time */
+                    requested_at: string;
+                    target_agent_id: string;
+                    /** Format: uint64 */
+                    target_incarnation: number;
+                } | null;
                 last_error?: string | null;
+                /** @default delete */
+                mode: ("delete" | "cleanup_repair") | "parent_cleanup";
+                /** Format: date-time */
+                next_attempt_at?: string | null;
                 /** @enum {string} */
-                phase: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "index" | "home" | "finalize";
+                phase: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize";
+                /**
+                 * @description Durable receipt for explicitly migrating a paused pre-handoff Workspace
+                 *      deletion job from an identifiable handoff policy version (v1) to v2 (#5602).
+                 *      Bound strictly to the original job, incarnation, policy versions, and live
+                 *      evidence digest from read-only preflight; never skips Workspace.
+                 */
+                policy_migration?: {
+                    /** Format: date-time */
+                    consumed_at?: string | null;
+                    evidence_sha256: string;
+                    /** Format: uint32 */
+                    from_policy_version: number;
+                    /** Format: uint64 */
+                    incarnation: number;
+                    /** Format: date-time */
+                    invalidated_at?: string | null;
+                    /** Format: date-time */
+                    migrated_at: string;
+                    operator: string;
+                    reason: string;
+                    /** Format: date-time */
+                    stopped_at: string;
+                    /** Format: uint32 */
+                    to_policy_version: number;
+                } | null;
+                /**
+                 * @description Durable evidence recorded when `--force` reaches its logical terminal state
+                 *      while provable physical cleanup has not finished. A quarantined job keeps
+                 *      the blocker and a content-free follow-up action so operators can continue
+                 *      cleanup without re-creating the identity.
+                 */
+                quarantine?: {
+                    /**
+                     * Format: uint32
+                     * @description Number of attempts made before quarantine.
+                     */
+                    attempts: number;
+                    /** @description Stable classification for the blocker, if known. */
+                    failure_kind?: ("terminal_invariant" | "retry_budget_exhausted") | null;
+                    /** @description Operator-facing command or action that can continue cleanup. */
+                    next_action: string;
+                    /**
+                     * @description Phase that was executing when cleanup was parked.
+                     * @enum {string}
+                     */
+                    phase: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize";
+                    /** Format: date-time */
+                    quarantined_at: string;
+                    /** @description Bounded explanation copied from the failed phase, never full payloads. */
+                    reason: string;
+                    required_input?: ("ownership_resolution" | "abandon_decision" | "retry_quarantined" | "repair_reconcile" | "manual_intervention" | "unclassified") | null;
+                    /**
+                     * @description Whether retained resources or workload records were observed. `None`
+                     *      means the quarantine path did not perform a residue inspection.
+                     */
+                    residue_retained?: boolean | null;
+                } | null;
                 requested_by: string;
-                /** @enum {string} */
-                status: "pending" | "running" | "retryable_failed" | "completed";
+                /** @description Explicit operator input required to continue a stopped job. */
+                required_input?: ("ownership_resolution" | "abandon_decision" | "retry_quarantined" | "repair_reconcile" | "manual_intervention" | "unclassified") | null;
+                /**
+                 * Format: date-time
+                 * @description When the residue scanner last verified the private-history purge for
+                 *      a Completed job (or the pipeline itself completed it under the current
+                 *      deletion flow). Completed jobs carrying this marker are skipped by the
+                 *      legacy residue scan; marker-less historical Completed jobs converge by
+                 *      getting the marker after one verification pass.
+                 */
+                residue_verified_at?: string | null;
+                status: ("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "quarantined" | "abandoned";
                 /** Format: date-time */
                 updated_at: string;
+                /**
+                 * @description Content-free structured diagnostic attached when Workspace handoff stops on
+                 *      a deterministic registration or occupancy conflict (#5574). Never embeds raw
+                 *      `payload_json`.
+                 */
+                workspace_conflict?: {
+                    conflict_type: string;
+                    execution_root_id?: string | null;
+                    next_step: string;
+                    payload_execution_root_id?: string | null;
+                } | null;
+                /**
+                 * @description Durable receipt for isolating one conflicting registration row as a retained
+                 *      resource without rewriting the ambiguous registration or touching Git/disk
+                 *      (#5574). Scoped strictly to this job, incarnation, root, and snapshot digest.
+                 */
+                workspace_conflict_resolution?: {
+                    conflict_type: string;
+                    /** Format: date-time */
+                    consumed_at?: string | null;
+                    /** Format: date-time */
+                    decided_at: string;
+                    evidence_sha256: string;
+                    execution_root_id: string;
+                    /** Format: uint64 */
+                    incarnation: number;
+                    /** Format: date-time */
+                    invalidated_at?: string | null;
+                    /** Format: date-time */
+                    stopped_at: string;
+                } | null;
+                /**
+                 * @description Additional audited conflict-root retention receipts when multiple
+                 *      conflicting registrations are isolated sequentially on the same job
+                 *      (#5843). Single-root jobs keep this empty for wire compatibility.
+                 */
+                workspace_conflict_resolutions?: {
+                    conflict_type: string;
+                    /** Format: date-time */
+                    consumed_at?: string | null;
+                    /** Format: date-time */
+                    decided_at: string;
+                    evidence_sha256: string;
+                    execution_root_id: string;
+                    /** Format: uint64 */
+                    incarnation: number;
+                    /** Format: date-time */
+                    invalidated_at?: string | null;
+                    /** Format: date-time */
+                    stopped_at: string;
+                }[];
+                /** @description Durable receipt, not authority to skip a root on any other job or stop. */
+                workspace_resume?: {
+                    /** Format: date-time */
+                    consumed_at?: string | null;
+                    /** Format: date-time */
+                    decided_at: string;
+                    evidence_sha256: string;
+                    execution_root_id: string;
+                    /** Format: uint64 */
+                    incarnation: number;
+                    /** Format: date-time */
+                    invalidated_at?: string | null;
+                    /** Format: date-time */
+                    stopped_at: string;
+                } | null;
+                /**
+                 * @description Durable receipt for explicitly re-verifying a stopped Workspace occupancy
+                 *      conflict / legacy `released_at` false-positive on the original deletion job
+                 *      (#5597). Scoped strictly to this job, incarnation, stopped checkpoint, and
+                 *      live evidence digest; never skips phases or resets the general retry budget.
+                 */
+                workspace_reverify?: {
+                    /** Format: date-time */
+                    consumed_at?: string | null;
+                    /** Format: date-time */
+                    decided_at: string;
+                    evidence_sha256: string;
+                    /** Format: uint64 */
+                    incarnation: number;
+                    /** Format: date-time */
+                    invalidated_at?: string | null;
+                    legacy_occupancy_ids: string[];
+                    /** Format: date-time */
+                    stopped_at: string;
+                } | null;
+            } | null;
+            /** @enum {string|null} */
+            outcome?: "accepted" | "completed" | null;
+            /** @description Content-free summary for an already authorized deletion receipt. */
+            resources?: {
+                /** Format: uint64 */
+                checking: number;
+                operator_required: boolean;
+                /** Format: uint64 */
+                pending: number;
+                /** Format: uint64 */
+                removed: number;
+                /** Format: uint64 */
+                resolved_elsewhere: number;
+                /** Format: uint64 */
+                retained: number;
             } | null;
         };
         /** AgentDetail */
@@ -2560,6 +6976,12 @@ export interface components {
                 };
                 supervision?: {
                     child_agent_id: string;
+                    /** Format: uint64 */
+                    child_incarnation?: number | null;
+                    /** @enum {string|null} */
+                    close_reason?: "deleted" | "promoted" | null;
+                    /** Format: date-time */
+                    closed_at?: string | null;
                     /** Format: date-time */
                     created_at: string;
                     delegated_from_task_id?: string | null;
@@ -2570,6 +6992,8 @@ export interface components {
                     state: "active" | "cleanup_required" | "closed";
                     supervision_id: string;
                     supervisor_agent_id: string;
+                    /** Format: uint64 */
+                    supervisor_incarnation?: number | null;
                     /** Format: date-time */
                     updated_at: string;
                 } | null;
@@ -2577,33 +7001,418 @@ export interface components {
             /** Format: date-time */
             created_at: string;
             deletion?: {
+                /** @description Cleanup scope recorded when an operator abandoned the job. */
+                abandon_cleanup?: {
+                    /** @description Phases that had already completed when the job stopped. */
+                    completed_phases: ("fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize")[];
+                    /**
+                     * @description True when the private-history purge proof is current and no residue
+                     *      was found at abandonment time.
+                     */
+                    private_history_cleared: boolean;
+                    /** @description True when deletion phases or private-history/lineage artifacts remain. */
+                    residual_artifacts: boolean;
+                    /**
+                     * Format: uint64
+                     * @description Number of canonical lineage child records still attached at
+                     *      abandonment time.
+                     */
+                    retained_lineage_children: number;
+                } | null;
                 agent_id: string;
+                /** @description Explicit user-retained export, outside the deleted AgentHome. */
+                archive_path?: string | null;
                 /** Format: uint32 */
                 attempts: number;
-                cascade_private_children: boolean;
+                /** @default false */
+                cascade_supervised_children: boolean;
+                /** @description Resource dispositions, independent of the identity's deletion status. */
+                cleanup_deferred?: string[];
                 /** Format: date-time */
                 completed_at?: string | null;
                 /** Format: date-time */
                 created_at: string;
                 deletion_id: string;
+                execution_blockers?: {
+                    agent_id: string;
+                    attempt_id?: string | null;
+                    /** Format: uint64 */
+                    incarnation: number;
+                    /** @description `live_execution`, `stale_projection`, or `unknown_execution`. */
+                    kind: string;
+                    message: string;
+                    /** @default [] */
+                    recovery_steps: string[];
+                    run_id?: string | null;
+                    task_id?: string | null;
+                    task_status?: string | null;
+                    turn_id?: string | null;
+                }[];
                 /** Format: uint64 */
                 expected_identity_revision: number;
+                failure_kind?: ("terminal_invariant" | "retry_budget_exhausted") | null;
+                /**
+                 * @description Durable content-free audit record for an explicit control-plane force delete
+                 *      (`agent_force_delete_requested`) (#5575). Retained independently of AgentHome
+                 *      removal and runtime-history GC, and queryable by `deletion_id`.
+                 */
+                force_delete_audit?: {
+                    /** @default [] */
+                    cascade_descendants: {
+                        agent_id: string;
+                        /** Format: uint64 */
+                        incarnation: number;
+                    }[];
+                    cascade_supervised_children: boolean;
+                    /** @description Original command monitor leases that must prove exit before advancing Fence. */
+                    command_leases?: {
+                        [key: string]: string;
+                    };
+                    /** @description Trusted control-plane principal derived strictly from control admission. */
+                    control_principal: string;
+                    /**
+                     * @description Separately labeled declared caller provenance (`HOLON_CALLER_AGENT_ID` /
+                     *      `X-Holon-Caller-Agent-Id`), never used as an authorization credential.
+                     */
+                    declared_caller_agent_id?: string | null;
+                    deletion_id: string;
+                    /**
+                     * @description Content-free summary of work and resources covered by a force-delete request
+                     *      (#5575). Never copies full messages, prompts, or sensitive payloads.
+                     */
+                    disposition_summary: {
+                        /** Format: uint */
+                        active_waits: number;
+                        archive_enabled: boolean;
+                        archive_path?: string | null;
+                        /** @default [] */
+                        external_root_ids: string[];
+                        had_pending_wake_hint: boolean;
+                        /** Format: uint */
+                        open_work_items: number;
+                        /** Format: uint */
+                        pending_deliveries: number;
+                        /** Format: uint */
+                        pending_timer_wakes: number;
+                        /** Format: uint */
+                        pending_timers: number;
+                        /** Format: uint */
+                        queued_inputs: number;
+                        /** Format: uint */
+                        unfinished_inbound_tasks: number;
+                    };
+                    event_kind: string;
+                    /** Format: date-time */
+                    original_sleeping_until?: string | null;
+                    reason: string;
+                    /** Format: date-time */
+                    requested_at: string;
+                    target_agent_id: string;
+                    /** Format: uint64 */
+                    target_incarnation: number;
+                } | null;
                 last_error?: string | null;
+                /** @default delete */
+                mode: ("delete" | "cleanup_repair") | "parent_cleanup";
+                /** Format: date-time */
+                next_attempt_at?: string | null;
                 /** @enum {string} */
-                phase: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "index" | "home" | "finalize";
+                phase: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize";
+                /**
+                 * @description Durable receipt for explicitly migrating a paused pre-handoff Workspace
+                 *      deletion job from an identifiable handoff policy version (v1) to v2 (#5602).
+                 *      Bound strictly to the original job, incarnation, policy versions, and live
+                 *      evidence digest from read-only preflight; never skips Workspace.
+                 */
+                policy_migration?: {
+                    /** Format: date-time */
+                    consumed_at?: string | null;
+                    evidence_sha256: string;
+                    /** Format: uint32 */
+                    from_policy_version: number;
+                    /** Format: uint64 */
+                    incarnation: number;
+                    /** Format: date-time */
+                    invalidated_at?: string | null;
+                    /** Format: date-time */
+                    migrated_at: string;
+                    operator: string;
+                    reason: string;
+                    /** Format: date-time */
+                    stopped_at: string;
+                    /** Format: uint32 */
+                    to_policy_version: number;
+                } | null;
+                /**
+                 * @description Durable evidence recorded when `--force` reaches its logical terminal state
+                 *      while provable physical cleanup has not finished. A quarantined job keeps
+                 *      the blocker and a content-free follow-up action so operators can continue
+                 *      cleanup without re-creating the identity.
+                 */
+                quarantine?: {
+                    /**
+                     * Format: uint32
+                     * @description Number of attempts made before quarantine.
+                     */
+                    attempts: number;
+                    /** @description Stable classification for the blocker, if known. */
+                    failure_kind?: ("terminal_invariant" | "retry_budget_exhausted") | null;
+                    /** @description Operator-facing command or action that can continue cleanup. */
+                    next_action: string;
+                    /**
+                     * @description Phase that was executing when cleanup was parked.
+                     * @enum {string}
+                     */
+                    phase: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize";
+                    /** Format: date-time */
+                    quarantined_at: string;
+                    /** @description Bounded explanation copied from the failed phase, never full payloads. */
+                    reason: string;
+                    required_input?: ("ownership_resolution" | "abandon_decision" | "retry_quarantined" | "repair_reconcile" | "manual_intervention" | "unclassified") | null;
+                    /**
+                     * @description Whether retained resources or workload records were observed. `None`
+                     *      means the quarantine path did not perform a residue inspection.
+                     */
+                    residue_retained?: boolean | null;
+                } | null;
                 requested_by: string;
-                /** @enum {string} */
-                status: "pending" | "running" | "retryable_failed" | "completed";
+                /** @description Explicit operator input required to continue a stopped job. */
+                required_input?: ("ownership_resolution" | "abandon_decision" | "retry_quarantined" | "repair_reconcile" | "manual_intervention" | "unclassified") | null;
+                /**
+                 * Format: date-time
+                 * @description When the residue scanner last verified the private-history purge for
+                 *      a Completed job (or the pipeline itself completed it under the current
+                 *      deletion flow). Completed jobs carrying this marker are skipped by the
+                 *      legacy residue scan; marker-less historical Completed jobs converge by
+                 *      getting the marker after one verification pass.
+                 */
+                residue_verified_at?: string | null;
+                status: ("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "quarantined" | "abandoned";
                 /** Format: date-time */
                 updated_at: string;
+                /**
+                 * @description Content-free structured diagnostic attached when Workspace handoff stops on
+                 *      a deterministic registration or occupancy conflict (#5574). Never embeds raw
+                 *      `payload_json`.
+                 */
+                workspace_conflict?: {
+                    conflict_type: string;
+                    execution_root_id?: string | null;
+                    next_step: string;
+                    payload_execution_root_id?: string | null;
+                } | null;
+                /**
+                 * @description Durable receipt for isolating one conflicting registration row as a retained
+                 *      resource without rewriting the ambiguous registration or touching Git/disk
+                 *      (#5574). Scoped strictly to this job, incarnation, root, and snapshot digest.
+                 */
+                workspace_conflict_resolution?: {
+                    conflict_type: string;
+                    /** Format: date-time */
+                    consumed_at?: string | null;
+                    /** Format: date-time */
+                    decided_at: string;
+                    evidence_sha256: string;
+                    execution_root_id: string;
+                    /** Format: uint64 */
+                    incarnation: number;
+                    /** Format: date-time */
+                    invalidated_at?: string | null;
+                    /** Format: date-time */
+                    stopped_at: string;
+                } | null;
+                /**
+                 * @description Additional audited conflict-root retention receipts when multiple
+                 *      conflicting registrations are isolated sequentially on the same job
+                 *      (#5843). Single-root jobs keep this empty for wire compatibility.
+                 */
+                workspace_conflict_resolutions?: {
+                    conflict_type: string;
+                    /** Format: date-time */
+                    consumed_at?: string | null;
+                    /** Format: date-time */
+                    decided_at: string;
+                    evidence_sha256: string;
+                    execution_root_id: string;
+                    /** Format: uint64 */
+                    incarnation: number;
+                    /** Format: date-time */
+                    invalidated_at?: string | null;
+                    /** Format: date-time */
+                    stopped_at: string;
+                }[];
+                /** @description Durable receipt, not authority to skip a root on any other job or stop. */
+                workspace_resume?: {
+                    /** Format: date-time */
+                    consumed_at?: string | null;
+                    /** Format: date-time */
+                    decided_at: string;
+                    evidence_sha256: string;
+                    execution_root_id: string;
+                    /** Format: uint64 */
+                    incarnation: number;
+                    /** Format: date-time */
+                    invalidated_at?: string | null;
+                    /** Format: date-time */
+                    stopped_at: string;
+                } | null;
+                /**
+                 * @description Durable receipt for explicitly re-verifying a stopped Workspace occupancy
+                 *      conflict / legacy `released_at` false-positive on the original deletion job
+                 *      (#5597). Scoped strictly to this job, incarnation, stopped checkpoint, and
+                 *      live evidence digest; never skips phases or resets the general retry budget.
+                 */
+                workspace_reverify?: {
+                    /** Format: date-time */
+                    consumed_at?: string | null;
+                    /** Format: date-time */
+                    decided_at: string;
+                    evidence_sha256: string;
+                    /** Format: uint64 */
+                    incarnation: number;
+                    /** Format: date-time */
+                    invalidated_at?: string | null;
+                    legacy_occupancy_ids: string[];
+                    /** Format: date-time */
+                    stopped_at: string;
+                } | null;
             } | null;
             display_name: string;
+            /**
+             * @description Configuration-level execution driver. `None` (or omitted) keeps the
+             *      native-driver interpretation for older payloads.
+             */
+            execution_driver?: {
+                /** @description ACP harness profile name; falls back to the runtime default profile. */
+                harness_profile?: string | null;
+                /**
+                 * @description Which execution engine owns an agent's inner turn loop.
+                 *
+                 *      `native` keeps Holon's own provider turn. `acp` hands the inner loop to an
+                 *      external ACP harness process that the runtime supervises.
+                 * @default native
+                 * @enum {string}
+                 */
+                kind: "native" | "acp";
+                /** @description Role text delivered through the negotiated persona channel. */
+                role?: string | null;
+            } | null;
+            /**
+             * @description Structured diagnosis for an identity whose canonical projection is
+             *      missing (historical deletion limbo). Operators can inspect/repair it
+             *      through the deletion repair entry instead of receiving a 500.
+             */
+            history_limbo?: {
+                after: {
+                    deletion_id?: string | null;
+                    deletion_status?: (("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "quarantined" | "abandoned") | null;
+                    /** @enum {string} */
+                    identity_status: "active" | "deleting" | "deleted";
+                    /** @enum {string|null} */
+                    observed_phase?: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize" | null;
+                    projection_status: string;
+                };
+                agent_id: string;
+                before: {
+                    deletion_id?: string | null;
+                    deletion_status?: (("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "quarantined" | "abandoned") | null;
+                    /** @enum {string} */
+                    identity_status: "active" | "deleting" | "deleted";
+                    /** @enum {string|null} */
+                    observed_phase?: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize" | null;
+                    projection_status: string;
+                };
+                blockers?: string[];
+                canonical_relations_status: string;
+                confirmation_token?: string | null;
+                deletion_id?: string | null;
+                deletion_job: string;
+                deletion_status?: (("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "quarantined" | "abandoned") | null;
+                evidence_hash: string;
+                /** Format: uint64 */
+                evidence_revision: number;
+                /** Format: uint64 */
+                expected_incarnation: number;
+                /** Format: uint64 */
+                identity_revision: number;
+                /** @enum {string} */
+                identity_status: "active" | "deleting" | "deleted";
+                invariants: {
+                    never_restore_active: boolean;
+                    workspace_handoff_guarded: boolean;
+                };
+                irreversible_cleanup_started: boolean;
+                /** Format: uint64 */
+                job_revision?: number | null;
+                /**
+                 * @description Historical job metadata accepted as legacy residue for a sealed-ID
+                 *      cleanup. Only present when the finished job still carries
+                 *      `completed_at` / stale `required_input`. These fields are metadata,
+                 *      never cleanup proof, and must deserialize to the same list on replay.
+                 */
+                legacy_job_metadata?: string[];
+                missing_evidence?: string[];
+                /**
+                 * @description Closed next-action vocabulary; never emits a rejected `abandon`.
+                 * @enum {string}
+                 */
+                next_action: "repair_reconcile" | "finish_deleted_cleanup" | "inspect_only" | "retry_quarantined" | "manual_intervention";
+                /** @enum {string|null} */
+                observed_phase?: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize" | null;
+                projection_status: string;
+                runtime_presence: string;
+                safe_to_delete: boolean;
+                safe_to_repair: boolean;
+                /** @description All local projections cleared for the sealed ID, across observers and incarnations. */
+                sealed_id_cleanup?: {
+                    /**
+                     * Format: uint64
+                     * @description Target-scoped (`audit_events.agent_id = <agent_id>`) `agent_recreated`
+                     *      rows across incarnations queued for permanent deletion (#6047).
+                     * @default 0
+                     */
+                    agent_recreated_audits: number;
+                    /**
+                     * @description Explicit warning when target-scoped lifecycle `audit_events` rows will
+                     *      be permanently erased; only the sanitized host-scoped summary survives commit.
+                     */
+                    audit_erasure_notice?: string | null;
+                    /**
+                     * Format: uint64
+                     * @description Target-scoped (`audit_events.agent_id = <agent_id>`) `deletion_quiesce`
+                     *      rows across incarnations queued for permanent deletion (#6047).
+                     * @default 0
+                     */
+                    deletion_quiesce_audits: number;
+                    /** Format: uint64 */
+                    inbox_causes: number;
+                    /** Format: uint64 */
+                    inbox_records: number;
+                    /** Format: uint64 */
+                    index_cursors: number;
+                    /**
+                     * @description True when one or more target-scoped lifecycle `audit_events` rows will
+                     *      be permanently deleted without payload archival.
+                     * @default false
+                     */
+                    irreversible_audit_erasure: boolean;
+                    /** Format: uint64 */
+                    notifications: number;
+                    /** Format: uint64 */
+                    read_cursors: number;
+                } | null;
+                /** @enum {string} */
+                state: "history_limbo";
+                /**
+                 * @description Closed verdict vocabulary for historical deletion limbo / repair diagnostics.
+                 * @enum {string}
+                 */
+                verdict: "repair_required" | "manual_intervention" | "blocked_workspace_handoff";
+            } | null;
             identity: {
                 agent_id: string;
                 /**
-                 * @description True when this identity satisfies the backend rename guard (public,
-                 *      self-owned, not the configured default agent). UI surfaces use this to
-                 *      show the rename entry point; the rename endpoint stays authoritative.
+                 * @description True for an active Agent. The rename endpoint still checks control authorization.
                  * @default false
                  */
                 can_rename: boolean;
@@ -2634,21 +7443,141 @@ export interface components {
                 revision: number;
             }[];
             name?: string | null;
+            /** @description Unified driver-aware runtime model view; omitted for older payloads. */
+            runtime_model?: {
+                acp?: {
+                    /** @enum {string|null} */
+                    attempt?: "pending" | "accepted" | "confirmed" | "failed" | null;
+                    can_refresh_choices?: boolean;
+                    choices: {
+                        id: string;
+                        name: string;
+                    }[];
+                    /** @enum {string|null} */
+                    choices_source?: "live" | "cached" | null;
+                    current_model?: string | null;
+                    current_thinking_level?: string | null;
+                    failure?: string | null;
+                    last_confirmed_model?: string | null;
+                    last_confirmed_thinking_level?: string | null;
+                    requested_model?: string | null;
+                    requested_thinking_level?: string | null;
+                    /** @enum {string} */
+                    source: "agent" | "profile" | "harness";
+                    /** @enum {string|null} */
+                    thinking_attempt?: "pending" | "accepted" | "confirmed" | "failed" | null;
+                    thinking_choices?: {
+                        name: string;
+                        value: string;
+                    }[];
+                    thinking_failure?: string | null;
+                    /** @enum {string|null} */
+                    thinking_source?: "agent" | "profile" | "harness" | null;
+                } | null;
+                kind: string;
+                native?: {
+                    active_model?: string | null;
+                    effective_fallback_models?: string[];
+                    effective_model: string;
+                    /**
+                     * @description User preference; adapters own wire values such as Codex's `priority`.
+                     * @enum {string|null}
+                     */
+                    effective_service_tier?: "default" | "fast" | "ultrafast" | null;
+                    /** @default false */
+                    fallback_active: boolean;
+                    override_model?: string | null;
+                    override_reasoning_effort?: string | null;
+                    /**
+                     * @description User preference; adapters own wire values such as Codex's `priority`.
+                     * @enum {string|null}
+                     */
+                    override_service_tier?: "default" | "fast" | "ultrafast" | null;
+                    requested_model?: string | null;
+                    runtime_default_model: string;
+                    /** @enum {string} */
+                    source: "runtime_default" | "agent_override";
+                } | null;
+            } | null;
             /** Format: date-time */
             updated_at: string;
         };
         /** @description Committed event window for one Agent inside one snapshot read view. Values come from a committed database view, never from an in-memory watcher or a sequence allocator. */
         AgentEventWindow: {
-            /** @description Greatest committed event_seq visible in the response read view. */
+            /**
+             * Format: uint64
+             * @description Greatest committed event_seq visible in the response read view.
+             */
             event_head_seq: number;
-            /** @description Durable retention floor. Zero means no retained prefix has ever been deleted; a positive value is the earliest sequence that may still be replayable. */
+            /**
+             * Format: uint64
+             * @description Durable retention floor. Zero means no retained prefix has ever been deleted; a positive value is the earliest sequence that may still be replayable.
+             */
             oldest_retained_seq: number;
         };
+        /**
+         * @description Driver selection and its ACP harness binding.
+         *
+         *      Driver selection is configuration, not protocol: callers never address a
+         *      harness session or process directly.
+         */
+        AgentExecutionDriver: {
+            /** @description ACP harness profile name; falls back to the runtime default profile. */
+            harness_profile?: string | null;
+            /** @default native */
+            kind: components["schemas"]["AgentExecutionDriverKind"];
+            /** @description Role text delivered through the negotiated persona channel. */
+            role?: string | null;
+        };
+        /**
+         * @description Which execution engine owns an agent's inner turn loop.
+         *
+         *      `native` keeps Holon's own provider turn. `acp` hands the inner loop to an
+         *      external ACP harness process that the runtime supervises.
+         * @enum {string}
+         */
+        AgentExecutionDriverKind: "native" | "acp";
         /** @description Identifies one canonical record for hydration termination (tombstone) or batch resolution (reference). */
         AgentHydrationKey: {
             record_id: string;
             /** @enum {string} */
             record_kind: "message" | "brief" | "transcript_entry";
+        };
+        /** @enum {string} */
+        AgentIdentityLifecycle: "active" | "deleting" | "deleted";
+        AgentIdentityView: {
+            agent_id: string;
+            /**
+             * @description True for an active Agent. The rename endpoint still checks control authorization.
+             * @default false
+             */
+            can_rename: boolean;
+            delegated_from_task_id?: string | null;
+            /**
+             * Format: uint64
+             * @description Monotonic incarnation counter; 1 for the original identity and +1
+             *      for every explicit recreation of the same agent id after a fully
+             *      completed deletion.
+             * @default 1
+             */
+            incarnation: number;
+            is_default_agent: boolean;
+            lineage_parent_agent_id?: string | null;
+            name?: string | null;
+            parent_agent_id?: string | null;
+            status: components["schemas"]["AgentRegistryStatus"];
+        };
+        /** AgentInvocationReceipt */
+        AgentInvocationReceipt: {
+            agent_id: string;
+            created: boolean;
+            task_handle: {
+                initial_output?: string | null;
+                /** @enum {string} */
+                status: "queued" | "running" | "cancelling" | "completed" | "failed" | "cancelled" | "interrupted";
+                task_id: string;
+                task_kind: string;
+            };
         };
         /** @description Latest Brief anchor derived from canonical Brief storage, not a second UI-summary table. */
         AgentLatestBrief: {
@@ -2660,9 +7589,194 @@ export interface components {
             /** @description Bounded to 512 UTF-8 bytes. Full Brief content remains available from the canonical Brief APIs. */
             preview: string;
         };
-        /** @description Public Agent entry, same shape as GET /api/agents/list response entries. Baseline object schema until the agents/list DTO stabilizes under a named schema. */
+        /** @enum {string} */
+        AgentLifecycleAttachment: "independent" | "supervision_attached";
+        /** @enum {string} */
+        AgentLifecycleDisposition: "retain" | "delete_on_terminal";
+        AgentLifecycleHint: {
+            accepts_external_messages: boolean;
+            operator_hint?: string | null;
+        };
         AgentListEntry: {
-            [key: string]: unknown;
+            active_workspace_entry?: components["schemas"]["ActiveWorkspaceEntry"] | null;
+            attached_workspaces?: components["schemas"]["AgentListWorkspaceEntry"][];
+            current_run_id?: string | null;
+            direct_supervisor_agent_id?: string | null;
+            /** @description Configuration-level execution driver; omitted for older payloads. */
+            execution_driver?: components["schemas"]["AgentExecutionDriver"] | null;
+            /**
+             * Format: uint
+             * @default 0
+             */
+            folded_subagent_count: number;
+            identity: components["schemas"]["AgentIdentityView"];
+            /**
+             * @default {
+             *       "accepts_external_messages": true
+             *     }
+             */
+            lifecycle: components["schemas"]["AgentLifecycleHint"];
+            /** @default independent */
+            lifecycle_attachment: components["schemas"]["AgentLifecycleAttachment"];
+            model: components["schemas"]["AgentListModelSummary"];
+            observation?: components["schemas"]["AgentListObservation"] | null;
+            operator_attention?: components["schemas"]["OperatorAttentionProjection"] | null;
+            /**
+             * Format: uint
+             * @default 0
+             */
+            pending: number;
+            root_supervisor_agent_id?: string | null;
+            /** @description Unified driver-aware runtime model view; omitted for older payloads. */
+            runtime_model?: components["schemas"]["RuntimeModelView"] | null;
+            /**
+             * @default {
+             *       "posture": "unknown",
+             *       "reason": "posture projection unavailable"
+             *     }
+             */
+            scheduling_posture: components["schemas"]["AgentPostureProjection"];
+            status: components["schemas"]["AgentStatus"];
+            waiting_reason?: components["schemas"]["WaitingReason"] | null;
+        };
+        AgentListModelSummary: {
+            active_model?: string | null;
+            effective_fallback_models?: string[];
+            effective_model: string;
+            effective_service_tier?: components["schemas"]["ServiceTier"] | null;
+            /** @default false */
+            fallback_active: boolean;
+            override_model?: string | null;
+            override_reasoning_effort?: string | null;
+            override_service_tier?: components["schemas"]["ServiceTier"] | null;
+            requested_model?: string | null;
+            runtime_default_model: string;
+            source: components["schemas"]["AgentModelSource"];
+        };
+        /**
+         * @description The version and availability of a last complete Agent publication observation.
+         *      These values describe an observation; they never authorize execution.
+         */
+        AgentListObservation: {
+            /** Format: uint64 */
+            identity_revision: number;
+            /** Format: uint64 */
+            owner_epoch: number;
+            /** Format: uint64 */
+            publication_generation: number;
+            status: components["schemas"]["AgentListObservationStatus"];
+        };
+        /** @enum {string} */
+        AgentListObservationStatus: "current" | "committing" | "reconciliation_pending" | "repair_pending" | "owner_pending";
+        /** Array_of_AgentListEntry */
+        AgentListResponse: components["schemas"]["AgentListEntry"][];
+        AgentListWorkspaceEntry: {
+            repo_name?: string | null;
+            workspace_alias?: string | null;
+            workspace_anchor: string;
+            workspace_id: string;
+            workspace_kind?: string | null;
+        };
+        AgentMessageAdmissionEvidence: {
+            derived_grant?: components["schemas"]["AgentMessageDerivedGrant"] | null;
+            /** Format: uint64 */
+            identity_revision?: number | null;
+            identity_status?: components["schemas"]["AgentIdentityLifecycle"] | null;
+            /** Format: uint */
+            matched_rule_index?: number | null;
+            /** Format: uint64 */
+            message_policy_revision?: number | null;
+            principal_id?: string | null;
+            principal_kind: components["schemas"]["AgentMessagePrincipalKind"];
+            route: string;
+            runtime_status?: string | null;
+        };
+        /** @enum {string} */
+        AgentMessageDeliveryOutcome: "accepted" | "rejected";
+        /** AgentMessageDeliveryReceipt */
+        AgentMessageDeliveryReceipt: {
+            /** Format: date-time */
+            accepted_at?: string | null;
+            correlation_id?: string | null;
+            delivery_id: string;
+            idempotent_replay: boolean;
+            lifecycle_snapshot: {
+                /** @enum {string|null} */
+                derived_grant?: "persistent_independent_peer_invocation" | "persistent_independent_peer_message" | null;
+                /** Format: uint64 */
+                identity_revision?: number | null;
+                /** @enum {string|null} */
+                identity_status?: "active" | "deleting" | "deleted" | null;
+                /** Format: uint */
+                matched_rule_index?: number | null;
+                /** Format: uint64 */
+                message_policy_revision?: number | null;
+                principal_id?: string | null;
+                /** @enum {string} */
+                principal_kind: "operator" | "supervising_parent" | "peer_agent" | "external_ingress" | "runtime_capability";
+                route: string;
+                runtime_status?: string | null;
+            };
+            message_id?: string | null;
+            /** @enum {string} */
+            outcome: "accepted" | "rejected";
+            /** @enum {string|null} */
+            rejection_code?: "target_not_found" | "message_not_authorized" | "invalid_message" | "invalid_correlation" | "invalid_priority" | "idempotency_conflict" | "agent_stopped" | "agent_deleting" | "agent_deleted" | "queue_unavailable" | "message_chain_budget_exhausted" | null;
+            retryable: boolean;
+            /**
+             * @description Trusted runtime routing metadata for an agent-to-agent message.
+             *
+             *      The body is untrusted content; these values are populated by the runtime
+             *      from the delivery caller and the currently handled message.
+             */
+            routing_context?: {
+                correlation_id?: string | null;
+                in_reply_to_message_id?: string | null;
+                message_id: string;
+                original_reply_to_agent_id?: string | null;
+                original_sender_agent_id?: string | null;
+                recipient_agent_id: string;
+                reply_to_agent_id?: string | null;
+                sender_agent_id?: string | null;
+            } | null;
+            /** @enum {string} */
+            state: "queued" | "dispatched" | "consumed" | "failed" | "cancelled_by_deletion" | "rejected";
+            target_agent_id: string;
+            /** Format: date-time */
+            terminal_at?: string | null;
+        };
+        /** @enum {string} */
+        AgentMessageDeliveryRejectionCode: "target_not_found" | "message_not_authorized" | "invalid_message" | "invalid_correlation" | "invalid_priority" | "idempotency_conflict" | "agent_stopped" | "agent_deleting" | "agent_deleted" | "queue_unavailable" | "message_chain_budget_exhausted";
+        /** @enum {string} */
+        AgentMessageDeliveryState: "queued" | "dispatched" | "consumed" | "failed" | "cancelled_by_deletion" | "rejected";
+        /** @enum {string} */
+        AgentMessageDerivedGrant: "persistent_independent_peer_invocation" | "persistent_independent_peer_message";
+        /** @enum {string} */
+        AgentMessagePrincipalKind: "operator" | "supervising_parent" | "peer_agent" | "external_ingress" | "runtime_capability";
+        /**
+         * @description Trusted runtime routing metadata for an agent-to-agent message.
+         *
+         *      The body is untrusted content; these values are populated by the runtime
+         *      from the delivery caller and the currently handled message.
+         */
+        AgentMessageRoutingContext: {
+            correlation_id?: string | null;
+            in_reply_to_message_id?: string | null;
+            message_id: string;
+            original_reply_to_agent_id?: string | null;
+            original_sender_agent_id?: string | null;
+            recipient_agent_id: string;
+            reply_to_agent_id?: string | null;
+            sender_agent_id?: string | null;
+        };
+        /** @enum {string} */
+        AgentModelSource: "runtime_default" | "agent_override";
+        AgentPostureProjection: {
+            posture: components["schemas"]["AgentSchedulingPosture"];
+            reason: string;
+            run_id?: string | null;
+            task_id?: string | null;
+            work_item_id?: string | null;
         };
         /** @description Per-Agent canonical projection snapshot at one consistency boundary (RFC: observer sync). Served by GET /api/agents/{agent_id}/projection-snapshot only while the agents.projection-snapshot.v1 capability is advertised. */
         AgentProjectionSnapshot: {
@@ -2680,6 +7794,8 @@ export interface components {
             snapshot_through_seq: number;
             visibility_scope_id: string;
         };
+        /** @enum {string} */
+        AgentRegistryStatus: "active" | "deleting" | "deleted";
         AgentRosterEntry: {
             agent: components["schemas"]["AgentListEntry"];
             event_window: components["schemas"]["AgentEventWindow"];
@@ -2688,7 +7804,7 @@ export interface components {
         };
         /** @description Authoritative roster snapshot (RFC: observer sync). All-or-nothing membership with per-Agent event windows and latest Brief anchors. Served by GET /api/agents/snapshot only while the agents.roster-snapshot.v1 capability is advertised; route registration alone is never sufficient. */
         AgentRosterSnapshot: {
-            /** @description Active public Agents visible to the caller in one committed read view. Private child Agents are never included. A failure to assemble one Agent fails the whole response. */
+            /** @description Independent Agents, active or attention-bearing supervision-attached subagents, and parked NeedsAttention deletions visible in one committed read view. A failure to assemble one Agent fails the whole response. */
             agents: components["schemas"]["AgentRosterEntry"][];
             /** @constant */
             contract_version: 1;
@@ -2699,8 +7815,22 @@ export interface components {
             /** @description Server-generated scope id derived from stable runtime identity, resolved authority, normalized visibility entitlement, and policy generation. Never contains credentials or tokens. */
             visibility_scope_id: string;
         };
+        /** @enum {string} */
+        AgentSchedulingPosture: "unknown" | "stopped" | "active_turn" | "has_queued_input" | "has_runnable_work" | "waiting_for_task" | "waiting_for_external" | "waiting_for_operator" | "blocked" | "idle";
         /** AgentStateSnapshotDto */
         AgentStateSnapshotDto: {
+            /**
+             * Format: uint
+             * @description Total active Timers; `timers` is a bounded window.
+             * @default 0
+             */
+            active_timer_count: number;
+            /**
+             * Format: uint
+             * @description Total nonterminal WorkItems; `work_items` is a bounded current-first window.
+             * @default 0
+             */
+            active_work_item_count: number;
             agent: {
                 active_children?: {
                     /** Format: uint */
@@ -2709,9 +7839,7 @@ export interface components {
                     identity: {
                         agent_id: string;
                         /**
-                         * @description True when this identity satisfies the backend rename guard (public,
-                         *      self-owned, not the configured default agent). UI surfaces use this to
-                         *      show the rename entry point; the rename endpoint stays authoritative.
+                         * @description True for an active Agent. The rename endpoint still checks control authorization.
                          * @default false
                          */
                         can_rename: boolean;
@@ -2754,12 +7882,64 @@ export interface components {
                  */
                 active_task_count: number;
                 agent: {
-                    active_workspace_entry?: {
+                    /** @description Last confirmed ACP harness model, separate from Holon's provider routing. */
+                    acp_current_model?: string | null;
+                    acp_model?: {
+                        /** @enum {string|null} */
+                        attempt?: "pending" | "accepted" | "confirmed" | "failed" | null;
+                        can_refresh_choices?: boolean;
+                        choices: {
+                            id: string;
+                            name: string;
+                        }[];
+                        /** @enum {string|null} */
+                        choices_source?: "live" | "cached" | null;
+                        current_model?: string | null;
+                        current_thinking_level?: string | null;
+                        failure?: string | null;
+                        last_confirmed_model?: string | null;
+                        last_confirmed_thinking_level?: string | null;
+                        requested_model?: string | null;
+                        requested_thinking_level?: string | null;
                         /** @enum {string} */
-                        access_mode: "shared_read" | "exclusive_write";
+                        source: "agent" | "profile" | "harness";
+                        /** @enum {string|null} */
+                        thinking_attempt?: "pending" | "accepted" | "confirmed" | "failed" | null;
+                        thinking_choices?: {
+                            name: string;
+                            value: string;
+                        }[];
+                        thinking_failure?: string | null;
+                        /** @enum {string|null} */
+                        thinking_source?: "agent" | "profile" | "harness" | null;
+                    } | null;
+                    active_workspace_entry?: {
+                        /**
+                         * @description Legacy compatibility field: emitted only as `shared_read` for read-only
+                         *      selections; never emitted as `exclusive_write` by non-exclusive servers.
+                         * @enum {string|null}
+                         */
+                        access_mode?: "shared_read" | "exclusive_write" | null;
                         cwd: string;
+                        /**
+                         * @description Effective workspace access derived from current grants and execution policy.
+                         *
+                         *      Missing authorization (`Unauthorized`) never defaults to write, and intent
+                         *      can only narrow access — never elevate `Unauthorized` or `ReadOnly`.
+                         * @enum {string|null}
+                         */
+                        effective_access?: "unauthorized" | "read_only" | "read_write" | null;
+                        exclusive?: boolean | null;
                         execution_root: string;
                         execution_root_id: string;
+                        /**
+                         * @description Non-exclusive usage intent derived from a workspace selection, task, or execution.
+                         *
+                         *      Intent describes what a holder plans to do on a root; it never grants access
+                         *      and never elevates a read-only or missing authorization.
+                         * @enum {string|null}
+                         */
+                        intent?: "read" | "write" | null;
                         /** @enum {string} */
                         projection_kind: "canonical_root" | "git_worktree_root";
                         workspace_anchor: string;
@@ -2775,6 +7955,15 @@ export interface components {
                     /** Format: date-time */
                     last_brief_at?: string | null;
                     last_runtime_failure?: {
+                        /**
+                         * Format: uint32
+                         * @description OS process id that produced this summary.
+                         *
+                         *      Older persisted summaries predate this field and deserialize as
+                         *      `None`; status surfaces then fall back to comparing `occurred_at`
+                         *      with the current daemon generation's start time.
+                         */
+                        daemon_pid?: number | null;
                         detail_hint?: string | null;
                         failure_artifact?: {
                             /** @enum {string} */
@@ -2835,7 +8024,7 @@ export interface components {
                         /** Format: uint64 */
                         duration_ms: number;
                         /** @enum {string} */
-                        kind: "completed" | "aborted" | "baseline_over_budget" | "deferred_to_fallback" | "provider_failed_needs_recovery";
+                        kind: "completed" | "aborted" | "interrupted" | "baseline_over_budget" | "deferred_to_fallback" | "provider_failed_needs_recovery";
                         last_assistant_message?: string | null;
                         no_brief_reason?: ({
                             /** @constant */
@@ -2844,6 +8033,9 @@ export interface components {
                         } | {
                             /** @constant */
                             kind: "aborted";
+                        } | {
+                            /** @constant */
+                            kind: "interrupted";
                         } | {
                             /** @constant */
                             kind: "tool_only_wait";
@@ -2856,6 +8048,53 @@ export interface components {
                     last_wake_reason?: string | null;
                     /** Format: uint */
                     pending: number;
+                    /** @description Active turn-local provider cooldown wait, when one is in flight. */
+                    provider_cooldown_wait?: {
+                        attempt_id?: string | null;
+                        /**
+                         * @description Sanitized origin of a shared cooldown. Carries only classification
+                         *      metadata: no raw upstream error text, no URLs, and no other agent's
+                         *      request content. Missing fields degrade honestly instead of being
+                         *      reconstructed.
+                         * @default {}
+                         */
+                        cause: {
+                            /** @description Honest degradation marker, e.g. "cause record unavailable". */
+                            detail_unavailable_reason?: string | null;
+                            /**
+                             * @description Failure classification allowlist: connection | timeout | rate_limited |
+                             *      server_error | transport. None when no cause record is available.
+                             */
+                            failure_kind?: string | null;
+                            /** Format: uint16 */
+                            http_status?: number | null;
+                            /** @description Local, opaque incident identity for authorized diagnostics lookup. */
+                            incident_id?: string | null;
+                            /** Format: date-time */
+                            occurred_at?: string | null;
+                            retry_after?: {
+                                policy?: string | null;
+                                /** Format: uint64 */
+                                seconds?: number | null;
+                                /** @enum {string} */
+                                source: "server_header" | "local_backoff";
+                            } | null;
+                        };
+                        model?: string | null;
+                        /**
+                         * Format: date-time
+                         * @description Authoritative absolute deadline; the earliest retry attempt.
+                         */
+                        not_before: string;
+                        /** Format: date-time */
+                        started_at: string;
+                        turn_id?: string | null;
+                        /**
+                         * Format: uint64
+                         * @default 0
+                         */
+                        turn_index: number;
+                    } | null;
                     /** Format: date-time */
                     sleeping_until?: string | null;
                     /** @enum {string} */
@@ -2874,12 +8113,26 @@ export interface components {
                     /** @enum {string|null} */
                     waiting_reason?: "awaiting_operator_input" | "awaiting_external_change" | "awaiting_task_result" | "awaiting_timer" | null;
                 };
+                /** @description Configuration-level execution driver; omitted for older payloads. */
+                execution_driver?: {
+                    /** @description ACP harness profile name; falls back to the runtime default profile. */
+                    harness_profile?: string | null;
+                    /**
+                     * @description Which execution engine owns an agent's inner turn loop.
+                     *
+                     *      `native` keeps Holon's own provider turn. `acp` hands the inner loop to an
+                     *      external ACP harness process that the runtime supervises.
+                     * @default native
+                     * @enum {string}
+                     */
+                    kind: "native" | "acp";
+                    /** @description Role text delivered through the negotiated persona channel. */
+                    role?: string | null;
+                } | null;
                 identity: {
                     agent_id: string;
                     /**
-                     * @description True when this identity satisfies the backend rename guard (public,
-                     *      self-owned, not the configured default agent). UI surfaces use this to
-                     *      show the rename entry point; the rename endpoint stays authoritative.
+                     * @description True for an active Agent. The rename endpoint still checks control authorization.
                      * @default false
                      */
                     can_rename: boolean;
@@ -2912,15 +8165,81 @@ export interface components {
                     active_model?: string | null;
                     effective_fallback_models?: string[];
                     effective_model: string;
+                    /**
+                     * @description User preference; adapters own wire values such as Codex's `priority`.
+                     * @enum {string|null}
+                     */
+                    effective_service_tier?: "default" | "fast" | "ultrafast" | null;
                     /** @default false */
                     fallback_active: boolean;
                     override_model?: string | null;
                     override_reasoning_effort?: string | null;
+                    /**
+                     * @description User preference; adapters own wire values such as Codex's `priority`.
+                     * @enum {string|null}
+                     */
+                    override_service_tier?: "default" | "fast" | "ultrafast" | null;
                     requested_model?: string | null;
                     runtime_default_model: string;
                     /** @enum {string} */
                     source: "runtime_default" | "agent_override";
                 };
+                /** @description Unified driver-aware runtime model view; omitted for older payloads. */
+                runtime_model?: {
+                    acp?: {
+                        /** @enum {string|null} */
+                        attempt?: "pending" | "accepted" | "confirmed" | "failed" | null;
+                        can_refresh_choices?: boolean;
+                        choices: {
+                            id: string;
+                            name: string;
+                        }[];
+                        /** @enum {string|null} */
+                        choices_source?: "live" | "cached" | null;
+                        current_model?: string | null;
+                        current_thinking_level?: string | null;
+                        failure?: string | null;
+                        last_confirmed_model?: string | null;
+                        last_confirmed_thinking_level?: string | null;
+                        requested_model?: string | null;
+                        requested_thinking_level?: string | null;
+                        /** @enum {string} */
+                        source: "agent" | "profile" | "harness";
+                        /** @enum {string|null} */
+                        thinking_attempt?: "pending" | "accepted" | "confirmed" | "failed" | null;
+                        thinking_choices?: {
+                            name: string;
+                            value: string;
+                        }[];
+                        thinking_failure?: string | null;
+                        /** @enum {string|null} */
+                        thinking_source?: "agent" | "profile" | "harness" | null;
+                    } | null;
+                    kind: string;
+                    native?: {
+                        active_model?: string | null;
+                        effective_fallback_models?: string[];
+                        effective_model: string;
+                        /**
+                         * @description User preference; adapters own wire values such as Codex's `priority`.
+                         * @enum {string|null}
+                         */
+                        effective_service_tier?: "default" | "fast" | "ultrafast" | null;
+                        /** @default false */
+                        fallback_active: boolean;
+                        override_model?: string | null;
+                        override_reasoning_effort?: string | null;
+                        /**
+                         * @description User preference; adapters own wire values such as Codex's `priority`.
+                         * @enum {string|null}
+                         */
+                        override_service_tier?: "default" | "fast" | "ultrafast" | null;
+                        requested_model?: string | null;
+                        runtime_default_model: string;
+                        /** @enum {string} */
+                        source: "runtime_default" | "agent_override";
+                    } | null;
+                } | null;
                 /**
                  * @default {
                  *       "posture": "unknown",
@@ -2955,6 +8274,21 @@ export interface components {
                 status: "active" | "revoked";
                 target_agent_id: string;
             }[];
+            /**
+             * @description Loaded publication availability, not health or execution authority.
+             *      Committing and reconciliation_pending describe the last complete snapshot,
+             *      not the outcome of the pending write; cold storage reads omit this field.
+             */
+            observation?: {
+                /** Format: uint64 */
+                identity_revision: number;
+                /** Format: uint64 */
+                owner_epoch: number;
+                /** Format: uint64 */
+                publication_generation: number;
+                /** @enum {string} */
+                status: "current" | "committing" | "reconciliation_pending" | "repair_pending" | "owner_pending";
+            } | null;
             session: {
                 current_run_id?: string | null;
                 last_turn?: {
@@ -2977,7 +8311,7 @@ export interface components {
                     /** Format: uint64 */
                     duration_ms: number;
                     /** @enum {string} */
-                    kind: "completed" | "aborted" | "baseline_over_budget" | "deferred_to_fallback" | "provider_failed_needs_recovery";
+                    kind: "completed" | "aborted" | "interrupted" | "baseline_over_budget" | "deferred_to_fallback" | "provider_failed_needs_recovery";
                     last_assistant_message?: string | null;
                     no_brief_reason?: ({
                         /** @constant */
@@ -2986,6 +8320,9 @@ export interface components {
                     } | {
                         /** @constant */
                         kind: "aborted";
+                    } | {
+                        /** @constant */
+                        kind: "interrupted";
                     } | {
                         /** @constant */
                         kind: "tool_only_wait";
@@ -3004,11 +8341,21 @@ export interface components {
                 created_at: string;
                 id: string;
                 /** @enum {string} */
-                kind: "actor_invocation" | "command_task" | "child_agent_task" | "sleep_job" | "subagent_task" | "worktree_subagent_task";
+                kind: "agent_message_wait" | "actor_invocation" | "command_task" | "child_agent_task" | "sleep_job" | "subagent_task" | "worktree_subagent_task";
                 parent_message_id?: string | null;
                 /** @enum {string} */
                 status: "queued" | "running" | "cancelling" | "completed" | "failed" | "cancelled" | "interrupted";
                 summary?: string | null;
+                target?: {
+                    agent_id: string;
+                    /**
+                     * Format: uint64
+                     * @description Absent for legacy evidence; must not be filled from a current identity.
+                     */
+                    incarnation?: number | null;
+                    /** @enum {string} */
+                    kind: "child_agent" | "agent_message_wait";
+                } | null;
                 /** Format: date-time */
                 updated_at: string;
                 work_item_id?: string | null;
@@ -3016,6 +8363,12 @@ export interface components {
             /** @default [] */
             timers: {
                 agent_id: string;
+                calendar?: {
+                    /** @description A standard five-field cron expression. */
+                    expression: string;
+                    /** @description An IANA timezone name, for example `America/Los_Angeles`. */
+                    timezone: string;
+                } | null;
                 /** Format: date-time */
                 created_at: string;
                 /** Format: uint64 */
@@ -3026,6 +8379,7 @@ export interface components {
                  */
                 fire_count: number;
                 id: string;
+                instruction?: string | null;
                 /** Format: uint64 */
                 interval_ms?: number | null;
                 /**
@@ -3038,13 +8392,37 @@ export interface components {
                  * @default null
                  */
                 next_fire_at: string | null;
+                /**
+                 * Format: uint64
+                 * @description Frozen time until the next non-calendar trigger, in milliseconds.
+                 */
+                paused_remaining_ms?: number | null;
                 repeat: boolean;
+                /**
+                 * Format: uint64
+                 * @description Fences scheduler producers across a pause, even if resumed at the same instant.
+                 */
+                schedule_generation?: number;
                 /**
                  * @default active
                  * @enum {string}
                  */
-                status: "active" | "completed" | "cancelled";
+                status: "active" | "paused" | "completed" | "cancelled";
+                /** @description Legacy alias for `instruction`. */
                 summary?: string | null;
+                title?: string | null;
+            }[];
+            /** @default [] */
+            waits: {
+                /** Format: date-time */
+                created_at: string;
+                id: string;
+                /** @enum {string} */
+                kind: "task" | "external" | "operator" | "timer" | "system";
+                /** @enum {string} */
+                status: "active" | "triggered" | "resolved" | "cancelled" | "expired";
+                task_ids: string[];
+                work_item_id?: string | null;
             }[];
             /** @default [] */
             work_items: {
@@ -3097,8 +8475,25 @@ export interface components {
                     /** @enum {string|null} */
                     access_mode?: "shared_read" | "exclusive_write" | null;
                     cwd?: string | null;
+                    /**
+                     * @description Effective workspace access derived from current grants and execution policy.
+                     *
+                     *      Missing authorization (`Unauthorized`) never defaults to write, and intent
+                     *      can only narrow access — never elevate `Unauthorized` or `ReadOnly`.
+                     * @enum {string|null}
+                     */
+                    effective_access?: "unauthorized" | "read_only" | "read_write" | null;
+                    exclusive?: boolean | null;
                     execution_root?: string | null;
                     execution_root_id?: string | null;
+                    /**
+                     * @description Non-exclusive usage intent derived from a workspace selection, task, or execution.
+                     *
+                     *      Intent describes what a holder plans to do on a root; it never grants access
+                     *      and never elevates a read-only or missing authorization.
+                     * @enum {string|null}
+                     */
+                    intent?: "read" | "write" | null;
                     is_active: boolean;
                     /** @enum {string|null} */
                     projection_kind?: "canonical_root" | "git_worktree_root" | null;
@@ -3115,6 +8510,8 @@ export interface components {
                 }[];
             };
         };
+        /** @enum {string} */
+        AgentStatus: "booting" | "awake_idle" | "awake_running" | "awaiting_task" | "asleep" | "stopped";
         AgentTreeNode: {
             agent: {
                 active_workspace_entry?: {
@@ -3137,13 +8534,40 @@ export interface components {
                     workspace_anchor: string;
                     workspace_id: string;
                 } | null;
+                attached_workspaces?: {
+                    repo_name?: string | null;
+                    workspace_alias?: string | null;
+                    workspace_anchor: string;
+                    workspace_id: string;
+                    workspace_kind?: string | null;
+                }[];
                 current_run_id?: string | null;
+                direct_supervisor_agent_id?: string | null;
+                /** @description Configuration-level execution driver; omitted for older payloads. */
+                execution_driver?: {
+                    /** @description ACP harness profile name; falls back to the runtime default profile. */
+                    harness_profile?: string | null;
+                    /**
+                     * @description Which execution engine owns an agent's inner turn loop.
+                     *
+                     *      `native` keeps Holon's own provider turn. `acp` hands the inner loop to an
+                     *      external ACP harness process that the runtime supervises.
+                     * @default native
+                     * @enum {string}
+                     */
+                    kind: "native" | "acp";
+                    /** @description Role text delivered through the negotiated persona channel. */
+                    role?: string | null;
+                } | null;
+                /**
+                 * Format: uint
+                 * @default 0
+                 */
+                folded_subagent_count: number;
                 identity: {
                     agent_id: string;
                     /**
-                     * @description True when this identity satisfies the backend rename guard (public,
-                     *      self-owned, not the configured default agent). UI surfaces use this to
-                     *      show the rename entry point; the rename endpoint stays authoritative.
+                     * @description True for an active Agent. The rename endpoint still checks control authorization.
                      * @default false
                      */
                     can_rename: boolean;
@@ -3172,24 +8596,117 @@ export interface components {
                     accepts_external_messages: boolean;
                     operator_hint?: string | null;
                 };
+                /**
+                 * @default independent
+                 * @enum {string}
+                 */
+                lifecycle_attachment: "independent" | "supervision_attached";
                 model: {
                     active_model?: string | null;
                     effective_fallback_models?: string[];
                     effective_model: string;
+                    /**
+                     * @description User preference; adapters own wire values such as Codex's `priority`.
+                     * @enum {string|null}
+                     */
+                    effective_service_tier?: "default" | "fast" | "ultrafast" | null;
                     /** @default false */
                     fallback_active: boolean;
                     override_model?: string | null;
                     override_reasoning_effort?: string | null;
+                    /**
+                     * @description User preference; adapters own wire values such as Codex's `priority`.
+                     * @enum {string|null}
+                     */
+                    override_service_tier?: "default" | "fast" | "ultrafast" | null;
                     requested_model?: string | null;
                     runtime_default_model: string;
                     /** @enum {string} */
                     source: "runtime_default" | "agent_override";
                 };
                 /**
+                 * @description The version and availability of a last complete Agent publication observation.
+                 *      These values describe an observation; they never authorize execution.
+                 */
+                observation?: {
+                    /** Format: uint64 */
+                    identity_revision: number;
+                    /** Format: uint64 */
+                    owner_epoch: number;
+                    /** Format: uint64 */
+                    publication_generation: number;
+                    /** @enum {string} */
+                    status: "current" | "committing" | "reconciliation_pending" | "repair_pending" | "owner_pending";
+                } | null;
+                operator_attention?: {
+                    /** @enum {string} */
+                    kind: "waiting_for_operator" | "blocked" | "cleanup_required" | "deletion_needs_attention";
+                    reason: string;
+                    /** Format: date-time */
+                    since: string;
+                } | null;
+                /**
                  * Format: uint
                  * @default 0
                  */
                 pending: number;
+                root_supervisor_agent_id?: string | null;
+                /** @description Unified driver-aware runtime model view; omitted for older payloads. */
+                runtime_model?: {
+                    acp?: {
+                        /** @enum {string|null} */
+                        attempt?: "pending" | "accepted" | "confirmed" | "failed" | null;
+                        can_refresh_choices?: boolean;
+                        choices: {
+                            id: string;
+                            name: string;
+                        }[];
+                        /** @enum {string|null} */
+                        choices_source?: "live" | "cached" | null;
+                        current_model?: string | null;
+                        current_thinking_level?: string | null;
+                        failure?: string | null;
+                        last_confirmed_model?: string | null;
+                        last_confirmed_thinking_level?: string | null;
+                        requested_model?: string | null;
+                        requested_thinking_level?: string | null;
+                        /** @enum {string} */
+                        source: "agent" | "profile" | "harness";
+                        /** @enum {string|null} */
+                        thinking_attempt?: "pending" | "accepted" | "confirmed" | "failed" | null;
+                        thinking_choices?: {
+                            name: string;
+                            value: string;
+                        }[];
+                        thinking_failure?: string | null;
+                        /** @enum {string|null} */
+                        thinking_source?: "agent" | "profile" | "harness" | null;
+                    } | null;
+                    kind: string;
+                    native?: {
+                        active_model?: string | null;
+                        effective_fallback_models?: string[];
+                        effective_model: string;
+                        /**
+                         * @description User preference; adapters own wire values such as Codex's `priority`.
+                         * @enum {string|null}
+                         */
+                        effective_service_tier?: "default" | "fast" | "ultrafast" | null;
+                        /** @default false */
+                        fallback_active: boolean;
+                        override_model?: string | null;
+                        override_reasoning_effort?: string | null;
+                        /**
+                         * @description User preference; adapters own wire values such as Codex's `priority`.
+                         * @enum {string|null}
+                         */
+                        override_service_tier?: "default" | "fast" | "ultrafast" | null;
+                        requested_model?: string | null;
+                        runtime_default_model: string;
+                        /** @enum {string} */
+                        source: "runtime_default" | "agent_override";
+                    } | null;
+                } | null;
                 /**
                  * @default {
                  *       "posture": "unknown",
@@ -3298,6 +8815,12 @@ export interface components {
                 };
                 supervision?: {
                     child_agent_id: string;
+                    /** Format: uint64 */
+                    child_incarnation?: number | null;
+                    /** @enum {string|null} */
+                    close_reason?: "deleted" | "promoted" | null;
+                    /** Format: date-time */
+                    closed_at?: string | null;
                     /** Format: date-time */
                     created_at: string;
                     delegated_from_task_id?: string | null;
@@ -3308,6 +8831,8 @@ export interface components {
                     state: "active" | "cleanup_required" | "closed";
                     supervision_id: string;
                     supervisor_agent_id: string;
+                    /** Format: uint64 */
+                    supervisor_incarnation?: number | null;
                     /** Format: date-time */
                     updated_at: string;
                 } | null;
@@ -3339,13 +8864,40 @@ export interface components {
                         workspace_anchor: string;
                         workspace_id: string;
                     } | null;
+                    attached_workspaces?: {
+                        repo_name?: string | null;
+                        workspace_alias?: string | null;
+                        workspace_anchor: string;
+                        workspace_id: string;
+                        workspace_kind?: string | null;
+                    }[];
                     current_run_id?: string | null;
+                    direct_supervisor_agent_id?: string | null;
+                    /** @description Configuration-level execution driver; omitted for older payloads. */
+                    execution_driver?: {
+                        /** @description ACP harness profile name; falls back to the runtime default profile. */
+                        harness_profile?: string | null;
+                        /**
+                         * @description Which execution engine owns an agent's inner turn loop.
+                         *
+                         *      `native` keeps Holon's own provider turn. `acp` hands the inner loop to an
+                         *      external ACP harness process that the runtime supervises.
+                         * @default native
+                         * @enum {string}
+                         */
+                        kind: "native" | "acp";
+                        /** @description Role text delivered through the negotiated persona channel. */
+                        role?: string | null;
+                    } | null;
+                    /**
+                     * Format: uint
+                     * @default 0
+                     */
+                    folded_subagent_count: number;
                     identity: {
                         agent_id: string;
                         /**
-                         * @description True when this identity satisfies the backend rename guard (public,
-                         *      self-owned, not the configured default agent). UI surfaces use this to
-                         *      show the rename entry point; the rename endpoint stays authoritative.
+                         * @description True for an active Agent. The rename endpoint still checks control authorization.
                          * @default false
                          */
                         can_rename: boolean;
@@ -3374,24 +8926,117 @@ export interface components {
                         accepts_external_messages: boolean;
                         operator_hint?: string | null;
                     };
+                    /**
+                     * @default independent
+                     * @enum {string}
+                     */
+                    lifecycle_attachment: "independent" | "supervision_attached";
                     model: {
                         active_model?: string | null;
                         effective_fallback_models?: string[];
                         effective_model: string;
+                        /**
+                         * @description User preference; adapters own wire values such as Codex's `priority`.
+                         * @enum {string|null}
+                         */
+                        effective_service_tier?: "default" | "fast" | "ultrafast" | null;
                         /** @default false */
                         fallback_active: boolean;
                         override_model?: string | null;
                         override_reasoning_effort?: string | null;
+                        /**
+                         * @description User preference; adapters own wire values such as Codex's `priority`.
+                         * @enum {string|null}
+                         */
+                        override_service_tier?: "default" | "fast" | "ultrafast" | null;
                         requested_model?: string | null;
                         runtime_default_model: string;
                         /** @enum {string} */
                         source: "runtime_default" | "agent_override";
                     };
                     /**
+                     * @description The version and availability of a last complete Agent publication observation.
+                     *      These values describe an observation; they never authorize execution.
+                     */
+                    observation?: {
+                        /** Format: uint64 */
+                        identity_revision: number;
+                        /** Format: uint64 */
+                        owner_epoch: number;
+                        /** Format: uint64 */
+                        publication_generation: number;
+                        /** @enum {string} */
+                        status: "current" | "committing" | "reconciliation_pending" | "repair_pending" | "owner_pending";
+                    } | null;
+                    operator_attention?: {
+                        /** @enum {string} */
+                        kind: "waiting_for_operator" | "blocked" | "cleanup_required" | "deletion_needs_attention";
+                        reason: string;
+                        /** Format: date-time */
+                        since: string;
+                    } | null;
+                    /**
                      * Format: uint
                      * @default 0
                      */
                     pending: number;
+                    root_supervisor_agent_id?: string | null;
+                    /** @description Unified driver-aware runtime model view; omitted for older payloads. */
+                    runtime_model?: {
+                        acp?: {
+                            /** @enum {string|null} */
+                            attempt?: "pending" | "accepted" | "confirmed" | "failed" | null;
+                            can_refresh_choices?: boolean;
+                            choices: {
+                                id: string;
+                                name: string;
+                            }[];
+                            /** @enum {string|null} */
+                            choices_source?: "live" | "cached" | null;
+                            current_model?: string | null;
+                            current_thinking_level?: string | null;
+                            failure?: string | null;
+                            last_confirmed_model?: string | null;
+                            last_confirmed_thinking_level?: string | null;
+                            requested_model?: string | null;
+                            requested_thinking_level?: string | null;
+                            /** @enum {string} */
+                            source: "agent" | "profile" | "harness";
+                            /** @enum {string|null} */
+                            thinking_attempt?: "pending" | "accepted" | "confirmed" | "failed" | null;
+                            thinking_choices?: {
+                                name: string;
+                                value: string;
+                            }[];
+                            thinking_failure?: string | null;
+                            /** @enum {string|null} */
+                            thinking_source?: "agent" | "profile" | "harness" | null;
+                        } | null;
+                        kind: string;
+                        native?: {
+                            active_model?: string | null;
+                            effective_fallback_models?: string[];
+                            effective_model: string;
+                            /**
+                             * @description User preference; adapters own wire values such as Codex's `priority`.
+                             * @enum {string|null}
+                             */
+                            effective_service_tier?: "default" | "fast" | "ultrafast" | null;
+                            /** @default false */
+                            fallback_active: boolean;
+                            override_model?: string | null;
+                            override_reasoning_effort?: string | null;
+                            /**
+                             * @description User preference; adapters own wire values such as Codex's `priority`.
+                             * @enum {string|null}
+                             */
+                            override_service_tier?: "default" | "fast" | "ultrafast" | null;
+                            requested_model?: string | null;
+                            runtime_default_model: string;
+                            /** @enum {string} */
+                            source: "runtime_default" | "agent_override";
+                        } | null;
+                    } | null;
                     /**
                      * @default {
                      *       "posture": "unknown",
@@ -3500,6 +9145,12 @@ export interface components {
                     };
                     supervision?: {
                         child_agent_id: string;
+                        /** Format: uint64 */
+                        child_incarnation?: number | null;
+                        /** @enum {string|null} */
+                        close_reason?: "deleted" | "promoted" | null;
+                        /** Format: date-time */
+                        closed_at?: string | null;
                         /** Format: date-time */
                         created_at: string;
                         delegated_from_task_id?: string | null;
@@ -3510,6 +9161,8 @@ export interface components {
                         state: "active" | "cleanup_required" | "closed";
                         supervision_id: string;
                         supervisor_agent_id: string;
+                        /** Format: uint64 */
+                        supervisor_incarnation?: number | null;
                         /** Format: date-time */
                         updated_at: string;
                     } | null;
@@ -3530,6 +9183,14 @@ export interface components {
         AttachWorkspaceRequest: {
             [key: string]: unknown;
         };
+        /** AuthMethodResponse */
+        AuthMethodResponse: {
+            device_login: boolean;
+            mode: string;
+            native_oidc_loopback: boolean;
+        };
+        /** @enum {string} */
+        AuthorityClass: "operator_instruction" | "runtime_instruction" | "integration_signal" | "external_evidence";
         /** BatchGetBriefsRequest */
         BatchGetBriefsRequest: {
             /** @default [] */
@@ -3557,6 +9218,24 @@ export interface components {
             entries: components["schemas"]["JsonValue"][];
             missing_entry_ids?: string[];
         };
+        BriefReadState: {
+            agent_id: string;
+            /** Format: int64 */
+            event_head_seq: number;
+            event_log_epoch: string;
+            /** Format: int64 */
+            oldest_retained_seq: number;
+            /** Format: int64 */
+            read_through_event_seq: number;
+            reset_required: boolean;
+            retention_gap: boolean;
+            /** Format: int64 */
+            revision: number;
+            /** Format: int64 */
+            unread_count: number;
+            visibility_scope_id: string;
+        };
+        BriefReadStates: components["schemas"]["BriefReadState"][];
         /** BriefRecord */
         BriefRecord: {
             agent_id: string;
@@ -3627,9 +9306,36 @@ export interface components {
         CheckTemplateRequest: {
             [key: string]: unknown;
         };
+        /** @enum {string} */
+        ChildAgentWorkspaceMode: "inherit" | "worktree";
         /** @description Baseline request DTO schema. Per-field schemas will be tightened as HTTP envelope and DTO contracts stabilize. */
         ClearAgentModelRequest: {
             [key: string]: unknown;
+        };
+        /** @description Baseline request DTO schema. Per-field schemas will be tightened as HTTP envelope and DTO contracts stabilize. */
+        ClearAgentTimezoneRequest: {
+            [key: string]: unknown;
+        };
+        CommandTaskSpec: {
+            /** @default false */
+            accepts_input: boolean;
+            cmd: string;
+            login: boolean;
+            /**
+             * Format: uint64
+             * @default null
+             */
+            max_output_tokens: number | null;
+            /** @default null */
+            shell: string | null;
+            /** @default false */
+            terminal_reentry: boolean;
+            /** @default false */
+            tty: boolean;
+            /** @default null */
+            workdir: string | null;
+            /** Format: uint64 */
+            yield_time_ms: number;
         };
         /** CompleteWorkItemRequest */
         CompleteWorkItemRequest: {
@@ -3652,9 +9358,1395 @@ export interface components {
             } | null;
             report_text: string;
         };
-        /** @description Baseline request DTO schema. Per-field schemas will be tightened as HTTP envelope and DTO contracts stabilize. */
+        /** ConnectorBindingRemoveRequest */
+        ConnectorBindingRemoveRequest: {
+            /** @description Event names to remove. Empty removes the whole binding. */
+            events: string[];
+            /**
+             * @description Tool names to remove; `*` clears the tool grant. Empty removes the
+             *      whole binding.
+             */
+            tools: string[];
+        };
+        /** ConnectorBindingRemoveResponse */
+        ConnectorBindingRemoveResponse: {
+            agent_id: string;
+            connector_id: string;
+            unbound: boolean;
+        };
+        /** ConnectorBindingUpsertRequest */
+        ConnectorBindingUpsertRequest: {
+            /** @description Granted MCP event bindings with argument and delivery constraints. */
+            events: {
+                /**
+                 * @description Advisory argument hints retained for compatibility and operator
+                 *      inspection. They do not gate subscription admission or runtime
+                 *      re-authorization; the event source's input schema decides which
+                 *      arguments are required or valid.
+                 */
+                allowed_arguments?: {
+                    [key: string]: unknown;
+                };
+                /** @description Allowed delivery modes for this grant. When empty, allows `poll` and `stream`. */
+                allowed_delivery?: string[];
+                event_name: string;
+            }[];
+            /**
+             * @description Granted tool names; `*` grants every tool. Defaults to `["*"]` when
+             *      both tools and events are empty.
+             */
+            tools: string[];
+        };
+        /** ConnectorBindingWriteResponse */
+        ConnectorBindingWriteResponse: {
+            agent_id: string;
+            bound: boolean;
+            connector_id: string;
+        };
+        /** CatalogListResponse */
+        ConnectorCatalogListResponse: {
+            connectors: {
+                categories?: string[];
+                /**
+                 * @description Authenticated control-plane URL for this connector's optional catalog
+                 *      logo. The canonical path is always advertised; the icon route returns
+                 *      `404 connector_icon_not_found` when the catalog has no asset.
+                 */
+                icon_url?: string | null;
+                id: string;
+                latest_version: string;
+                name: string;
+                protocol: string;
+                summary: string;
+                versions: {
+                    api_schema?: string | null;
+                    args?: string[] | null;
+                    auth_type: string;
+                    base_url: string;
+                    capabilities: string[];
+                    command?: string | null;
+                    config?: {
+                        default?: string | null;
+                        /** @description Declared child-process environment variable that receives this field's value. */
+                        env: string;
+                        name: string;
+                        /**
+                         * @description Whether this configuration field must have a value (explicit or default)
+                         *      before launch approval and execution.
+                         * @default false
+                         */
+                        required: boolean;
+                        /**
+                         * @description Allowed typed configuration field kinds for MCP stdio packages.
+                         * @enum {string}
+                         */
+                        type: "string" | "integer" | "boolean" | "enum";
+                        values?: string[];
+                    }[] | null;
+                    credentials?: {
+                        /** @description Declared child-process environment variable that receives this secret value. */
+                        env: string;
+                        name: string;
+                        /**
+                         * @description Whether this credential slot must be populated before launch approval and
+                         *      execution (defaults to `true`).
+                         * @default true
+                         */
+                        required: boolean;
+                        sensitive: boolean;
+                    }[] | null;
+                    /** @description Public projection of the closed declaration, never the credential store. */
+                    http_auth?: {
+                        auth_type: string;
+                        headers: {
+                            name: string;
+                            template: string;
+                        }[];
+                        target: string;
+                    } | null;
+                    methods?: string[];
+                    operations: {
+                        method: string;
+                        operation_id: string;
+                        path: string;
+                    }[];
+                    permissions?: ("tools" | "resources" | "prompts")[] | null;
+                    protocol: string;
+                    transport?: string | null;
+                    version: string;
+                }[];
+            }[];
+            origin: string;
+            /**
+             * @description Present when all entries in the catalog use newer protocols or MCP
+             *      transports unknown to this client build.
+             */
+            upgrade_notice?: string | null;
+        };
+        /** ConnectorDefinitionListResponse */
+        ConnectorDefinitionListResponse: {
+            instances: {
+                /**
+                 * @description Explicit launch approval state for MCP stdio package instances.
+                 *      Omitted for non-MCP-package connectors.
+                 */
+                allow_launch?: boolean | null;
+                /**
+                 * Format: uint
+                 * @default 0
+                 */
+                binding_count: number;
+                /**
+                 * Format: uint
+                 * @default 0
+                 */
+                cached_event_count: number;
+                /**
+                 * Format: uint
+                 * @default 0
+                 */
+                cached_tool_count: number;
+                /** Format: uint64 */
+                close_timeout_ms?: number | null;
+                /** Format: uint64 */
+                connect_timeout_ms?: number | null;
+                connector_id: string;
+                credential_profile?: string | null;
+                description?: string | null;
+                enabled: boolean;
+                env_keys: string[];
+                /** @default false */
+                has_cached_catalog: boolean;
+                /** Format: uint64 */
+                idle_ttl_secs?: number | null;
+                /** Format: uint64 */
+                min_poll_interval_ms?: number | null;
+                /** Format: uint64 */
+                request_timeout_ms?: number | null;
+                transport: string;
+            }[];
+        };
+        /** ConnectorDefinitionRemoveResponse */
+        ConnectorDefinitionRemoveResponse: {
+            connector_id: string;
+            removed: boolean;
+            /** Format: uint */
+            removed_bindings: number;
+        };
+        /** ConnectorDefinitionShowResponse */
+        ConnectorDefinitionShowResponse: {
+            bindings: {
+                /**
+                 * @description Whether this access row is direct or inherited via `"*"`.
+                 * @enum {string|null}
+                 */
+                access_scope?: "direct" | "inherited" | "direct_and_inherited" | null;
+                agent_id: string;
+                events: {
+                    allowed_argument_keys: string[];
+                    /** @default {} */
+                    allowed_arguments: {
+                        [key: string]: unknown;
+                    };
+                    allowed_delivery: string[];
+                    event_name: string;
+                }[];
+                /**
+                 * @description Effective projection source (`canonical` or `legacy_migrated`).
+                 * @enum {string|null}
+                 */
+                source?: "canonical" | "legacy_migrated" | null;
+                tools: string[];
+            }[];
+            /** @description Locally cached tool/event catalog summary from `$HOLON_HOME/connectors/<id>/manifest.json`. */
+            catalog?: {
+                events: {
+                    description?: string | null;
+                    name: string;
+                }[];
+                events_enumerated: boolean;
+                server_name?: string | null;
+                server_version?: string | null;
+                synced: boolean;
+                synced_at?: string | null;
+                tools: {
+                    description?: string | null;
+                    name: string;
+                }[];
+            } | null;
+            /**
+             * @description Full editable connector definition (including `env` verbatim for
+             *      authenticated control-plane operators).
+             */
+            definition: {
+                /** Format: uint64 */
+                close_timeout_ms?: number | null;
+                /** Format: uint64 */
+                connect_timeout_ms?: number | null;
+                /** @description Optional Holon credential profile ID in `$HOLON_HOME/credentials.json`. */
+                credential_profile?: string | null;
+                description?: string | null;
+                /** @default true */
+                enabled: boolean;
+                /**
+                 * @description Child environment overrides for `stdio` plugins. Values may reference
+                 *      `{{secret}}`, `{{username}}`, `{{password}}`, or `{{field}}` from the
+                 *      bound Holon credential profile. Never exposed to agent shells.
+                 */
+                env?: {
+                    [key: string]: string;
+                };
+                /**
+                 * @description Optional exclusive resource conflict keys forwarded to `uxc_mcp::McpSessionPolicy`.
+                 *      When another pooled session holds an overlapping key, it is evicted before connecting.
+                 */
+                exclusive_keys?: string[];
+                /**
+                 * Format: uint64
+                 * @description Optional idle TTL in seconds for pooled MCP tool sessions.
+                 *      `None` or `Some(0)` disables pooling and preserves short-lived
+                 *      `connect -> call -> close` behavior (default).
+                 */
+                idle_ttl_secs?: number | null;
+                /** Format: uint64 */
+                min_poll_interval_ms?: number | null;
+                /** Format: uint64 */
+                request_timeout_ms?: number | null;
+                /**
+                 * @description Isolation scope for pooled MCP tool sessions (`per_agent` by default, or `shared`).
+                 * @enum {string|null}
+                 */
+                session_scope?: "per_agent" | "shared" | null;
+            } & ({
+                args?: string[];
+                program: string;
+                /** @constant */
+                transport: "stdio";
+            } | {
+                /** @constant */
+                transport: "streamable_http";
+                url: string;
+            } | {
+                headers?: {
+                    [key: string]: string;
+                };
+                schema_url?: string | null;
+                /** @constant */
+                transport: "openapi";
+                url: string;
+            } | {
+                /** @constant */
+                transport: "graphql";
+                url: string;
+            } | {
+                schema_url?: string | null;
+                /** @constant */
+                transport: "jsonrpc";
+                url: string;
+            } | {
+                /**
+                 * @description Explicit operator approval to launch the declared local stdio
+                 *      command of an MCP stdio package instance. Defaults to false:
+                 *      browsing, installing, and configuring never launch the command.
+                 *      Must stay false for all non-stdio packages (including Remote MCP).
+                 */
+                allow_launch?: boolean;
+                /**
+                 * @description Typed configuration values for MCP stdio packages, validated
+                 *      against the package manifest. Must stay empty for all other packages.
+                 */
+                config?: {
+                    [key: string]: string;
+                };
+                /** @description Connector package id from the catalog. */
+                id: string;
+                /**
+                 * @description Transport of a pinned `mcp` package (`stdio` or `streamable_http`).
+                 *      Omitted on legacy stage-5 MCP stdio instances (treated as `stdio`).
+                 *      Must stay omitted for non-MCP packages.
+                 * @enum {string|null}
+                 */
+                mcp_transport?: "stdio" | "streamable_http" | null;
+                /**
+                 * @description Protocol of the pinned package (`openapi3`, `mcp`, `graphql`, or
+                 *      `jsonrpc`). Omitted on legacy stage-2 OpenAPI instances (treated as
+                 *      `openapi3`).
+                 * @enum {string|null}
+                 */
+                protocol?: "openapi3" | "mcp" | "graphql" | "jsonrpc" | null;
+                /**
+                 * @description Origin of an installed connector package under
+                 *      `$HOLON_HOME/connector-packages/`. The install path decides the source;
+                 *      a manifest never declares its own origin (stage 2 of #5351).
+                 * @enum {string}
+                 */
+                source: "official" | "custom";
+                /** @constant */
+                transport: "package";
+                /**
+                 * @description Exact locked package version; upgrades and rollbacks switch this
+                 *      only through an explicit, confirmed configuration transaction.
+                 */
+                version: string;
+            });
+            instance: {
+                /**
+                 * @description Explicit launch approval state for MCP stdio package instances.
+                 *      Omitted for non-MCP-package connectors.
+                 */
+                allow_launch?: boolean | null;
+                /**
+                 * Format: uint
+                 * @default 0
+                 */
+                binding_count: number;
+                /**
+                 * Format: uint
+                 * @default 0
+                 */
+                cached_event_count: number;
+                /**
+                 * Format: uint
+                 * @default 0
+                 */
+                cached_tool_count: number;
+                /** Format: uint64 */
+                close_timeout_ms?: number | null;
+                /** Format: uint64 */
+                connect_timeout_ms?: number | null;
+                connector_id: string;
+                credential_profile?: string | null;
+                description?: string | null;
+                enabled: boolean;
+                env_keys: string[];
+                /** @default false */
+                has_cached_catalog: boolean;
+                /** Format: uint64 */
+                idle_ttl_secs?: number | null;
+                /** Format: uint64 */
+                min_poll_interval_ms?: number | null;
+                /** Format: uint64 */
+                request_timeout_ms?: number | null;
+                transport: string;
+            };
+            /** @description Secret-free launch preview for MCP stdio package instances. */
+            launch_preview?: {
+                allow_launch: boolean;
+                args: string[];
+                command: string;
+                config_mappings: {
+                    configured: boolean;
+                    effective_value?: string | null;
+                    env: string;
+                    name: string;
+                    required: boolean;
+                    /**
+                     * @description Allowed typed configuration field kinds for MCP stdio packages.
+                     * @enum {string}
+                     */
+                    type: "string" | "integer" | "boolean" | "enum";
+                }[];
+                credential_mappings: {
+                    credential_profile?: string | null;
+                    env: string;
+                    name: string;
+                    required: boolean;
+                }[];
+                execution_warning: string;
+                origin: string;
+                package_id: string;
+                permissions: ("tools" | "resources" | "prompts")[];
+                source: string;
+                version: string;
+            } | null;
+            /**
+             * @description Diagnostic error when an MCP stdio package instance cannot produce a
+             *      launch preview (for example a corrupted or legacy `plugin` package that
+             *      must be reinstalled).
+             */
+            launch_preview_error?: string | null;
+        };
+        /** ConnectorDefinitionWriteResponse */
+        ConnectorDefinitionWriteResponse: {
+            /**
+             * @description Explicit launch approval state for MCP stdio package instances.
+             *      Omitted for non-MCP-package connectors.
+             */
+            allow_launch?: boolean | null;
+            /**
+             * Format: uint
+             * @default 0
+             */
+            binding_count: number;
+            /**
+             * Format: uint
+             * @default 0
+             */
+            cached_event_count: number;
+            /**
+             * Format: uint
+             * @default 0
+             */
+            cached_tool_count: number;
+            /** Format: uint64 */
+            close_timeout_ms?: number | null;
+            /** Format: uint64 */
+            connect_timeout_ms?: number | null;
+            connector_id: string;
+            credential_profile?: string | null;
+            description?: string | null;
+            enabled: boolean;
+            env_keys: string[];
+            /** @default false */
+            has_cached_catalog: boolean;
+            /** Format: uint64 */
+            idle_ttl_secs?: number | null;
+            /** Format: uint64 */
+            min_poll_interval_ms?: number | null;
+            /** Format: uint64 */
+            request_timeout_ms?: number | null;
+            transport: string;
+        };
+        /** ConnectorEnabledRequest */
+        ConnectorEnabledRequest: {
+            enabled: boolean;
+        };
+        /** ConnectorInstanceConfigFile */
+        ConnectorInstanceConfigFile: {
+            /** Format: uint64 */
+            close_timeout_ms?: number | null;
+            /** Format: uint64 */
+            connect_timeout_ms?: number | null;
+            /** @description Optional Holon credential profile ID in `$HOLON_HOME/credentials.json`. */
+            credential_profile?: string | null;
+            description?: string | null;
+            /** @default true */
+            enabled: boolean;
+            /**
+             * @description Child environment overrides for `stdio` plugins. Values may reference
+             *      `{{secret}}`, `{{username}}`, `{{password}}`, or `{{field}}` from the
+             *      bound Holon credential profile. Never exposed to agent shells.
+             */
+            env?: {
+                [key: string]: string;
+            };
+            /**
+             * @description Optional exclusive resource conflict keys forwarded to `uxc_mcp::McpSessionPolicy`.
+             *      When another pooled session holds an overlapping key, it is evicted before connecting.
+             */
+            exclusive_keys?: string[];
+            /**
+             * Format: uint64
+             * @description Optional idle TTL in seconds for pooled MCP tool sessions.
+             *      `None` or `Some(0)` disables pooling and preserves short-lived
+             *      `connect -> call -> close` behavior (default).
+             */
+            idle_ttl_secs?: number | null;
+            /** Format: uint64 */
+            min_poll_interval_ms?: number | null;
+            /** Format: uint64 */
+            request_timeout_ms?: number | null;
+            /**
+             * @description Isolation scope for pooled MCP tool sessions (`per_agent` by default, or `shared`).
+             * @enum {string|null}
+             */
+            session_scope?: "per_agent" | "shared" | null;
+        } & ({
+            args?: string[];
+            program: string;
+            /** @constant */
+            transport: "stdio";
+        } | {
+            /** @constant */
+            transport: "streamable_http";
+            url: string;
+        } | {
+            headers?: {
+                [key: string]: string;
+            };
+            schema_url?: string | null;
+            /** @constant */
+            transport: "openapi";
+            url: string;
+        } | {
+            /** @constant */
+            transport: "graphql";
+            url: string;
+        } | {
+            schema_url?: string | null;
+            /** @constant */
+            transport: "jsonrpc";
+            url: string;
+        } | {
+            /**
+             * @description Explicit operator approval to launch the declared local stdio
+             *      command of an MCP stdio package instance. Defaults to false:
+             *      browsing, installing, and configuring never launch the command.
+             *      Must stay false for all non-stdio packages (including Remote MCP).
+             */
+            allow_launch?: boolean;
+            /**
+             * @description Typed configuration values for MCP stdio packages, validated
+             *      against the package manifest. Must stay empty for all other packages.
+             */
+            config?: {
+                [key: string]: string;
+            };
+            /** @description Connector package id from the catalog. */
+            id: string;
+            /**
+             * @description Transport of a pinned `mcp` package (`stdio` or `streamable_http`).
+             *      Omitted on legacy stage-5 MCP stdio instances (treated as `stdio`).
+             *      Must stay omitted for non-MCP packages.
+             * @enum {string|null}
+             */
+            mcp_transport?: "stdio" | "streamable_http" | null;
+            /**
+             * @description Protocol of the pinned package (`openapi3`, `mcp`, `graphql`, or
+             *      `jsonrpc`). Omitted on legacy stage-2 OpenAPI instances (treated as
+             *      `openapi3`).
+             * @enum {string|null}
+             */
+            protocol?: "openapi3" | "mcp" | "graphql" | "jsonrpc" | null;
+            /**
+             * @description Origin of an installed connector package under
+             *      `$HOLON_HOME/connector-packages/`. The install path decides the source;
+             *      a manifest never declares its own origin (stage 2 of #5351).
+             * @enum {string}
+             */
+            source: "official" | "custom";
+            /** @constant */
+            transport: "package";
+            /**
+             * @description Exact locked package version; upgrades and rollbacks switch this
+             *      only through an explicit, confirmed configuration transaction.
+             */
+            version: string;
+        });
+        /** ConnectorLaunchApprovalRequest */
+        ConnectorLaunchApprovalRequest: {
+            allow_launch: boolean;
+        };
+        /** ConnectorNormalizeResponse */
+        ConnectorNormalizeResponse: {
+            /** Format: uint */
+            access_count: number;
+            already_canonical: boolean;
+            changed: boolean;
+            /** Format: uint */
+            legacy_binding_count: number;
+            normalized: boolean;
+            /**
+             * @description Effective projection source for a connector access row.
+             * @enum {string}
+             */
+            source: "canonical" | "legacy_migrated";
+            warning?: string | null;
+        };
+        /** PackageExportResponse */
+        ConnectorPackageExportResponse: {
+            files: {
+                /**
+                 * @description File bytes, base64-encoded. Declarative content only: no credential
+                 *      material, profiles, grants, or bindings are ever exported.
+                 */
+                bytes: string;
+                /** @description Version-local file path inside the package. */
+                path: string;
+            }[];
+            id: string;
+            source: string;
+            version: string;
+        };
+        /** PackageImportRequest */
+        ConnectorPackageImportRequest: {
+            /**
+             * @description Auth the package requires: `none` or `bearer` (custom packages only).
+             * @default none
+             */
+            authType: string;
+            /** @description Base URL the imported connector targets. */
+            baseUrl: string;
+            /** @description Import a pasted document (full text). */
+            document?: string | null;
+            /** @description Import the document from a host-local file path. */
+            file?: string | null;
+            id: string;
+            /**
+             * @description Display name recorded in the package; defaults to the document's
+             *      `info.title`.
+             */
+            name?: string | null;
+            /** @description Short summary; defaults to the document's `info.description`. */
+            summary?: string | null;
+            /**
+             * @description Import from an anonymous HTTPS (or loopback HTTP) URL. Redirects are
+             *      never followed; sensitive URL parameters are never persisted.
+             */
+            url?: string | null;
+            version: string;
+        };
+        /**
+         * PackageImportResponse
+         * @description Summary row for `list installed` responses.
+         */
+        ConnectorPackageImportResponse: {
+            api_schema?: string | null;
+            auth_type: string;
+            base_url: string;
+            capabilities: string[];
+            /** Format: uint */
+            files: number;
+            /** @description Public projection of the closed declaration, never the credential store. */
+            http_auth?: {
+                auth_type: string;
+                headers: {
+                    name: string;
+                    template: string;
+                }[];
+                target: string;
+            } | null;
+            id: string;
+            /** Format: date-time */
+            installed_at?: string | null;
+            /** @description Present when the directory exists but its lock is unreadable. */
+            lock_error?: string | null;
+            /** @description Protocol-specific declarative metadata for an `mcp` + `stdio` package. */
+            mcp?: {
+                /** @description Literal argv elements passed verbatim without shell parsing or interpolation. */
+                args: string[];
+                /** @description Literal executable name or path launched directly without a shell. */
+                command: string;
+                config?: {
+                    default?: string | null;
+                    /** @description Declared child-process environment variable that receives this field's value. */
+                    env: string;
+                    name: string;
+                    /**
+                     * @description Whether this configuration field must have a value (explicit or default)
+                     *      before launch approval and execution.
+                     * @default false
+                     */
+                    required: boolean;
+                    /**
+                     * @description Allowed typed configuration field kinds for MCP stdio packages.
+                     * @enum {string}
+                     */
+                    type: "string" | "integer" | "boolean" | "enum";
+                    values?: string[];
+                }[];
+                credentials?: {
+                    /** @description Declared child-process environment variable that receives this secret value. */
+                    env: string;
+                    name: string;
+                    /**
+                     * @description Whether this credential slot must be populated before launch approval and
+                     *      execution (defaults to `true`).
+                     * @default true
+                     */
+                    required: boolean;
+                    sensitive: boolean;
+                }[];
+                permissions?: ("tools" | "resources" | "prompts")[];
+                transport: string;
+            } | null;
+            name: string;
+            /** @description `installed` or `already_present` (same content; idempotent). */
+            outcome: string;
+            protocol: string;
+            /**
+             * @description Protocol-specific declarative metadata for a Remote MCP (`mcp` +
+             *      `streamable_http`) package. Carries no local command, args, config, or
+             *      credential slots.
+             */
+            remote_mcp?: {
+                permissions: ("tools" | "resources" | "prompts")[];
+                transport: string;
+            } | null;
+            source: string;
+            summary: string;
+            transport?: string | null;
+            version: string;
+        };
+        /** PackageInstallRequest */
+        ConnectorPackageInstallRequest: {
+            id: string;
+            /** @description Exact version; defaults to the latest catalog version. */
+            version?: string | null;
+        };
+        /**
+         * PackageInstallResponse
+         * @description Summary row for `list installed` responses.
+         */
+        ConnectorPackageInstallResponse: {
+            api_schema?: string | null;
+            auth_type: string;
+            base_url: string;
+            capabilities: string[];
+            /** Format: uint */
+            files: number;
+            /** @description Public projection of the closed declaration, never the credential store. */
+            http_auth?: {
+                auth_type: string;
+                headers: {
+                    name: string;
+                    template: string;
+                }[];
+                target: string;
+            } | null;
+            id: string;
+            /** Format: date-time */
+            installed_at?: string | null;
+            /** @description Present when the directory exists but its lock is unreadable. */
+            lock_error?: string | null;
+            /** @description Protocol-specific declarative metadata for an `mcp` + `stdio` package. */
+            mcp?: {
+                /** @description Literal argv elements passed verbatim without shell parsing or interpolation. */
+                args: string[];
+                /** @description Literal executable name or path launched directly without a shell. */
+                command: string;
+                config?: {
+                    default?: string | null;
+                    /** @description Declared child-process environment variable that receives this field's value. */
+                    env: string;
+                    name: string;
+                    /**
+                     * @description Whether this configuration field must have a value (explicit or default)
+                     *      before launch approval and execution.
+                     * @default false
+                     */
+                    required: boolean;
+                    /**
+                     * @description Allowed typed configuration field kinds for MCP stdio packages.
+                     * @enum {string}
+                     */
+                    type: "string" | "integer" | "boolean" | "enum";
+                    values?: string[];
+                }[];
+                credentials?: {
+                    /** @description Declared child-process environment variable that receives this secret value. */
+                    env: string;
+                    name: string;
+                    /**
+                     * @description Whether this credential slot must be populated before launch approval and
+                     *      execution (defaults to `true`).
+                     * @default true
+                     */
+                    required: boolean;
+                    sensitive: boolean;
+                }[];
+                permissions?: ("tools" | "resources" | "prompts")[];
+                transport: string;
+            } | null;
+            name: string;
+            /** @description `installed` or `already_present` (same digests; idempotent). */
+            outcome: string;
+            protocol: string;
+            /**
+             * @description Protocol-specific declarative metadata for a Remote MCP (`mcp` +
+             *      `streamable_http`) package. Carries no local command, args, config, or
+             *      credential slots.
+             */
+            remote_mcp?: {
+                permissions: ("tools" | "resources" | "prompts")[];
+                transport: string;
+            } | null;
+            source: string;
+            summary: string;
+            transport?: string | null;
+            version: string;
+        };
+        /** PackageListResponse */
+        ConnectorPackageListResponse: {
+            packages: {
+                api_schema?: string | null;
+                auth_type: string;
+                base_url: string;
+                capabilities: string[];
+                /** Format: uint */
+                files: number;
+                /** @description Public projection of the closed declaration, never the credential store. */
+                http_auth?: {
+                    auth_type: string;
+                    headers: {
+                        name: string;
+                        template: string;
+                    }[];
+                    target: string;
+                } | null;
+                id: string;
+                /** Format: date-time */
+                installed_at?: string | null;
+                /** @description Present when the directory exists but its lock is unreadable. */
+                lock_error?: string | null;
+                /** @description Protocol-specific declarative metadata for an `mcp` + `stdio` package. */
+                mcp?: {
+                    /** @description Literal argv elements passed verbatim without shell parsing or interpolation. */
+                    args: string[];
+                    /** @description Literal executable name or path launched directly without a shell. */
+                    command: string;
+                    config?: {
+                        default?: string | null;
+                        /** @description Declared child-process environment variable that receives this field's value. */
+                        env: string;
+                        name: string;
+                        /**
+                         * @description Whether this configuration field must have a value (explicit or default)
+                         *      before launch approval and execution.
+                         * @default false
+                         */
+                        required: boolean;
+                        /**
+                         * @description Allowed typed configuration field kinds for MCP stdio packages.
+                         * @enum {string}
+                         */
+                        type: "string" | "integer" | "boolean" | "enum";
+                        values?: string[];
+                    }[];
+                    credentials?: {
+                        /** @description Declared child-process environment variable that receives this secret value. */
+                        env: string;
+                        name: string;
+                        /**
+                         * @description Whether this credential slot must be populated before launch approval and
+                         *      execution (defaults to `true`).
+                         * @default true
+                         */
+                        required: boolean;
+                        sensitive: boolean;
+                    }[];
+                    permissions?: ("tools" | "resources" | "prompts")[];
+                    transport: string;
+                } | null;
+                name: string;
+                protocol: string;
+                /**
+                 * @description Protocol-specific declarative metadata for a Remote MCP (`mcp` +
+                 *      `streamable_http`) package. Carries no local command, args, config, or
+                 *      credential slots.
+                 */
+                remote_mcp?: {
+                    permissions: ("tools" | "resources" | "prompts")[];
+                    transport: string;
+                } | null;
+                source: string;
+                summary: string;
+                transport?: string | null;
+                version: string;
+            }[];
+        };
+        /** PackageOAuthDeviceCancelResponse */
+        ConnectorPackageOAuthDeviceCancelResponse: {
+            cancelled: boolean;
+            job: {
+                /** Format: date-time */
+                created_at: string;
+                error?: string | null;
+                id: string;
+                items: {
+                    error?: string | null;
+                    id: string;
+                    /** @enum {string} */
+                    status: "queued" | "running" | "completed" | "failed";
+                    summary: string;
+                }[];
+                kind: string;
+                phase: string;
+                progress: {
+                    /** Format: uint */
+                    current: number;
+                    /** Format: uint */
+                    total: number;
+                };
+                result?: unknown;
+                /** @enum {string} */
+                status: "queued" | "running" | "completed" | "failed";
+                summary: string;
+                /** Format: date-time */
+                updated_at: string;
+            };
+            ok: boolean;
+        };
+        /** PackageOAuthDeviceCapabilitiesResponse */
+        ConnectorPackageOAuthDeviceCapabilitiesResponse: {
+            /**
+             * @description Scoped registration-only loopback redirect URI applied automatically
+             *      only for official Remote MCP OAuth packages declaring matching
+             *      `auth.deviceCode` metadata whose server advertises `code`.
+             */
+            default_registration_redirect_uri?: string | null;
+            /**
+             * @description Scoped default OAuth scopes applied automatically only for official
+             *      Remote MCP OAuth packages declaring matching `auth.deviceCode` metadata.
+             */
+            default_scopes?: string[] | null;
+            issuer?: string | null;
+            scopes_supported?: string[] | null;
+            supported: boolean;
+        };
+        /** PackageOAuthDeviceStartRequest */
+        ConnectorPackageOAuthDeviceStartRequest: {
+            /** @description New OAuth credential profile ID to create upon successful authorization. */
+            profile: string;
+            /**
+             * @description Optional registration-only redirect URI for providers whose dynamic
+             *      client registration rejects device_code requests without redirect_uris.
+             *      Never starts a callback listener.
+             * @default null
+             */
+            registration_redirect_uri: string | null;
+            /**
+             * @description Optional OAuth scopes to request during device authorization.
+             * @default []
+             */
+            scopes: string[];
+        };
+        /** PackageOAuthDeviceStartResponse */
+        ConnectorPackageOAuthDeviceStartResponse: {
+            /** Format: date-time */
+            expires_at: string;
+            /** Format: uint64 */
+            interval: number;
+            job: {
+                /** Format: date-time */
+                created_at: string;
+                error?: string | null;
+                id: string;
+                items: {
+                    error?: string | null;
+                    id: string;
+                    /** @enum {string} */
+                    status: "queued" | "running" | "completed" | "failed";
+                    summary: string;
+                }[];
+                kind: string;
+                phase: string;
+                progress: {
+                    /** Format: uint */
+                    current: number;
+                    /** Format: uint */
+                    total: number;
+                };
+                result?: unknown;
+                /** @enum {string} */
+                status: "queued" | "running" | "completed" | "failed";
+                summary: string;
+                /** Format: date-time */
+                updated_at: string;
+            };
+            login_id: string;
+            ok: boolean;
+            profile: string;
+            user_code: string;
+            verification_uri: string;
+            verification_uri_complete?: string | null;
+        };
+        /** PackageSwitchRequest */
+        ConnectorPackageSwitchRequest: {
+            /**
+             * @description Item-by-item confirmation of new operations an existing binding
+             *      would cover after the switch (wildcard or pre-issued exact grants).
+             * @default []
+             */
+            allow_operations: string[];
+            /**
+             * @description Optional updated typed config map for MCP stdio packages.
+             * @default null
+             */
+            config: {
+                [key: string]: string;
+            } | null;
+            /**
+             * @description Without `confirm` the request is a plan: it stages and verifies the
+             *      target and returns the diff plus required confirmations, changing
+             *      nothing. With `confirm` it commits the switch atomically.
+             * @default false
+             */
+            confirm: boolean;
+            /**
+             * @description Required for MCP packages when the declared command or args change;
+             *      must equal the target version's exact `args` array.
+             * @default null
+             */
+            confirm_args: string[] | null;
+            /** @description Optional assertion of the new auth type for older clients. */
+            confirm_auth?: string | null;
+            /**
+             * @description Required for MCP packages when command/args, credential mapping, or
+             *      permissions change while agent bindings exist; must enumerate every
+             *      affected agent_id.
+             * @default []
+             */
+            confirm_bindings: string[];
+            /**
+             * @description Required for MCP packages when the declared command or args change;
+             *      must equal the target version's exact `command`.
+             * @default null
+             */
+            confirm_command: string | null;
+            /**
+             * @description Required for MCP packages when declared credential slots or env
+             *      mappings change.
+             * @default false
+             */
+            confirm_credentials: boolean;
+            /**
+             * @description Required for MCP packages when requested permissions change; must
+             *      enumerate the target version's permission set.
+             * @default []
+             */
+            confirm_permissions: string[];
+            /** @description Optional assertion of the new base URL for older clients. */
+            confirm_target?: string | null;
+            /**
+             * @description Credential profile to use when the new package requires auth
+             *      and the instance has no profile yet (or to replace the profile).
+             */
+            credential?: string | null;
+            /**
+             * @description Upgrade only: switch to the latest catalog version.
+             * @default false
+             */
+            latest: boolean;
+            /**
+             * @description Target version. Upgrade: optional when `latest` is true. Rollback:
+             *      required; the target must already be installed locally.
+             */
+            to?: string | null;
+        };
+        /**
+         * PackageSwitchResponse
+         * @description Difference between the current and target package of one connector
+         *      instance, including the effect on effective bindings.
+         */
+        ConnectorPackageSwitchResponse: {
+            /** @description Full declaration change, including same-type changes. */
+            auth_change?: {
+                from: string;
+                to: string;
+            } | null;
+            /** @description Bindings that reference this instance (agent id and grant summary). */
+            bindings: {
+                agent_id: string;
+                tools: string[];
+                wildcard: boolean;
+            }[];
+            /** @description Declared stdio command or args change, if any (MCP stdio packages). */
+            command_change?: {
+                from_args: string[];
+                from_command: string;
+                to_args: string[];
+                to_command: string;
+            } | null;
+            /** @description False for a plan (nothing changed); true for a committed switch. */
+            committed: boolean;
+            /** @description Declared typed MCP config schema change, if any. */
+            config_change?: {
+                added: string[];
+                changed: string[];
+                removed: string[];
+            } | null;
+            /** @description Present on plans: what a follow-up confirmed request must carry. */
+            confirmations_required?: {
+                /** @description Enumerate exactly these operation ids in `allow_operations`. */
+                allow_operations: string[];
+                /** @description Pass `confirm_auth` equal to the new auth type. */
+                auth: boolean;
+                /** @description Enumerate these affected agent_ids in `confirm_bindings`. */
+                bindings?: string[];
+                /**
+                 * @description Pass `confirm_command` and `confirm_args` matching the target's exact
+                 *      command and args array.
+                 */
+                command?: boolean;
+                /** @description Pass `credential` with a compatible profile id. */
+                credential: boolean;
+                /** @description Pass `confirm_credentials: true` to confirm credential mapping changes. */
+                credentials?: boolean;
+                /** @description Enumerate these permissions in `confirm_permissions`. */
+                permissions?: string[];
+                /** @description Pass `confirm_target` equal to the new base URL. */
+                target: boolean;
+            } | null;
+            connector_id: string;
+            /** @description Declared MCP credential slot or env mapping change, if any. */
+            credential_slots_change?: {
+                added: string[];
+                from: string[];
+                mapping_changed: boolean;
+                removed: string[];
+                to: string[];
+            } | null;
+            /** @description Public projection of the closed declaration, never the credential store. */
+            from_http?: {
+                auth_type: string;
+                headers: {
+                    name: string;
+                    template: string;
+                }[];
+                target: string;
+            } | null;
+            from_version: string;
+            /** @description Currently granted operation ids that no longer exist in the target. */
+            grants_becoming_inert: string[];
+            /**
+             * @description New operations that an existing binding would already cover after
+             *      the switch: wildcard grants, or exact grants issued earlier for the
+             *      same operation id. Each must be confirmed item by item.
+             */
+            newly_covered_operations: string[];
+            operations_added: {
+                method: string;
+                /** @description `parameters` array (or null) for change detection. */
+                parameters: unknown;
+                path: string;
+                /** @description `requestBody` object (or null) for change detection. */
+                request_body: unknown;
+            }[];
+            operations_changed: {
+                /**
+                 * @description Fields whose JSON value differs: `method`, `path`, `parameters`,
+                 *      `request_body`.
+                 */
+                fields: string[];
+                /** @description Operation facts in the current package version. */
+                from: {
+                    method: string;
+                    /** @description `parameters` array (or null) for change detection. */
+                    parameters: unknown;
+                    path: string;
+                    /** @description `requestBody` object (or null) for change detection. */
+                    request_body: unknown;
+                };
+                operation_id: string;
+                /** @description Operation facts in the target package version. */
+                to: {
+                    method: string;
+                    /** @description `parameters` array (or null) for change detection. */
+                    parameters: unknown;
+                    path: string;
+                    /** @description `requestBody` object (or null) for change detection. */
+                    request_body: unknown;
+                };
+            }[];
+            operations_removed: {
+                method: string;
+                /** @description `parameters` array (or null) for change detection. */
+                parameters: unknown;
+                path: string;
+                /** @description `requestBody` object (or null) for change detection. */
+                request_body: unknown;
+            }[];
+            /** @description Requested MCP permissions change, if any (MCP packages). */
+            permissions_change?: {
+                added: string[];
+                from: string[];
+                removed: string[];
+                to: string[];
+            } | null;
+            /** @description Schema or description file digest change, if any. */
+            schema_change?: {
+                from_file?: string | null;
+                from_sha256?: string | null;
+                to_file?: string | null;
+                to_sha256?: string | null;
+            } | null;
+            /** @description Target address change, if any (OpenAPI, GraphQL, JSON-RPC, Remote MCP). */
+            target_change?: {
+                from: string;
+                to: string;
+            } | null;
+            /** @description Public projection of the closed declaration, never the credential store. */
+            to_http?: {
+                auth_type: string;
+                headers: {
+                    name: string;
+                    template: string;
+                }[];
+                target: string;
+            } | null;
+            to_version: string;
+            /**
+             * @description True when the connector discovers tools dynamically at runtime (GraphQL,
+             *      Remote MCP, MCP stdio), so static operation diffs are unknown rather
+             *      than unchanged.
+             */
+            tools_unknown?: boolean;
+        };
+        /** PackageUninstallResponse */
+        ConnectorPackageUninstallResponse: {
+            id: string;
+            removed: boolean;
+            source: string;
+            version: string;
+        };
+        /** ConnectorSyncRequest */
+        ConnectorSyncRequest: {
+            /**
+             * @description Restrict the sync to one connector; omit to sync every enabled
+             *      connector.
+             */
+            connector_id?: string | null;
+        };
+        /** ConnectorSyncResponse */
+        ConnectorSyncResponse: {
+            instances: {
+                connector_id: string;
+                /** @description Secret-free diagnostic when `synced` is `false`. */
+                error?: {
+                    code: string;
+                    message: string;
+                } | null;
+                /** @description Operations the schema sync skipped, keyed by operation. */
+                skipped_operations?: {
+                    [key: string]: string;
+                } | null;
+                synced: boolean;
+            }[];
+        };
+        /** ControlAgentEnqueueRequest */
+        ControlAgentEnqueueRequest: {
+            /** @enum {string|null} */
+            authority_class?: "operator_instruction" | "runtime_instruction" | "integration_signal" | "external_evidence" | null;
+            /**
+             * @description Declaration-based provenance supplied to a CLI launched by an agent.
+             *
+             *      These values describe the caller and its source activation, but are not
+             *      authentication material. A local process can forge them.
+             */
+            invocation_context?: {
+                caller_agent_id: string;
+                /** @enum {string|null} */
+                inherited_authority_class?: "operator_instruction" | "runtime_instruction" | "integration_signal" | "external_evidence" | null;
+                source_activation_id?: string | null;
+                source_task_id?: string | null;
+                source_turn_id?: string | null;
+                source_work_item_id?: string | null;
+            } | null;
+            /** @enum {string|null} */
+            priority?: "interject" | "next" | "normal" | "background" | null;
+            text: string;
+        };
+        /** ControlAgentInvokeRequest */
+        ControlAgentInvokeRequest: {
+            /** @enum {string|null} */
+            authority_class?: "operator_instruction" | "runtime_instruction" | "integration_signal" | "external_evidence" | null;
+            initial_message: string;
+            /**
+             * @description Declaration-based provenance supplied to a CLI launched by an agent.
+             *
+             *      These values describe the caller and its source activation, but are not
+             *      authentication material. A local process can forge them.
+             */
+            invocation_context?: {
+                caller_agent_id: string;
+                /** @enum {string|null} */
+                inherited_authority_class?: "operator_instruction" | "runtime_instruction" | "integration_signal" | "external_evidence" | null;
+                source_activation_id?: string | null;
+                source_task_id?: string | null;
+                source_turn_id?: string | null;
+                source_work_item_id?: string | null;
+            } | null;
+            target: {
+                agent_id: string;
+                /** @constant */
+                kind: "existing_agent";
+                /** Format: uint64 */
+                reply_timeout_ms?: number | null;
+            } | {
+                execution_driver?: {
+                    harness_profile?: string | null;
+                    kind: string;
+                    model?: string | null;
+                    role?: string | null;
+                } | null;
+                /** @constant */
+                kind: "new_subagent";
+                model?: {
+                    allow_fallback?: boolean | null;
+                    /** Format: uint32 */
+                    max_output_tokens?: number | null;
+                    model: string;
+                    provider: string;
+                    reasoning_effort?: string | null;
+                    /** Format: double */
+                    temperature?: number | null;
+                } | null;
+                name?: string | null;
+                template?: string | null;
+                /**
+                 * @default inherit
+                 * @enum {string}
+                 */
+                workspace_mode: "inherit" | "worktree";
+            };
+        };
+        /** ControlAgentSendMessageRequest */
+        ControlAgentSendMessageRequest: {
+            /** @enum {string|null} */
+            authority_class?: "operator_instruction" | "runtime_instruction" | "integration_signal" | "external_evidence" | null;
+            correlation_id?: string | null;
+            /** @default false */
+            forward: boolean;
+            idempotency_key?: string | null;
+            /**
+             * @description Declaration-based provenance supplied to a CLI launched by an agent.
+             *
+             *      These values describe the caller and its source activation, but are not
+             *      authentication material. A local process can forge them.
+             */
+            invocation_context?: {
+                caller_agent_id: string;
+                /** @enum {string|null} */
+                inherited_authority_class?: "operator_instruction" | "runtime_instruction" | "integration_signal" | "external_evidence" | null;
+                source_activation_id?: string | null;
+                source_task_id?: string | null;
+                source_turn_id?: string | null;
+                source_work_item_id?: string | null;
+            } | null;
+            message: string;
+            reply_context_id?: string | null;
+            target_agent_id: string;
+        };
+        ControlPromptAttachment: components["schemas"]["ControlPromptImageAttachment"] | components["schemas"]["ControlPromptFileAttachment"];
+        ControlPromptFileAttachment: {
+            data_base64: string;
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "file";
+            media_type: string;
+            name?: string | null;
+        };
+        ControlPromptImageAttachment: {
+            data_base64: string;
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "image";
+            media_type: string;
+            name?: string | null;
+        };
+        /** ControlPromptRequest */
         ControlPromptRequest: {
-            [key: string]: unknown;
+            /** @default [] */
+            attachments: components["schemas"]["ControlPromptAttachment"][];
+            /**
+             * @description Stable caller-generated identity used to safely retry a prompt after
+             *      the client loses the HTTP response. Older clients may omit it.
+             * @default null
+             */
+            client_request_id: string | null;
+            /**
+             * Format: uint64
+             * @description Reject stale conversation pages after an agent ID is recreated.
+             */
+            expected_incarnation?: number | null;
+            text: string;
+            /** @default null */
+            work_item_id: string | null;
         };
         /** @description Baseline request DTO schema. Per-field schemas will be tightened as HTTP envelope and DTO contracts stabilize. */
         ControlRequest: {
@@ -3664,18 +10756,1368 @@ export interface components {
         ControlWakeRequest: {
             [key: string]: unknown;
         };
+        /** ConversationActivityResponse */
+        ConversationActivityResponse: {
+            activities: ({
+                id: string;
+                key: {
+                    activity_id: string;
+                    /** Format: uint64 */
+                    event_seq: number;
+                };
+                /** @constant */
+                kind: "operator";
+                /** Format: uint64 */
+                revision: number;
+                summary: string;
+            } | {
+                id: string;
+                key: {
+                    activity_id: string;
+                    /** Format: uint64 */
+                    event_seq: number;
+                };
+                /** @constant */
+                kind: "assistant";
+                /** Format: uint64 */
+                revision: number;
+                summary: string;
+            } | {
+                id: string;
+                key: {
+                    activity_id: string;
+                    /** Format: uint64 */
+                    event_seq: number;
+                };
+                /** @constant */
+                kind: "tool";
+                /** Format: uint64 */
+                revision: number;
+                summary: string;
+            } | {
+                id: string;
+                key: {
+                    activity_id: string;
+                    /** Format: uint64 */
+                    event_seq: number;
+                };
+                /** @constant */
+                kind: "wait";
+                /** Format: uint64 */
+                revision: number;
+                summary: string;
+            } | {
+                id: string;
+                key: {
+                    activity_id: string;
+                    /** Format: uint64 */
+                    event_seq: number;
+                };
+                /** @constant */
+                kind: "error";
+                /** Format: uint64 */
+                revision: number;
+                summary: string;
+            } | {
+                dispatch_reason: string;
+                /** Format: uint64 */
+                duration_ms?: number | null;
+                failure_kind?: string | null;
+                id: string;
+                key: {
+                    activity_id: string;
+                    /** Format: uint64 */
+                    event_seq: number;
+                };
+                /** @constant */
+                kind: "model_request";
+                model_ref: string;
+                provider: string;
+                /** Format: uint64 */
+                revision: number;
+                /** @description Bounded, credential-free status of one model request. */
+                status: ("in_flight" | "succeeded" | "failed" | "aborted") | "unfinished";
+                summary: string;
+            } | {
+                from_model_ref: string;
+                from_provider: string;
+                id: string;
+                key: {
+                    activity_id: string;
+                    /** Format: uint64 */
+                    event_seq: number;
+                };
+                /** @constant */
+                kind: "model_switch";
+                reason_category: string;
+                /** Format: uint64 */
+                revision: number;
+                summary: string;
+                to_model_ref: string;
+                to_provider: string;
+            })[];
+            coverage: {
+                /** @constant */
+                kind: "complete";
+            } | {
+                /** @constant */
+                kind: "partial";
+                /** @enum {string} */
+                reason: "retention_gap" | "legacy_ownership" | "unknown_activity_type" | "missing_canonical_linkage" | "content_deleted";
+            } | {
+                /** @constant */
+                kind: "unavailable";
+                /** @enum {string} */
+                reason: "retention_gap" | "legacy_ownership" | "unknown_activity_type" | "missing_canonical_linkage" | "content_deleted";
+            } | {
+                /** @constant */
+                kind: "unknown";
+            };
+            /** Format: uint64 */
+            detail_revision: number;
+            /** Format: uint64 */
+            event_head_seq: number;
+            event_log_epoch: string;
+            has_more: boolean;
+            next_before_cursor?: string | null;
+            /** Format: uint64 */
+            oldest_retained_seq: number;
+            /** Format: uint32 */
+            query_version: number;
+            runtime_id: string;
+            /** Format: uint32 */
+            schema_version: number;
+            snapshot_cursor: string;
+            /** Format: uint64 */
+            snapshot_through_seq: number;
+            turn: {
+                attention?: ({
+                    /** @constant */
+                    kind: "failed";
+                    /** @enum {string} */
+                    outcome: "completed" | "aborted" | "interrupted" | "baseline_over_budget" | "deferred_to_fallback" | "provider_failed_needs_recovery";
+                } | {
+                    /** @constant */
+                    kind: "interrupted";
+                } | {
+                    /** @constant */
+                    kind: "waiting";
+                }) | null;
+                brief_ids: string[];
+                /** Format: date-time */
+                completed_at?: string | null;
+                /**
+                 * @description True when the turn's conversation content was deleted. The summary then
+                 *      carries identity, timing, and execution outcome only; inputs and brief
+                 *      ids are empty and must not be rehydrated from any source.
+                 * @default false
+                 */
+                content_deleted: boolean;
+                detail_coverage: {
+                    /** @constant */
+                    kind: "complete";
+                } | {
+                    /** @constant */
+                    kind: "partial";
+                    /** @enum {string} */
+                    reason: "retention_gap" | "legacy_ownership" | "unknown_activity_type" | "missing_canonical_linkage" | "content_deleted";
+                } | {
+                    /** @constant */
+                    kind: "unavailable";
+                    /** @enum {string} */
+                    reason: "retention_gap" | "legacy_ownership" | "unknown_activity_type" | "missing_canonical_linkage" | "content_deleted";
+                } | {
+                    /** @constant */
+                    kind: "unknown";
+                };
+                /** Format: uint64 */
+                duration_ms?: number | null;
+                execution: {
+                    /** @constant */
+                    kind: "active";
+                } | {
+                    /** @constant */
+                    kind: "terminal";
+                    /** @enum {string} */
+                    outcome: "completed" | "aborted" | "interrupted" | "baseline_over_budget" | "deferred_to_fallback" | "provider_failed_needs_recovery";
+                };
+                inputs: {
+                    activity_key?: {
+                        activity_id: string;
+                        /** Format: uint64 */
+                        event_seq: number;
+                    } | null;
+                    /** @description Operator display name snapshotted in the canonical message origin. */
+                    actor_display_name?: string | null;
+                    /** @default false */
+                    interjected: boolean;
+                    message_id: string;
+                    /** @enum {string|null} */
+                    presentation_class?: "operator" | "task" | "external" | "timer" | "internal" | "system" | "operational" | null;
+                    preview: string;
+                    /** @description Runtime task evidence, independently projected from any assistant response. */
+                    task_result?: {
+                        preview: string;
+                        response_message_id?: string | null;
+                        /** @description True only when durable turn provenance identifies a runtime-only result. */
+                        runtime_only?: boolean | null;
+                        /** @enum {string} */
+                        status: "queued" | "running" | "cancelling" | "completed" | "failed" | "cancelled" | "interrupted";
+                        summary?: string | null;
+                        task_id: string;
+                    } | null;
+                }[];
+                /** @default false */
+                inputs_truncated: boolean;
+                key: {
+                    turn_id: string;
+                    /** Format: uint64 */
+                    turn_index: number;
+                };
+                /** @enum {string} */
+                presentation_class: "operator" | "task" | "external" | "timer" | "internal" | "system" | "operational";
+                result: {
+                    /** @constant */
+                    kind: "pending";
+                } | {
+                    /** @constant */
+                    kind: "available";
+                } | {
+                    /** @constant */
+                    kind: "none";
+                    reason: {
+                        /** @constant */
+                        kind: "reducer_only";
+                        reason: string;
+                    } | {
+                        /** @constant */
+                        kind: "aborted";
+                    } | {
+                        /** @constant */
+                        kind: "interrupted";
+                    } | {
+                        /** @constant */
+                        kind: "tool_only_wait";
+                    };
+                } | {
+                    /** @constant */
+                    kind: "unavailable";
+                    /** @enum {string} */
+                    reason: "missing_canonical_linkage" | "retention_gap" | "legacy_coverage";
+                    retryable: boolean;
+                } | {
+                    /** @constant */
+                    kind: "deleted";
+                };
+                /** Format: uint64 */
+                revision: number;
+                settled: boolean;
+                /** Format: date-time */
+                started_at: string;
+                turn_id: string;
+            };
+            visibility_scope_id: string;
+        };
+        /** ConversationLocateRequest */
+        ConversationLocateRequest: {
+            /** Format: uint */
+            limit?: number | null;
+            source_ref: string;
+        };
+        /** ConversationLocateResponse */
+        ConversationLocateResponse: {
+            agent_id: string;
+            event_log_epoch: string;
+            /** Format: uint32 */
+            query_version: number;
+            reason?: string | null;
+            runtime_id: string;
+            /** Format: uint32 */
+            schema_version: number;
+            source_ref: string;
+            status: string;
+            target?: ({
+                activity_id?: string | null;
+                /** @constant */
+                kind: "input_message";
+                message_id: string;
+                turn_id?: string | null;
+            } | {
+                brief_id: string;
+                /** @constant */
+                kind: "brief";
+                turn_id?: string | null;
+            }) | null;
+            visibility_scope_id: string;
+            window?: {
+                active_turns: {
+                    attention?: ({
+                        /** @constant */
+                        kind: "failed";
+                        /** @enum {string} */
+                        outcome: "completed" | "aborted" | "interrupted" | "baseline_over_budget" | "deferred_to_fallback" | "provider_failed_needs_recovery";
+                    } | {
+                        /** @constant */
+                        kind: "interrupted";
+                    } | {
+                        /** @constant */
+                        kind: "waiting";
+                    }) | null;
+                    brief_ids: string[];
+                    /** Format: date-time */
+                    completed_at?: string | null;
+                    /**
+                     * @description True when the turn's conversation content was deleted. The summary then
+                     *      carries identity, timing, and execution outcome only; inputs and brief
+                     *      ids are empty and must not be rehydrated from any source.
+                     * @default false
+                     */
+                    content_deleted: boolean;
+                    detail_coverage: {
+                        /** @constant */
+                        kind: "complete";
+                    } | {
+                        /** @constant */
+                        kind: "partial";
+                        /** @enum {string} */
+                        reason: "retention_gap" | "legacy_ownership" | "unknown_activity_type" | "missing_canonical_linkage" | "content_deleted";
+                    } | {
+                        /** @constant */
+                        kind: "unavailable";
+                        /** @enum {string} */
+                        reason: "retention_gap" | "legacy_ownership" | "unknown_activity_type" | "missing_canonical_linkage" | "content_deleted";
+                    } | {
+                        /** @constant */
+                        kind: "unknown";
+                    };
+                    /** Format: uint64 */
+                    duration_ms?: number | null;
+                    execution: {
+                        /** @constant */
+                        kind: "active";
+                    } | {
+                        /** @constant */
+                        kind: "terminal";
+                        /** @enum {string} */
+                        outcome: "completed" | "aborted" | "interrupted" | "baseline_over_budget" | "deferred_to_fallback" | "provider_failed_needs_recovery";
+                    };
+                    inputs: {
+                        activity_key?: {
+                            activity_id: string;
+                            /** Format: uint64 */
+                            event_seq: number;
+                        } | null;
+                        /** @description Operator display name snapshotted in the canonical message origin. */
+                        actor_display_name?: string | null;
+                        /** @default false */
+                        interjected: boolean;
+                        message_id: string;
+                        /** @enum {string|null} */
+                        presentation_class?: "operator" | "task" | "external" | "timer" | "internal" | "system" | "operational" | null;
+                        preview: string;
+                        /** @description Runtime task evidence, independently projected from any assistant response. */
+                        task_result?: {
+                            preview: string;
+                            response_message_id?: string | null;
+                            /** @description True only when durable turn provenance identifies a runtime-only result. */
+                            runtime_only?: boolean | null;
+                            /** @enum {string} */
+                            status: "queued" | "running" | "cancelling" | "completed" | "failed" | "cancelled" | "interrupted";
+                            summary?: string | null;
+                            task_id: string;
+                        } | null;
+                    }[];
+                    /** @default false */
+                    inputs_truncated: boolean;
+                    key: {
+                        turn_id: string;
+                        /** Format: uint64 */
+                        turn_index: number;
+                    };
+                    /** @enum {string} */
+                    presentation_class: "operator" | "task" | "external" | "timer" | "internal" | "system" | "operational";
+                    result: {
+                        /** @constant */
+                        kind: "pending";
+                    } | {
+                        /** @constant */
+                        kind: "available";
+                    } | {
+                        /** @constant */
+                        kind: "none";
+                        reason: {
+                            /** @constant */
+                            kind: "reducer_only";
+                            reason: string;
+                        } | {
+                            /** @constant */
+                            kind: "aborted";
+                        } | {
+                            /** @constant */
+                            kind: "interrupted";
+                        } | {
+                            /** @constant */
+                            kind: "tool_only_wait";
+                        };
+                    } | {
+                        /** @constant */
+                        kind: "unavailable";
+                        /** @enum {string} */
+                        reason: "missing_canonical_linkage" | "retention_gap" | "legacy_coverage";
+                        retryable: boolean;
+                    } | {
+                        /** @constant */
+                        kind: "deleted";
+                    };
+                    /** Format: uint64 */
+                    revision: number;
+                    settled: boolean;
+                    /** Format: date-time */
+                    started_at: string;
+                    turn_id: string;
+                }[];
+                coverage: {
+                    first_turn_key?: {
+                        turn_id: string;
+                        /** Format: uint64 */
+                        turn_index: number;
+                    } | null;
+                    has_newer: boolean;
+                    has_older: boolean;
+                    last_turn_key?: {
+                        turn_id: string;
+                        /** Format: uint64 */
+                        turn_index: number;
+                    } | null;
+                    membership_upper_bound?: {
+                        turn_id: string;
+                        /** Format: uint64 */
+                        turn_index: number;
+                    } | null;
+                    reaches_latest: boolean;
+                    reaches_oldest: boolean;
+                };
+                /** Format: uint64 */
+                event_head_seq: number;
+                event_log_epoch: string;
+                has_more: boolean;
+                next_after_cursor?: string | null;
+                next_before_cursor?: string | null;
+                /** Format: uint64 */
+                oldest_retained_seq: number;
+                pending_inputs: {
+                    /** @description Operator display name snapshotted in the canonical message origin. */
+                    actor_display_name?: string | null;
+                    created_at: string;
+                    message_id: string;
+                    /** @enum {string} */
+                    presentation_class: "operator" | "task" | "external" | "timer" | "internal" | "system" | "operational";
+                    preview: string;
+                    /** Format: uint64 */
+                    revision: number;
+                    /** @enum {string} */
+                    state: "queued" | "assigning";
+                    /** @description Runtime task evidence, independently projected from any assistant response. */
+                    task_result?: {
+                        preview: string;
+                        response_message_id?: string | null;
+                        /** @description True only when durable turn provenance identifies a runtime-only result. */
+                        runtime_only?: boolean | null;
+                        /** @enum {string} */
+                        status: "queued" | "running" | "cancelling" | "completed" | "failed" | "cancelled" | "interrupted";
+                        summary?: string | null;
+                        task_id: string;
+                    } | null;
+                }[];
+                /** Format: uint32 */
+                query_version: number;
+                runtime_id: string;
+                /** Format: uint32 */
+                schema_version: number;
+                snapshot_cursor: string;
+                /** Format: uint64 */
+                snapshot_through_seq: number;
+                turns: {
+                    attention?: ({
+                        /** @constant */
+                        kind: "failed";
+                        /** @enum {string} */
+                        outcome: "completed" | "aborted" | "interrupted" | "baseline_over_budget" | "deferred_to_fallback" | "provider_failed_needs_recovery";
+                    } | {
+                        /** @constant */
+                        kind: "interrupted";
+                    } | {
+                        /** @constant */
+                        kind: "waiting";
+                    }) | null;
+                    brief_ids: string[];
+                    /** Format: date-time */
+                    completed_at?: string | null;
+                    /**
+                     * @description True when the turn's conversation content was deleted. The summary then
+                     *      carries identity, timing, and execution outcome only; inputs and brief
+                     *      ids are empty and must not be rehydrated from any source.
+                     * @default false
+                     */
+                    content_deleted: boolean;
+                    detail_coverage: {
+                        /** @constant */
+                        kind: "complete";
+                    } | {
+                        /** @constant */
+                        kind: "partial";
+                        /** @enum {string} */
+                        reason: "retention_gap" | "legacy_ownership" | "unknown_activity_type" | "missing_canonical_linkage" | "content_deleted";
+                    } | {
+                        /** @constant */
+                        kind: "unavailable";
+                        /** @enum {string} */
+                        reason: "retention_gap" | "legacy_ownership" | "unknown_activity_type" | "missing_canonical_linkage" | "content_deleted";
+                    } | {
+                        /** @constant */
+                        kind: "unknown";
+                    };
+                    /** Format: uint64 */
+                    duration_ms?: number | null;
+                    execution: {
+                        /** @constant */
+                        kind: "active";
+                    } | {
+                        /** @constant */
+                        kind: "terminal";
+                        /** @enum {string} */
+                        outcome: "completed" | "aborted" | "interrupted" | "baseline_over_budget" | "deferred_to_fallback" | "provider_failed_needs_recovery";
+                    };
+                    inputs: {
+                        activity_key?: {
+                            activity_id: string;
+                            /** Format: uint64 */
+                            event_seq: number;
+                        } | null;
+                        /** @description Operator display name snapshotted in the canonical message origin. */
+                        actor_display_name?: string | null;
+                        /** @default false */
+                        interjected: boolean;
+                        message_id: string;
+                        /** @enum {string|null} */
+                        presentation_class?: "operator" | "task" | "external" | "timer" | "internal" | "system" | "operational" | null;
+                        preview: string;
+                        /** @description Runtime task evidence, independently projected from any assistant response. */
+                        task_result?: {
+                            preview: string;
+                            response_message_id?: string | null;
+                            /** @description True only when durable turn provenance identifies a runtime-only result. */
+                            runtime_only?: boolean | null;
+                            /** @enum {string} */
+                            status: "queued" | "running" | "cancelling" | "completed" | "failed" | "cancelled" | "interrupted";
+                            summary?: string | null;
+                            task_id: string;
+                        } | null;
+                    }[];
+                    /** @default false */
+                    inputs_truncated: boolean;
+                    key: {
+                        turn_id: string;
+                        /** Format: uint64 */
+                        turn_index: number;
+                    };
+                    /** @enum {string} */
+                    presentation_class: "operator" | "task" | "external" | "timer" | "internal" | "system" | "operational";
+                    result: {
+                        /** @constant */
+                        kind: "pending";
+                    } | {
+                        /** @constant */
+                        kind: "available";
+                    } | {
+                        /** @constant */
+                        kind: "none";
+                        reason: {
+                            /** @constant */
+                            kind: "reducer_only";
+                            reason: string;
+                        } | {
+                            /** @constant */
+                            kind: "aborted";
+                        } | {
+                            /** @constant */
+                            kind: "interrupted";
+                        } | {
+                            /** @constant */
+                            kind: "tool_only_wait";
+                        };
+                    } | {
+                        /** @constant */
+                        kind: "unavailable";
+                        /** @enum {string} */
+                        reason: "missing_canonical_linkage" | "retention_gap" | "legacy_coverage";
+                        retryable: boolean;
+                    } | {
+                        /** @constant */
+                        kind: "deleted";
+                    };
+                    /** Format: uint64 */
+                    revision: number;
+                    settled: boolean;
+                    /** Format: date-time */
+                    started_at: string;
+                    turn_id: string;
+                }[];
+                visibility_scope_id: string;
+            } | null;
+        };
+        /** ConversationReadQuery */
+        ConversationReadQuery: {
+            after?: string | null;
+            before?: string | null;
+            /** Format: uint */
+            limit?: number | null;
+        };
         /** @description Latest-record anchors for conversation families whose canonical records carry no per-record revision counter. Always present; null fields mean the family has no record at the boundary. */
         ConversationRevisionAnchors: {
             latest_message_id: string | null;
             latest_transcript_entry_id: string | null;
         };
-        /** @description Baseline request DTO schema. Per-field schemas will be tightened as HTTP envelope and DTO contracts stabilize. */
+        /** ConversationShadowDiagnostics */
+        ConversationShadowDiagnostics: {
+            canonical: {
+                /** Format: uint */
+                active_turns: number;
+                /** Format: uint */
+                briefs: number;
+                /** Format: uint */
+                pending_inputs: number;
+                /** Format: uint */
+                turns: number;
+            };
+            /** Format: uint */
+            checked_turn_limit: number;
+            /** Format: uint64 */
+            event_head_seq: number;
+            event_log_epoch: string;
+            /** Format: uint */
+            legacy_unattributed_briefs: number;
+            /** Format: uint */
+            mismatch_count: number;
+            mismatch_samples_truncated: boolean;
+            mismatches: {
+                /** Format: uint */
+                canonical_count?: number | null;
+                /** Format: uint64 */
+                canonical_revision?: number | null;
+                /** @enum {string|null} */
+                canonical_state?: "queued" | "assigning" | null;
+                entity_id: string;
+                /** @enum {string} */
+                kind: "missing_projection_turn" | "unexpected_projection_turn" | "turn_revision" | "brief_membership" | "active_membership" | "missing_projection_input" | "unexpected_projection_input" | "input_revision" | "input_state";
+                /** Format: uint */
+                projection_count?: number | null;
+                /** Format: uint64 */
+                projection_revision?: number | null;
+                /** @enum {string|null} */
+                projection_state?: "queued" | "assigning" | null;
+            }[];
+            /** Format: uint64 */
+            oldest_retained_seq: number;
+            projection: {
+                /** Format: uint */
+                active_turns: number;
+                /** Format: uint */
+                briefs: number;
+                /** Format: uint */
+                pending_inputs: number;
+                /** Format: uint */
+                turns: number;
+            };
+            /** Format: uint32 */
+            query_version: number;
+            runtime_id: string;
+            /** Format: uint32 */
+            schema_version: number;
+            visibility_scope_id: string;
+        };
+        /** ConversationShadowQuery */
+        ConversationShadowQuery: {
+            /** Format: uint */
+            turn_limit?: number | null;
+        };
+        /** ConversationStreamMessage */
+        ConversationStreamMessage: {
+            batch_id: string;
+            event_log_epoch: string;
+            /** Format: uint64 */
+            from_seq: number;
+            /** Format: uint32 */
+            query_version: number;
+            runtime_id: string;
+            /** Format: uint32 */
+            schema_version: number;
+            /** Format: uint64 */
+            through_seq: number;
+            /** @constant */
+            type: "batch_begin";
+            visibility_scope_id: string;
+        } | {
+            input: {
+                /** @description Operator display name snapshotted in the canonical message origin. */
+                actor_display_name?: string | null;
+                created_at: string;
+                message_id: string;
+                /** @enum {string} */
+                presentation_class: "operator" | "task" | "external" | "timer" | "internal" | "system" | "operational";
+                preview: string;
+                /** Format: uint64 */
+                revision: number;
+                /** @enum {string} */
+                state: "queued" | "assigning";
+                /** @description Runtime task evidence, independently projected from any assistant response. */
+                task_result?: {
+                    preview: string;
+                    response_message_id?: string | null;
+                    /** @description True only when durable turn provenance identifies a runtime-only result. */
+                    runtime_only?: boolean | null;
+                    /** @enum {string} */
+                    status: "queued" | "running" | "cancelling" | "completed" | "failed" | "cancelled" | "interrupted";
+                    summary?: string | null;
+                    task_id: string;
+                } | null;
+            };
+            /** @constant */
+            type: "operator_upsert";
+        } | {
+            message_id: string;
+            /** Format: uint64 */
+            revision: number;
+            /** @constant */
+            type: "operator_remove";
+        } | {
+            turn: {
+                attention?: ({
+                    /** @constant */
+                    kind: "failed";
+                    /** @enum {string} */
+                    outcome: "completed" | "aborted" | "interrupted" | "baseline_over_budget" | "deferred_to_fallback" | "provider_failed_needs_recovery";
+                } | {
+                    /** @constant */
+                    kind: "interrupted";
+                } | {
+                    /** @constant */
+                    kind: "waiting";
+                }) | null;
+                brief_ids: string[];
+                /** Format: date-time */
+                completed_at?: string | null;
+                /**
+                 * @description True when the turn's conversation content was deleted. The summary then
+                 *      carries identity, timing, and execution outcome only; inputs and brief
+                 *      ids are empty and must not be rehydrated from any source.
+                 * @default false
+                 */
+                content_deleted: boolean;
+                detail_coverage: {
+                    /** @constant */
+                    kind: "complete";
+                } | {
+                    /** @constant */
+                    kind: "partial";
+                    /** @enum {string} */
+                    reason: "retention_gap" | "legacy_ownership" | "unknown_activity_type" | "missing_canonical_linkage" | "content_deleted";
+                } | {
+                    /** @constant */
+                    kind: "unavailable";
+                    /** @enum {string} */
+                    reason: "retention_gap" | "legacy_ownership" | "unknown_activity_type" | "missing_canonical_linkage" | "content_deleted";
+                } | {
+                    /** @constant */
+                    kind: "unknown";
+                };
+                /** Format: uint64 */
+                duration_ms?: number | null;
+                execution: {
+                    /** @constant */
+                    kind: "active";
+                } | {
+                    /** @constant */
+                    kind: "terminal";
+                    /** @enum {string} */
+                    outcome: "completed" | "aborted" | "interrupted" | "baseline_over_budget" | "deferred_to_fallback" | "provider_failed_needs_recovery";
+                };
+                inputs: {
+                    activity_key?: {
+                        activity_id: string;
+                        /** Format: uint64 */
+                        event_seq: number;
+                    } | null;
+                    /** @description Operator display name snapshotted in the canonical message origin. */
+                    actor_display_name?: string | null;
+                    /** @default false */
+                    interjected: boolean;
+                    message_id: string;
+                    /** @enum {string|null} */
+                    presentation_class?: "operator" | "task" | "external" | "timer" | "internal" | "system" | "operational" | null;
+                    preview: string;
+                    /** @description Runtime task evidence, independently projected from any assistant response. */
+                    task_result?: {
+                        preview: string;
+                        response_message_id?: string | null;
+                        /** @description True only when durable turn provenance identifies a runtime-only result. */
+                        runtime_only?: boolean | null;
+                        /** @enum {string} */
+                        status: "queued" | "running" | "cancelling" | "completed" | "failed" | "cancelled" | "interrupted";
+                        summary?: string | null;
+                        task_id: string;
+                    } | null;
+                }[];
+                /** @default false */
+                inputs_truncated: boolean;
+                key: {
+                    turn_id: string;
+                    /** Format: uint64 */
+                    turn_index: number;
+                };
+                /** @enum {string} */
+                presentation_class: "operator" | "task" | "external" | "timer" | "internal" | "system" | "operational";
+                result: {
+                    /** @constant */
+                    kind: "pending";
+                } | {
+                    /** @constant */
+                    kind: "available";
+                } | {
+                    /** @constant */
+                    kind: "none";
+                    reason: {
+                        /** @constant */
+                        kind: "reducer_only";
+                        reason: string;
+                    } | {
+                        /** @constant */
+                        kind: "aborted";
+                    } | {
+                        /** @constant */
+                        kind: "interrupted";
+                    } | {
+                        /** @constant */
+                        kind: "tool_only_wait";
+                    };
+                } | {
+                    /** @constant */
+                    kind: "unavailable";
+                    /** @enum {string} */
+                    reason: "missing_canonical_linkage" | "retention_gap" | "legacy_coverage";
+                    retryable: boolean;
+                } | {
+                    /** @constant */
+                    kind: "deleted";
+                };
+                /** Format: uint64 */
+                revision: number;
+                settled: boolean;
+                /** Format: date-time */
+                started_at: string;
+                turn_id: string;
+            };
+            /** @constant */
+            type: "turn_summary_upsert";
+        } | {
+            activity: {
+                id: string;
+                key: {
+                    activity_id: string;
+                    /** Format: uint64 */
+                    event_seq: number;
+                };
+                /** @constant */
+                kind: "operator";
+                /** Format: uint64 */
+                revision: number;
+                summary: string;
+            } | {
+                id: string;
+                key: {
+                    activity_id: string;
+                    /** Format: uint64 */
+                    event_seq: number;
+                };
+                /** @constant */
+                kind: "assistant";
+                /** Format: uint64 */
+                revision: number;
+                summary: string;
+            } | {
+                id: string;
+                key: {
+                    activity_id: string;
+                    /** Format: uint64 */
+                    event_seq: number;
+                };
+                /** @constant */
+                kind: "tool";
+                /** Format: uint64 */
+                revision: number;
+                summary: string;
+            } | {
+                id: string;
+                key: {
+                    activity_id: string;
+                    /** Format: uint64 */
+                    event_seq: number;
+                };
+                /** @constant */
+                kind: "wait";
+                /** Format: uint64 */
+                revision: number;
+                summary: string;
+            } | {
+                id: string;
+                key: {
+                    activity_id: string;
+                    /** Format: uint64 */
+                    event_seq: number;
+                };
+                /** @constant */
+                kind: "error";
+                /** Format: uint64 */
+                revision: number;
+                summary: string;
+            } | {
+                dispatch_reason: string;
+                /** Format: uint64 */
+                duration_ms?: number | null;
+                failure_kind?: string | null;
+                id: string;
+                key: {
+                    activity_id: string;
+                    /** Format: uint64 */
+                    event_seq: number;
+                };
+                /** @constant */
+                kind: "model_request";
+                model_ref: string;
+                provider: string;
+                /** Format: uint64 */
+                revision: number;
+                /** @description Bounded, credential-free status of one model request. */
+                status: ("in_flight" | "succeeded" | "failed" | "aborted") | "unfinished";
+                summary: string;
+            } | {
+                from_model_ref: string;
+                from_provider: string;
+                id: string;
+                key: {
+                    activity_id: string;
+                    /** Format: uint64 */
+                    event_seq: number;
+                };
+                /** @constant */
+                kind: "model_switch";
+                reason_category: string;
+                /** Format: uint64 */
+                revision: number;
+                summary: string;
+                to_model_ref: string;
+                to_provider: string;
+            };
+            turn_id: string;
+            /** @constant */
+            type: "activity_upsert";
+        } | {
+            /** Format: uint64 */
+            detail_revision: number;
+            turn_id: string;
+            /** @constant */
+            type: "detail_invalidated";
+        } | {
+            batch_id: string;
+            checkpoint: string;
+            event_log_epoch: string;
+            /** Format: uint64 */
+            through_seq: number;
+            /** @constant */
+            type: "checkpoint";
+            visibility_scope_id: string;
+        } | {
+            /** Format: uint64 */
+            event_head_seq?: number | null;
+            hint: string;
+            /** Format: uint64 */
+            oldest_retained_seq?: number | null;
+            /** @enum {string} */
+            reason: "retention_expired" | "cursor_ahead" | "replay_limit_exceeded" | "schema_version_mismatch" | "query_version_mismatch" | "event_log_epoch_mismatch" | "cursor_rejected" | "agent_not_found" | "agent_identity_changed" | "stream_recovery_failed" | "slow_consumer";
+            /** @constant */
+            type: "reset_required";
+        };
+        /** ConversationSummaryResponse */
+        ConversationSummaryResponse: {
+            active_turns: {
+                attention?: ({
+                    /** @constant */
+                    kind: "failed";
+                    /** @enum {string} */
+                    outcome: "completed" | "aborted" | "interrupted" | "baseline_over_budget" | "deferred_to_fallback" | "provider_failed_needs_recovery";
+                } | {
+                    /** @constant */
+                    kind: "interrupted";
+                } | {
+                    /** @constant */
+                    kind: "waiting";
+                }) | null;
+                brief_ids: string[];
+                /** Format: date-time */
+                completed_at?: string | null;
+                /**
+                 * @description True when the turn's conversation content was deleted. The summary then
+                 *      carries identity, timing, and execution outcome only; inputs and brief
+                 *      ids are empty and must not be rehydrated from any source.
+                 * @default false
+                 */
+                content_deleted: boolean;
+                detail_coverage: {
+                    /** @constant */
+                    kind: "complete";
+                } | {
+                    /** @constant */
+                    kind: "partial";
+                    /** @enum {string} */
+                    reason: "retention_gap" | "legacy_ownership" | "unknown_activity_type" | "missing_canonical_linkage" | "content_deleted";
+                } | {
+                    /** @constant */
+                    kind: "unavailable";
+                    /** @enum {string} */
+                    reason: "retention_gap" | "legacy_ownership" | "unknown_activity_type" | "missing_canonical_linkage" | "content_deleted";
+                } | {
+                    /** @constant */
+                    kind: "unknown";
+                };
+                /** Format: uint64 */
+                duration_ms?: number | null;
+                execution: {
+                    /** @constant */
+                    kind: "active";
+                } | {
+                    /** @constant */
+                    kind: "terminal";
+                    /** @enum {string} */
+                    outcome: "completed" | "aborted" | "interrupted" | "baseline_over_budget" | "deferred_to_fallback" | "provider_failed_needs_recovery";
+                };
+                inputs: {
+                    activity_key?: {
+                        activity_id: string;
+                        /** Format: uint64 */
+                        event_seq: number;
+                    } | null;
+                    /** @description Operator display name snapshotted in the canonical message origin. */
+                    actor_display_name?: string | null;
+                    /** @default false */
+                    interjected: boolean;
+                    message_id: string;
+                    /** @enum {string|null} */
+                    presentation_class?: "operator" | "task" | "external" | "timer" | "internal" | "system" | "operational" | null;
+                    preview: string;
+                    /** @description Runtime task evidence, independently projected from any assistant response. */
+                    task_result?: {
+                        preview: string;
+                        response_message_id?: string | null;
+                        /** @description True only when durable turn provenance identifies a runtime-only result. */
+                        runtime_only?: boolean | null;
+                        /** @enum {string} */
+                        status: "queued" | "running" | "cancelling" | "completed" | "failed" | "cancelled" | "interrupted";
+                        summary?: string | null;
+                        task_id: string;
+                    } | null;
+                }[];
+                /** @default false */
+                inputs_truncated: boolean;
+                key: {
+                    turn_id: string;
+                    /** Format: uint64 */
+                    turn_index: number;
+                };
+                /** @enum {string} */
+                presentation_class: "operator" | "task" | "external" | "timer" | "internal" | "system" | "operational";
+                result: {
+                    /** @constant */
+                    kind: "pending";
+                } | {
+                    /** @constant */
+                    kind: "available";
+                } | {
+                    /** @constant */
+                    kind: "none";
+                    reason: {
+                        /** @constant */
+                        kind: "reducer_only";
+                        reason: string;
+                    } | {
+                        /** @constant */
+                        kind: "aborted";
+                    } | {
+                        /** @constant */
+                        kind: "interrupted";
+                    } | {
+                        /** @constant */
+                        kind: "tool_only_wait";
+                    };
+                } | {
+                    /** @constant */
+                    kind: "unavailable";
+                    /** @enum {string} */
+                    reason: "missing_canonical_linkage" | "retention_gap" | "legacy_coverage";
+                    retryable: boolean;
+                } | {
+                    /** @constant */
+                    kind: "deleted";
+                };
+                /** Format: uint64 */
+                revision: number;
+                settled: boolean;
+                /** Format: date-time */
+                started_at: string;
+                turn_id: string;
+            }[];
+            coverage: {
+                first_turn_key?: {
+                    turn_id: string;
+                    /** Format: uint64 */
+                    turn_index: number;
+                } | null;
+                has_newer: boolean;
+                has_older: boolean;
+                last_turn_key?: {
+                    turn_id: string;
+                    /** Format: uint64 */
+                    turn_index: number;
+                } | null;
+                membership_upper_bound?: {
+                    turn_id: string;
+                    /** Format: uint64 */
+                    turn_index: number;
+                } | null;
+                reaches_latest: boolean;
+                reaches_oldest: boolean;
+            };
+            /** Format: uint64 */
+            event_head_seq: number;
+            event_log_epoch: string;
+            has_more: boolean;
+            next_after_cursor?: string | null;
+            next_before_cursor?: string | null;
+            /** Format: uint64 */
+            oldest_retained_seq: number;
+            pending_inputs: {
+                /** @description Operator display name snapshotted in the canonical message origin. */
+                actor_display_name?: string | null;
+                created_at: string;
+                message_id: string;
+                /** @enum {string} */
+                presentation_class: "operator" | "task" | "external" | "timer" | "internal" | "system" | "operational";
+                preview: string;
+                /** Format: uint64 */
+                revision: number;
+                /** @enum {string} */
+                state: "queued" | "assigning";
+                /** @description Runtime task evidence, independently projected from any assistant response. */
+                task_result?: {
+                    preview: string;
+                    response_message_id?: string | null;
+                    /** @description True only when durable turn provenance identifies a runtime-only result. */
+                    runtime_only?: boolean | null;
+                    /** @enum {string} */
+                    status: "queued" | "running" | "cancelling" | "completed" | "failed" | "cancelled" | "interrupted";
+                    summary?: string | null;
+                    task_id: string;
+                } | null;
+            }[];
+            /** Format: uint32 */
+            query_version: number;
+            runtime_id: string;
+            /** Format: uint32 */
+            schema_version: number;
+            snapshot_cursor: string;
+            /** Format: uint64 */
+            snapshot_through_seq: number;
+            turns: {
+                attention?: ({
+                    /** @constant */
+                    kind: "failed";
+                    /** @enum {string} */
+                    outcome: "completed" | "aborted" | "interrupted" | "baseline_over_budget" | "deferred_to_fallback" | "provider_failed_needs_recovery";
+                } | {
+                    /** @constant */
+                    kind: "interrupted";
+                } | {
+                    /** @constant */
+                    kind: "waiting";
+                }) | null;
+                brief_ids: string[];
+                /** Format: date-time */
+                completed_at?: string | null;
+                /**
+                 * @description True when the turn's conversation content was deleted. The summary then
+                 *      carries identity, timing, and execution outcome only; inputs and brief
+                 *      ids are empty and must not be rehydrated from any source.
+                 * @default false
+                 */
+                content_deleted: boolean;
+                detail_coverage: {
+                    /** @constant */
+                    kind: "complete";
+                } | {
+                    /** @constant */
+                    kind: "partial";
+                    /** @enum {string} */
+                    reason: "retention_gap" | "legacy_ownership" | "unknown_activity_type" | "missing_canonical_linkage" | "content_deleted";
+                } | {
+                    /** @constant */
+                    kind: "unavailable";
+                    /** @enum {string} */
+                    reason: "retention_gap" | "legacy_ownership" | "unknown_activity_type" | "missing_canonical_linkage" | "content_deleted";
+                } | {
+                    /** @constant */
+                    kind: "unknown";
+                };
+                /** Format: uint64 */
+                duration_ms?: number | null;
+                execution: {
+                    /** @constant */
+                    kind: "active";
+                } | {
+                    /** @constant */
+                    kind: "terminal";
+                    /** @enum {string} */
+                    outcome: "completed" | "aborted" | "interrupted" | "baseline_over_budget" | "deferred_to_fallback" | "provider_failed_needs_recovery";
+                };
+                inputs: {
+                    activity_key?: {
+                        activity_id: string;
+                        /** Format: uint64 */
+                        event_seq: number;
+                    } | null;
+                    /** @description Operator display name snapshotted in the canonical message origin. */
+                    actor_display_name?: string | null;
+                    /** @default false */
+                    interjected: boolean;
+                    message_id: string;
+                    /** @enum {string|null} */
+                    presentation_class?: "operator" | "task" | "external" | "timer" | "internal" | "system" | "operational" | null;
+                    preview: string;
+                    /** @description Runtime task evidence, independently projected from any assistant response. */
+                    task_result?: {
+                        preview: string;
+                        response_message_id?: string | null;
+                        /** @description True only when durable turn provenance identifies a runtime-only result. */
+                        runtime_only?: boolean | null;
+                        /** @enum {string} */
+                        status: "queued" | "running" | "cancelling" | "completed" | "failed" | "cancelled" | "interrupted";
+                        summary?: string | null;
+                        task_id: string;
+                    } | null;
+                }[];
+                /** @default false */
+                inputs_truncated: boolean;
+                key: {
+                    turn_id: string;
+                    /** Format: uint64 */
+                    turn_index: number;
+                };
+                /** @enum {string} */
+                presentation_class: "operator" | "task" | "external" | "timer" | "internal" | "system" | "operational";
+                result: {
+                    /** @constant */
+                    kind: "pending";
+                } | {
+                    /** @constant */
+                    kind: "available";
+                } | {
+                    /** @constant */
+                    kind: "none";
+                    reason: {
+                        /** @constant */
+                        kind: "reducer_only";
+                        reason: string;
+                    } | {
+                        /** @constant */
+                        kind: "aborted";
+                    } | {
+                        /** @constant */
+                        kind: "interrupted";
+                    } | {
+                        /** @constant */
+                        kind: "tool_only_wait";
+                    };
+                } | {
+                    /** @constant */
+                    kind: "unavailable";
+                    /** @enum {string} */
+                    reason: "missing_canonical_linkage" | "retention_gap" | "legacy_coverage";
+                    retryable: boolean;
+                } | {
+                    /** @constant */
+                    kind: "deleted";
+                };
+                /** Format: uint64 */
+                revision: number;
+                settled: boolean;
+                /** Format: date-time */
+                started_at: string;
+                turn_id: string;
+            }[];
+            visibility_scope_id: string;
+        };
+        /** CreateAgentRequest */
         CreateAgentRequest: {
-            [key: string]: unknown;
+            /** @description Initial harness model ID, valid only when the resolved driver is ACP. */
+            acp_model?: string | null;
+            /** @enum {string|null} */
+            authority_class?: "operator_instruction" | "runtime_instruction" | "integration_signal" | "external_evidence" | null;
+            /** @description Overrides the template's driver. Without either selection, the agent is native. */
+            execution_driver?: {
+                /** @description ACP harness profile name; falls back to the runtime default profile. */
+                harness_profile?: string | null;
+                /**
+                 * @description Which execution engine owns an agent's inner turn loop.
+                 *
+                 *      `native` keeps Holon's own provider turn. `acp` hands the inner loop to an
+                 *      external ACP harness process that the runtime supervises.
+                 * @default native
+                 * @enum {string}
+                 */
+                kind: "native" | "acp";
+                /** @description Role text delivered through the negotiated persona channel. */
+                role?: string | null;
+            } | null;
+            /**
+             * @description One-time hint for the language of the new agent's first default
+             *      bootstrap reply. It only shapes that single runtime-owned bootstrap
+             *      instruction: it never becomes an agent preference, and it does not
+             *      affect later turns, existing agents, or explicit initial messages.
+             * @default null
+             */
+            initial_response_language: string | null;
+            /** @default null */
+            name: string | null;
+            template?: string | null;
         };
         /** @description Baseline request DTO schema. Per-field schemas will be tightened as HTTP envelope and DTO contracts stabilize. */
         CreateCommandTaskRequest: {
             [key: string]: unknown;
+        };
+        /** CreateContentReportRequest */
+        CreateContentReportRequest: {
+            agent_id: string;
+            category: string;
+            /** @default null */
+            client_request_id: string | null;
+            /** @default null */
+            description: string | null;
+            message_id: string;
+            turn_id: string;
+        };
+        /** CreateContentReportResponse */
+        CreateContentReportResponse: {
+            created_at: string;
+            report_id: string;
+            status: string;
         };
         CreateJobRequest: {
             /** @enum {string} */
@@ -3686,15 +12128,127 @@ export interface components {
         CreateTimerRequest: {
             /** @enum {string|null} */
             authority_class?: "operator_instruction" | "runtime_instruction" | "integration_signal" | "external_evidence" | null;
+            calendar_expression?: string | null;
             /** Format: uint64 */
-            duration_ms: number;
+            duration_ms?: number | null;
+            /** @description Trigger message. Do not combine with the legacy `summary` field. */
+            instruction?: string | null;
             /** Format: uint64 */
             interval_ms?: number | null;
+            /** @description Legacy alias for `instruction`. */
             summary?: string | null;
+            timezone?: string | null;
+            /** @description Display-only title. */
+            title?: string | null;
         };
         /** @description Baseline request DTO schema. Per-field schemas will be tightened as HTTP envelope and DTO contracts stabilize. */
         CreateWorkItemRequest: {
             [key: string]: unknown;
+        };
+        /**
+         * CreateWorktreeRequest
+         * @description Worktree creation request aligned with the `CreateWorktreeArgs` contract.
+         */
+        CreateWorktreeRequest: {
+            /** @default true */
+            activate: boolean;
+            base_ref: string;
+            branch: string;
+            label?: string | null;
+            /**
+             * @description Existing-worktree policy aligned with `CreateWorktreeArgs.on_existing`.
+             * @enum {string|null}
+             */
+            on_existing?: "reuse" | "error" | null;
+            path?: string | null;
+            workspace_id: string;
+        };
+        /** CreateWorktreeResult */
+        CreateWorktreeResult: {
+            activated: boolean;
+            activation_error?: string | null;
+            base_ref_applied: boolean;
+            branch: string;
+            branch_ref: string;
+            branch_tip?: string | null;
+            candidates?: {
+                /** Format: date-time */
+                created_at: string;
+                execution_root_id: string;
+                filesystem_path: string;
+                /** Format: date-time */
+                removed_at?: string | null;
+                /** @enum {string} */
+                root_kind: "canonical_root" | "git_worktree_root";
+                workspace_id: string;
+                worktree?: {
+                    authorized_agent_ids?: string[];
+                    /**
+                     * @description Live availability observed during state inspection (`available`,
+                     *      `removed`, or `unavailable`). Persisted registrations leave this `None`.
+                     * @enum {string|null}
+                     */
+                    availability?: "available" | "removed" | "unavailable" | null;
+                    branch?: string | null;
+                    branch_ref?: string | null;
+                    /** @default false */
+                    detached: boolean;
+                    /**
+                     * @description Identity collected when registering both the checkout and its Git
+                     *      administrative state. A Git path or branch can be reused by a new checkout.
+                     */
+                    generation?: {
+                        /** Format: date-time */
+                        checkout_birth: string;
+                        /** Format: date-time */
+                        repository_birth: string;
+                        token: string;
+                    } | null;
+                    git_common_dir?: string | null;
+                    git_dir?: string | null;
+                    head_commit?: string | null;
+                    last_cleanup?: {
+                        changed_files?: string[];
+                        error?: string | null;
+                        /** Format: date-time */
+                        inspected_at: string;
+                        status: string;
+                    } | null;
+                    /** @enum {string} */
+                    provenance: "runtime_created" | "discovered";
+                    registered_by_agent_id?: string | null;
+                    /**
+                     * Format: uint64
+                     * @description Creating agent's identity generation captured at registration. Reclaim
+                     *      retains it with the registration provenance while validating the current
+                     *      Git identity and authorized owner before removal.
+                     */
+                    registered_by_incarnation?: number | null;
+                    /**
+                     * @description A generation token for historical cleanup, or a non-replayable
+                     *      `explicit:` operation ID (never proof of the original checkout).
+                     */
+                    removal_intent?: string | null;
+                    requested_base_ref?: string | null;
+                    resolved_base_commit?: string | null;
+                } | null;
+            }[];
+            conflict?: string | null;
+            created: boolean;
+            disposition: string;
+            execution_root_id?: string | null;
+            requested_base_ref: string;
+            resolved_base_commit: string;
+            reused: boolean;
+            summary_text?: string | null;
+            worktree_path?: string | null;
+        };
+        /** CurrentUserResponse */
+        CurrentUserResponse: {
+            auth_method: string;
+            display_name?: string | null;
+            ok: boolean;
+            user_id: string;
         };
         /** @description Rich cursor_not_found body for event pages and SSE. event_log_epoch, oldest_retained_seq, and event_head_seq must come from one committed read view so clients can distinguish a retained-prefix gap from an epoch change and select the correct reset path. */
         CursorNotFoundError: {
@@ -3718,15 +12272,194 @@ export interface components {
         /** DeleteAgentRequest */
         DeleteAgentRequest: {
             /** @default false */
-            cascade_private_children: boolean;
+            archive: boolean;
+            /**
+             * @description Also delete actively supervised, supervision-attached direct children.
+             *      Accepts legacy `cascade_private_children` as a serde alias.
+             * @default false
+             */
+            cascade_supervised_children: boolean;
+            /**
+             * @description Explicit confirmation required when executing `force` delete.
+             * @default false
+             */
+            confirm: boolean;
+            /**
+             * @description Optional preview-scope binding token returned by force `dry_run` preview;
+             *      rejects submission if descendants or pending impact widened since preview.
+             */
+            confirmation_token?: string | null;
+            /**
+             * @description When `force` is true, run a read-only preview with zero side effects
+             *      returning `ForceDeletePreviewResponse`.
+             * @default false
+             */
+            dry_run: boolean;
+            /**
+             * Format: uint64
+             * @description Present selects the shared safe cleanup admission (#4770, #5526) when
+             *      `force` is false, or pins the exact target incarnation for explicit
+             *      force delete (#5575) when `force` is true.
+             */
+            expected_incarnation?: number | null;
+            /**
+             * @description Explicitly request control-plane force delete for a currently
+             *      supervised private ephemeral child (#5575).
+             * @default false
+             */
+            force: boolean;
+            /**
+             * @description Force delete archives user deliverables by default; set true to opt out.
+             * @default false
+             */
+            no_archive: boolean;
+            /** @description Required explicit reason when executing `force` delete. */
+            reason?: string | null;
+        };
+        /** DeletionPolicyMigrationPreflightResponse */
+        DeletionPolicyMigrationPreflightResponse: {
+            ok: boolean;
+            /**
+             * @description Structured read-only preflight result for explicit deletion handoff policy
+             *      migration (`policy_version 1 -> 2`) on a paused pre-handoff Workspace job
+             *      (#5602). Performs zero writes, wakes, or runtime loads.
+             */
+            preflight: {
+                agent_id: string;
+                confirmation_token?: string | null;
+                /** Format: uint32 */
+                current_policy_version?: number | null;
+                deletion_id: string;
+                eligible: boolean;
+                handed_off: boolean;
+                /** @enum {string} */
+                identity_status: "active" | "deleting" | "deleted";
+                /** Format: uint64 */
+                incarnation: number;
+                /** @enum {string} */
+                job_phase: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize";
+                job_status: ("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "quarantined" | "abandoned";
+                message: string;
+                missing_evidence?: string[];
+                next_steps?: string[];
+                reason_code: string;
+                /** Format: uint32 */
+                target_policy_version: number;
+            };
+        };
+        /** Array_of_DeletionResource */
+        DeletionResources: {
+            agent_id?: string | null;
+            attempt_id?: string | null;
+            deletion_id: string;
+            /** @default false */
+            disposal_allowed: boolean;
+            evidence_basis?: string | null;
+            execution_root_id: string;
+            identity_blocker?: string | null;
+            /** @default false */
+            identity_completed: boolean;
+            identity_phase?: string | null;
+            identity_status?: string | null;
+            /** Format: uint64 */
+            incarnation: number;
+            next_step: string;
+            reason?: string | null;
+            retryable: boolean;
+            status: string;
+            updated_at: string;
+            /** Format: uint64 */
+            version: number;
+        }[];
+        /** DesktopCapabilities */
+        DesktopCapabilities: {
+            reveal_in_finder: boolean;
         };
         /** @description Baseline request DTO schema. Per-field schemas will be tightened as HTTP envelope and DTO contracts stabilize. */
         DetachWorkspaceRequest: {
             [key: string]: unknown;
         };
+        /** DeviceLoginCancelRequest */
+        DeviceLoginCancelRequest: {
+            device_code: string;
+        };
+        /** DeviceLoginCancelResponse */
+        DeviceLoginCancelResponse: {
+            cancelled: boolean;
+            ok: boolean;
+        };
+        /** @enum {string} */
+        DeviceLoginDecision: "approve" | "deny";
+        /** DeviceLoginDecisionRequest */
+        DeviceLoginDecisionRequest: {
+            confirmation_token: string;
+            decision: components["schemas"]["DeviceLoginDecision"];
+            user_code: string;
+        };
+        /** DeviceLoginDecisionResponse */
+        DeviceLoginDecisionResponse: {
+            ok: boolean;
+            status: string;
+        };
+        /** DeviceLoginLookupRequest */
+        DeviceLoginLookupRequest: {
+            user_code: string;
+        };
+        /** DeviceLoginLookupResponse */
+        DeviceLoginLookupResponse: {
+            client_label: string;
+            confirmation_token: string;
+            display_name?: string | null;
+            /** Format: date-time */
+            expires_at: string;
+            node_origin: string;
+            ok: boolean;
+            shared_permissions_summary: string;
+            user_id: string;
+        };
+        /** DeviceLoginPollRequest */
+        DeviceLoginPollRequest: {
+            device_code: string;
+        };
+        /** DeviceLoginStartRequest */
+        DeviceLoginStartRequest: {
+            /** @default null */
+            client_name: string | null;
+        };
+        /** DeviceLoginStartResponse */
+        DeviceLoginStartResponse: {
+            device_code: string;
+            /** Format: uint64 */
+            expires_in: number;
+            /** Format: uint64 */
+            interval: number;
+            user_code: string;
+            verification_uri: string;
+        };
         /** @description Baseline request DTO schema. Per-field schemas will be tightened as HTTP envelope and DTO contracts stabilize. */
         DisableSkillRequest: {
             [key: string]: unknown;
+        };
+        /** DiscardQueueMessageRequest */
+        DiscardQueueMessageRequest: {
+            /**
+             * @description Safety confirmation: must be true to discard operator-submitted input.
+             * @default false
+             */
+            confirm: boolean;
+            /** @description Required explicit reason recorded in the audit trail. */
+            reason: string;
+        };
+        /** DiscardQueueMessageResponse */
+        DiscardQueueMessageResponse: {
+            agent_id: string;
+            discarded_at: string;
+            /** @description False for idempotent retries that found the terminal marker. */
+            first_discard: boolean;
+            message_id: string;
+            reason: string;
+            /** @description `withdrawn` for operator input (body deleted), `dropped` otherwise. */
+            status: string;
         };
         /** @description Baseline request DTO schema. Per-field schemas will be tightened as HTTP envelope and DTO contracts stabilize. */
         EnableSkillRequest: {
@@ -3736,54 +12469,65 @@ export interface components {
         EnqueueRequest: {
             [key: string]: unknown;
         };
+        /** EnqueueResponse */
+        EnqueueResponse: {
+            agent_id: string;
+            disposition?: string | null;
+            message_id: string;
+            ok: boolean;
+        };
+        /** EnqueueResult */
+        EnqueueResult: {
+            enqueued: boolean;
+            follow_up_text: string;
+            /** @enum {string} */
+            priority: "interject" | "next" | "normal" | "background";
+            summary_text?: string | null;
+        };
+        /** HttpErrorEnvelope */
         ErrorResponse: {
-            after_seq?: number;
-            agent_id?: string;
-            code?: string;
+            code: string;
+            context?: {
+                [key: string]: string;
+            };
+            correlation?: components["schemas"]["RuntimeErrorContext"];
+            domain?: components["schemas"]["RuntimeErrorDomain"] | null;
             error: string;
-            event_seq?: number;
-            hint?: string;
-            /** @constant */
-            ok?: false;
-        } & {
-            [key: string]: unknown;
+            hint?: string | null;
+            ok: boolean;
+            retryable?: boolean | null;
         };
         /** EventsPageResponse */
         EventsPageResponse: {
+            /**
+             * Format: uint32
+             * @description Stream-level envelope contract version for every event in this page.
+             *      Per-event `contract_version` was removed; this is its single source.
+             */
+            contract_version: number;
             /** Format: uint64 */
             cursor_seq?: number | null;
             event_log_epoch: string;
             events: {
                 agent_id: string;
-                /** Format: uint32 */
-                contract_version: number;
                 event_log_epoch: string;
                 /** Format: uint64 */
                 event_seq: number;
                 id: string;
                 payload: unknown;
-                payload_schema: string;
+                /**
+                 * @description Registry payload schema. Present only on typed events; legacy audit
+                 *      events are schema-less and carry their data as-is. The envelope
+                 *      contract version is declared per stream, not per event.
+                 */
+                payload_schema?: string | null;
                 /** Format: uint32 */
-                payload_schema_version: number;
+                payload_schema_version?: number | null;
                 /**
                  * @description Additive classification derived from the runtime event registry.
                  *      Present only while `events.projection-effect.v1` is advertised.
                  */
                 projection_effect?: ("none" | "display_invalidation") | null;
-                provenance: {
-                    admission_context?: unknown;
-                    authority_class?: unknown;
-                    causation_id?: unknown;
-                    correlation_id?: unknown;
-                    delivery_surface?: unknown;
-                    message_id?: unknown;
-                    origin?: unknown;
-                    reply_route?: unknown;
-                    source?: unknown;
-                    task_id?: unknown;
-                    transport?: unknown;
-                    work_item_id?: unknown;
-                };
                 /** Format: date-time */
                 ts: string;
                 type: string;
@@ -3794,19 +12538,1164 @@ export interface components {
             limit: number;
             /** Format: uint64 */
             newest_seq?: number | null;
+            /**
+             * Format: uint64
+             * @description Exclusive ascending continuation after the last scanned candidate, if more remain.
+             */
+            next_after_seq?: number | null;
+            /**
+             * Format: uint64
+             * @description Exclusive descending continuation after the last scanned candidate, if more remain.
+             */
+            next_before_seq?: number | null;
             /** Format: uint64 */
             oldest_seq?: number | null;
             /** @enum {string} */
             order: "asc" | "desc";
         };
-        /** @description Baseline request DTO schema. Per-field schemas will be tightened as HTTP envelope and DTO contracts stabilize. */
+        ExistingGitWorktreeProjectionMetadata: {
+            worktree_root: string;
+        };
         ExitWorkspaceRequest: {
-            [key: string]: unknown;
+            authority_class?: string | null;
+            /**
+             * @description Operator-only. Resume control turns in verified AgentHome without resuming pending work for a lost project execution root.
+             * @default false
+             */
+            confirm_agent_home_recovery: boolean;
+        };
+        /** ExternalTriggerEnsureResponse */
+        ExternalTriggerEnsureResponse: {
+            agent_id: string;
+            created: boolean;
+            /** @enum {string} */
+            delivery_mode: "enqueue_message" | "wake_hint";
+            external_trigger_id: string;
+            ok: boolean;
+            /** @enum {string} */
+            status: "active" | "revoked";
+            trigger_url: string;
+        };
+        /** ExternalTriggerListResponse */
+        ExternalTriggerListResponse: {
+            callback_base_url_is_loopback: boolean;
+            items: {
+                /** Format: date-time */
+                created_at: string;
+                /** @enum {string} */
+                delivery_mode: "enqueue_message" | "wake_hint";
+                external_trigger_id: string;
+                /** Format: date-time */
+                revoked_at?: string | null;
+                /** @enum {string} */
+                status: "active" | "revoked";
+                token_fingerprint: string;
+            }[];
+            next_cursor?: string | null;
+        };
+        /** ExternalTriggerRevokeRequest */
+        ExternalTriggerRevokeRequest: {
+            external_trigger_id?: string | null;
+        };
+        /** ExternalTriggerRevokeResponse */
+        ExternalTriggerRevokeResponse: {
+            agent_id: string;
+            ok: boolean;
+            revoked?: {
+                /** Format: date-time */
+                created_at: string;
+                /** @enum {string} */
+                delivery_mode: "enqueue_message" | "wake_hint";
+                external_trigger_id: string;
+                /** Format: date-time */
+                revoked_at?: string | null;
+                /** @enum {string} */
+                status: "active" | "revoked";
+                token_fingerprint: string;
+            } | null;
+        };
+        /** ForceDeletePreviewResponse */
+        ForceDeletePreviewResponse: {
+            ok: boolean;
+            /**
+             * @description Read-only preview returned by `holon agent delete <id> --force --dry-run`
+             *      and `DELETE /api/control/agents/{agent_id}` with `force=true, dry_run=true` (#5575).
+             */
+            preview: {
+                agent_id: string;
+                archive: {
+                    archive_root: string;
+                    enabled: boolean;
+                    has_agent_home: boolean;
+                    has_user_deliverables: boolean;
+                    retry_hint: string;
+                };
+                confirmation_token?: string | null;
+                descendants: {
+                    /** @default [] */
+                    affected_descendants: {
+                        agent_id: string;
+                        /** Format: uint64 */
+                        incarnation: number;
+                    }[];
+                    /** @default [] */
+                    blocking_descendants: {
+                        agent_id: string;
+                        /** Format: uint64 */
+                        incarnation: number;
+                    }[];
+                    cascade_supervised_children: boolean;
+                    /** @default [] */
+                    direct_supervised_children: {
+                        agent_id: string;
+                        /** Format: uint64 */
+                        incarnation: number;
+                    }[];
+                    next_step?: string | null;
+                };
+                eligible: boolean;
+                /** @default [] */
+                execution_blockers: {
+                    agent_id: string;
+                    attempt_id?: string | null;
+                    /** Format: uint64 */
+                    incarnation: number;
+                    /** @description `live_execution`, `stale_projection`, or `unknown_execution`. */
+                    kind: string;
+                    message: string;
+                    /** @default [] */
+                    recovery_steps: string[];
+                    run_id?: string | null;
+                    task_id?: string | null;
+                    task_status?: string | null;
+                    turn_id?: string | null;
+                }[];
+                existing_job?: {
+                    /** @description Cleanup scope recorded when an operator abandoned the job. */
+                    abandon_cleanup?: {
+                        /** @description Phases that had already completed when the job stopped. */
+                        completed_phases: ("fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize")[];
+                        /**
+                         * @description True when the private-history purge proof is current and no residue
+                         *      was found at abandonment time.
+                         */
+                        private_history_cleared: boolean;
+                        /** @description True when deletion phases or private-history/lineage artifacts remain. */
+                        residual_artifacts: boolean;
+                        /**
+                         * Format: uint64
+                         * @description Number of canonical lineage child records still attached at
+                         *      abandonment time.
+                         */
+                        retained_lineage_children: number;
+                    } | null;
+                    agent_id: string;
+                    /** @description Explicit user-retained export, outside the deleted AgentHome. */
+                    archive_path?: string | null;
+                    /** Format: uint32 */
+                    attempts: number;
+                    /** @default false */
+                    cascade_supervised_children: boolean;
+                    /** @description Resource dispositions, independent of the identity's deletion status. */
+                    cleanup_deferred?: string[];
+                    /** Format: date-time */
+                    completed_at?: string | null;
+                    /** Format: date-time */
+                    created_at: string;
+                    deletion_id: string;
+                    execution_blockers?: {
+                        agent_id: string;
+                        attempt_id?: string | null;
+                        /** Format: uint64 */
+                        incarnation: number;
+                        /** @description `live_execution`, `stale_projection`, or `unknown_execution`. */
+                        kind: string;
+                        message: string;
+                        /** @default [] */
+                        recovery_steps: string[];
+                        run_id?: string | null;
+                        task_id?: string | null;
+                        task_status?: string | null;
+                        turn_id?: string | null;
+                    }[];
+                    /** Format: uint64 */
+                    expected_identity_revision: number;
+                    failure_kind?: ("terminal_invariant" | "retry_budget_exhausted") | null;
+                    /**
+                     * @description Durable content-free audit record for an explicit control-plane force delete
+                     *      (`agent_force_delete_requested`) (#5575). Retained independently of AgentHome
+                     *      removal and runtime-history GC, and queryable by `deletion_id`.
+                     */
+                    force_delete_audit?: {
+                        /** @default [] */
+                        cascade_descendants: {
+                            agent_id: string;
+                            /** Format: uint64 */
+                            incarnation: number;
+                        }[];
+                        cascade_supervised_children: boolean;
+                        /** @description Original command monitor leases that must prove exit before advancing Fence. */
+                        command_leases?: {
+                            [key: string]: string;
+                        };
+                        /** @description Trusted control-plane principal derived strictly from control admission. */
+                        control_principal: string;
+                        /**
+                         * @description Separately labeled declared caller provenance (`HOLON_CALLER_AGENT_ID` /
+                         *      `X-Holon-Caller-Agent-Id`), never used as an authorization credential.
+                         */
+                        declared_caller_agent_id?: string | null;
+                        deletion_id: string;
+                        /**
+                         * @description Content-free summary of work and resources covered by a force-delete request
+                         *      (#5575). Never copies full messages, prompts, or sensitive payloads.
+                         */
+                        disposition_summary: {
+                            /** Format: uint */
+                            active_waits: number;
+                            archive_enabled: boolean;
+                            archive_path?: string | null;
+                            /** @default [] */
+                            external_root_ids: string[];
+                            had_pending_wake_hint: boolean;
+                            /** Format: uint */
+                            open_work_items: number;
+                            /** Format: uint */
+                            pending_deliveries: number;
+                            /** Format: uint */
+                            pending_timer_wakes: number;
+                            /** Format: uint */
+                            pending_timers: number;
+                            /** Format: uint */
+                            queued_inputs: number;
+                            /** Format: uint */
+                            unfinished_inbound_tasks: number;
+                        };
+                        event_kind: string;
+                        /** Format: date-time */
+                        original_sleeping_until?: string | null;
+                        reason: string;
+                        /** Format: date-time */
+                        requested_at: string;
+                        target_agent_id: string;
+                        /** Format: uint64 */
+                        target_incarnation: number;
+                    } | null;
+                    last_error?: string | null;
+                    /** @default delete */
+                    mode: ("delete" | "cleanup_repair") | "parent_cleanup";
+                    /** Format: date-time */
+                    next_attempt_at?: string | null;
+                    /** @enum {string} */
+                    phase: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize";
+                    /**
+                     * @description Durable receipt for explicitly migrating a paused pre-handoff Workspace
+                     *      deletion job from an identifiable handoff policy version (v1) to v2 (#5602).
+                     *      Bound strictly to the original job, incarnation, policy versions, and live
+                     *      evidence digest from read-only preflight; never skips Workspace.
+                     */
+                    policy_migration?: {
+                        /** Format: date-time */
+                        consumed_at?: string | null;
+                        evidence_sha256: string;
+                        /** Format: uint32 */
+                        from_policy_version: number;
+                        /** Format: uint64 */
+                        incarnation: number;
+                        /** Format: date-time */
+                        invalidated_at?: string | null;
+                        /** Format: date-time */
+                        migrated_at: string;
+                        operator: string;
+                        reason: string;
+                        /** Format: date-time */
+                        stopped_at: string;
+                        /** Format: uint32 */
+                        to_policy_version: number;
+                    } | null;
+                    /**
+                     * @description Durable evidence recorded when `--force` reaches its logical terminal state
+                     *      while provable physical cleanup has not finished. A quarantined job keeps
+                     *      the blocker and a content-free follow-up action so operators can continue
+                     *      cleanup without re-creating the identity.
+                     */
+                    quarantine?: {
+                        /**
+                         * Format: uint32
+                         * @description Number of attempts made before quarantine.
+                         */
+                        attempts: number;
+                        /** @description Stable classification for the blocker, if known. */
+                        failure_kind?: ("terminal_invariant" | "retry_budget_exhausted") | null;
+                        /** @description Operator-facing command or action that can continue cleanup. */
+                        next_action: string;
+                        /**
+                         * @description Phase that was executing when cleanup was parked.
+                         * @enum {string}
+                         */
+                        phase: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize";
+                        /** Format: date-time */
+                        quarantined_at: string;
+                        /** @description Bounded explanation copied from the failed phase, never full payloads. */
+                        reason: string;
+                        required_input?: ("ownership_resolution" | "abandon_decision" | "retry_quarantined" | "repair_reconcile" | "manual_intervention" | "unclassified") | null;
+                        /**
+                         * @description Whether retained resources or workload records were observed. `None`
+                         *      means the quarantine path did not perform a residue inspection.
+                         */
+                        residue_retained?: boolean | null;
+                    } | null;
+                    requested_by: string;
+                    /** @description Explicit operator input required to continue a stopped job. */
+                    required_input?: ("ownership_resolution" | "abandon_decision" | "retry_quarantined" | "repair_reconcile" | "manual_intervention" | "unclassified") | null;
+                    /**
+                     * Format: date-time
+                     * @description When the residue scanner last verified the private-history purge for
+                     *      a Completed job (or the pipeline itself completed it under the current
+                     *      deletion flow). Completed jobs carrying this marker are skipped by the
+                     *      legacy residue scan; marker-less historical Completed jobs converge by
+                     *      getting the marker after one verification pass.
+                     */
+                    residue_verified_at?: string | null;
+                    status: ("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "quarantined" | "abandoned";
+                    /** Format: date-time */
+                    updated_at: string;
+                    /**
+                     * @description Content-free structured diagnostic attached when Workspace handoff stops on
+                     *      a deterministic registration or occupancy conflict (#5574). Never embeds raw
+                     *      `payload_json`.
+                     */
+                    workspace_conflict?: {
+                        conflict_type: string;
+                        execution_root_id?: string | null;
+                        next_step: string;
+                        payload_execution_root_id?: string | null;
+                    } | null;
+                    /**
+                     * @description Durable receipt for isolating one conflicting registration row as a retained
+                     *      resource without rewriting the ambiguous registration or touching Git/disk
+                     *      (#5574). Scoped strictly to this job, incarnation, root, and snapshot digest.
+                     */
+                    workspace_conflict_resolution?: {
+                        conflict_type: string;
+                        /** Format: date-time */
+                        consumed_at?: string | null;
+                        /** Format: date-time */
+                        decided_at: string;
+                        evidence_sha256: string;
+                        execution_root_id: string;
+                        /** Format: uint64 */
+                        incarnation: number;
+                        /** Format: date-time */
+                        invalidated_at?: string | null;
+                        /** Format: date-time */
+                        stopped_at: string;
+                    } | null;
+                    /**
+                     * @description Additional audited conflict-root retention receipts when multiple
+                     *      conflicting registrations are isolated sequentially on the same job
+                     *      (#5843). Single-root jobs keep this empty for wire compatibility.
+                     */
+                    workspace_conflict_resolutions?: {
+                        conflict_type: string;
+                        /** Format: date-time */
+                        consumed_at?: string | null;
+                        /** Format: date-time */
+                        decided_at: string;
+                        evidence_sha256: string;
+                        execution_root_id: string;
+                        /** Format: uint64 */
+                        incarnation: number;
+                        /** Format: date-time */
+                        invalidated_at?: string | null;
+                        /** Format: date-time */
+                        stopped_at: string;
+                    }[];
+                    /** @description Durable receipt, not authority to skip a root on any other job or stop. */
+                    workspace_resume?: {
+                        /** Format: date-time */
+                        consumed_at?: string | null;
+                        /** Format: date-time */
+                        decided_at: string;
+                        evidence_sha256: string;
+                        execution_root_id: string;
+                        /** Format: uint64 */
+                        incarnation: number;
+                        /** Format: date-time */
+                        invalidated_at?: string | null;
+                        /** Format: date-time */
+                        stopped_at: string;
+                    } | null;
+                    /**
+                     * @description Durable receipt for explicitly re-verifying a stopped Workspace occupancy
+                     *      conflict / legacy `released_at` false-positive on the original deletion job
+                     *      (#5597). Scoped strictly to this job, incarnation, stopped checkpoint, and
+                     *      live evidence digest; never skips phases or resets the general retry budget.
+                     */
+                    workspace_reverify?: {
+                        /** Format: date-time */
+                        consumed_at?: string | null;
+                        /** Format: date-time */
+                        decided_at: string;
+                        evidence_sha256: string;
+                        /** Format: uint64 */
+                        incarnation: number;
+                        /** Format: date-time */
+                        invalidated_at?: string | null;
+                        legacy_occupancy_ids: string[];
+                        /** Format: date-time */
+                        stopped_at: string;
+                    } | null;
+                } | null;
+                external_resources: {
+                    dirty_worktree_policy: string;
+                    /** @default [] */
+                    execution_root_ids: string[];
+                    query_path: string;
+                };
+                /** @enum {string} */
+                identity_status: "active" | "deleting" | "deleted";
+                /** Format: uint64 */
+                incarnation: number;
+                message: string;
+                /** @default [] */
+                next_steps: string[];
+                pending_work: {
+                    /** Format: uint */
+                    active_timers: number;
+                    /** Format: uint */
+                    active_waits: number;
+                    had_inbox_wake: boolean;
+                    had_pending_wake_hint: boolean;
+                    /** Format: uint */
+                    open_work_items: number;
+                    /** Format: uint */
+                    pending_deliveries: number;
+                    /** Format: uint */
+                    pending_timer_wakes: number;
+                    /** Format: uint */
+                    queued_inputs: number;
+                    sleep_expired: boolean;
+                    /** Format: date-time */
+                    sleeping_until?: string | null;
+                    /** Format: uint */
+                    unfinished_inbound_tasks: number;
+                };
+                reason_code: string;
+                verdict: string;
+            };
         };
         GenericJsonPayload: components["schemas"]["JsonValue"];
+        HandshakeAuth: {
+            mode: string;
+            required: boolean;
+        };
+        HandshakeLimits: {
+            /** Format: uint64 */
+            prompt_body_max_bytes: number;
+            /** Format: uint64 */
+            prompt_file_attachment_max_bytes: number;
+            /** Format: uint64 */
+            prompt_image_attachment_max_bytes: number;
+        };
+        HandshakeProtocol: {
+            name: string;
+            /** Format: uint32 */
+            version: number;
+        };
+        /** HandshakeResponse */
+        HandshakeResponse: {
+            auth: components["schemas"]["HandshakeAuth"];
+            capabilities: string[];
+            limits?: components["schemas"]["HandshakeLimits"] | null;
+            ok: boolean;
+            protocol: components["schemas"]["HandshakeProtocol"];
+            runtime: components["schemas"]["HandshakeRuntime"];
+        };
+        HandshakeRuntime: {
+            advertise_url?: string | null;
+            default_agent: string;
+            home_dir: string;
+            listen: string;
+            workspace_dir: string;
+        };
+        /** InboxAckRequest */
+        InboxAckRequest: {
+            entry_ids: string[];
+        } | {
+            read_next?: {
+                /**
+                 * Format: uint64
+                 * @description Exclusive cursor. Defaults to retained_floor_position when omitted on GET, or through_position when omitted in read_next; an explicit cursor below retained_floor_position returns 409 gap_detected.
+                 * @default null
+                 */
+                after_position: number | null;
+                /** @default null */
+                binding_id: string | null;
+                /** @default false */
+                group_by_key: boolean;
+                /** @default null */
+                group_key: string | null;
+                /** @default false */
+                include_acked: boolean;
+                /**
+                 * Format: uint64
+                 * @default null
+                 */
+                limit: number | null;
+            } | null;
+            /** Format: uint64 */
+            through_position: number;
+        };
+        /** InboxAckResponse */
+        InboxAckResponse: {
+            /** Format: uint */
+            acked_count: number;
+            agent_id: string;
+            ok: boolean;
+            page?: {
+                entries: {
+                    /** Format: uint64 */
+                    count: number;
+                    /** Format: uint64 */
+                    first_position: number;
+                    /** Format: uint64 */
+                    last_position: number;
+                    latest: {
+                        /** Format: date-time */
+                        acked_at?: string | null;
+                        /** Format: uint64 */
+                        binding_generation: number;
+                        binding_id: string;
+                        entity_key?: string | null;
+                        entry: {
+                            entry_id: string;
+                            /** Format: uint64 */
+                            position: number;
+                        };
+                        event_name: string;
+                        external_event_id?: string | null;
+                        group_key?: string | null;
+                        /** Format: date-time */
+                        occurred_at: string;
+                        operation_key?: string | null;
+                        owner_agent_id: string;
+                        /** Format: uint64 */
+                        payload_size: number;
+                        provenance: unknown;
+                        /** Format: date-time */
+                        received_at: string;
+                        source: string;
+                        subject?: string | null;
+                        summary: string;
+                        /** @enum {string} */
+                        wake_class: "immediate" | "windowed" | "record_only";
+                    };
+                }[];
+                has_more: boolean;
+                /** Format: uint64 */
+                last_position?: number | null;
+                /** Format: uint64 */
+                next_after_position: number;
+            } | null;
+        };
+        /** AgentStatus */
+        InboxAgentStatus: {
+            bindings: {
+                binding_id: string;
+                gap_detected: boolean;
+                /** Format: uint64 */
+                generation: number;
+                /** @enum {string} */
+                kind: "external_trigger" | "mcp_subscription" | "webhook";
+                last_error?: string | null;
+                /** @enum {string} */
+                status: "opening" | "active" | "paused" | "revoked" | "degraded";
+                /**
+                 * @default null
+                 * @enum {string|null}
+                 */
+                stop_reason: "retired_on_terminal" | "expired" | "authorization_revoked" | "revoked" | null;
+            }[];
+            /** Format: uint64 */
+            discharged_position: number;
+            /** Format: uint64 */
+            eligible_wake_position: number;
+            /** Format: uint64 */
+            head_position: number;
+            last_wake_error?: string | null;
+            /** Format: date-time */
+            next_wake_retry_at?: string | null;
+            /** Format: date-time */
+            oldest_unread_at?: string | null;
+            /**
+             * Format: uint64
+             * @description Highest position in the contiguous pruned prefix; zero if none.
+             */
+            retained_floor_position: number;
+            /** Format: uint64 */
+            unread_bytes: number;
+            /** Format: uint64 */
+            unread_count: number;
+            /** Format: uint64 */
+            wake_attempts: number;
+            /** Format: date-time */
+            wake_hold_until?: string | null;
+            /** Format: date-time */
+            wake_window_started_at?: string | null;
+        };
+        /** BusinessKeyPage */
+        InboxBusinessKeyPage: {
+            entries: {
+                /** Format: date-time */
+                acked_at?: string | null;
+                /** Format: uint64 */
+                binding_generation: number;
+                binding_id: string;
+                entity_key?: string | null;
+                entry: {
+                    entry_id: string;
+                    /** Format: uint64 */
+                    position: number;
+                };
+                event_name: string;
+                external_event_id?: string | null;
+                group_key?: string | null;
+                /** Format: date-time */
+                occurred_at: string;
+                operation_key?: string | null;
+                owner_agent_id: string;
+                /** Format: uint64 */
+                payload_size: number;
+                provenance: unknown;
+                /** Format: date-time */
+                received_at: string;
+                source: string;
+                subject?: string | null;
+                summary: string;
+                /** @enum {string} */
+                wake_class: "immediate" | "windowed" | "record_only";
+            }[];
+            has_more: boolean;
+            /** Format: uint64 */
+            next_after_position: number;
+            /**
+             * Format: uint64
+             * @description Earlier deliveries can have been pruned; a miss is not durable proof
+             *      that an event was never delivered or processed.
+             */
+            retained_floor_position: number;
+        };
+        /** ContextWindow */
+        InboxContextWindow: {
+            after: "more" | "natural_end" | "retention_truncated" | "uncertain";
+            /** Format: uint64 */
+            anchor_position: number;
+            before: "more" | "natural_end" | "retention_truncated" | "uncertain";
+            /** @description Entry metadata in ascending position order, including the anchor once. */
+            entries: {
+                /** Format: date-time */
+                acked_at?: string | null;
+                /** Format: uint64 */
+                binding_generation: number;
+                binding_id: string;
+                entity_key?: string | null;
+                entry: {
+                    entry_id: string;
+                    /** Format: uint64 */
+                    position: number;
+                };
+                event_name: string;
+                external_event_id?: string | null;
+                group_key?: string | null;
+                /** Format: date-time */
+                occurred_at: string;
+                operation_key?: string | null;
+                owner_agent_id: string;
+                /** Format: uint64 */
+                payload_size: number;
+                provenance: unknown;
+                /** Format: date-time */
+                received_at: string;
+                source: string;
+                subject?: string | null;
+                summary: string;
+                /** @enum {string} */
+                wake_class: "immediate" | "windowed" | "record_only";
+            }[];
+            /**
+             * Format: uint64
+             * @description Highest position pruned for this owner, or zero. Applies even when `before` is `more`.
+             */
+            retained_floor_position: number;
+            /** @enum {string} */
+            scope: "same_conversation" | "anchor_only_no_reliable_key";
+        };
+        /** InboxEntryDetail */
+        InboxEntryDetail: {
+            metadata: {
+                /** Format: date-time */
+                acked_at?: string | null;
+                /** Format: uint64 */
+                binding_generation: number;
+                binding_id: string;
+                entity_key?: string | null;
+                entry: {
+                    entry_id: string;
+                    /** Format: uint64 */
+                    position: number;
+                };
+                event_name: string;
+                external_event_id?: string | null;
+                group_key?: string | null;
+                /** Format: date-time */
+                occurred_at: string;
+                operation_key?: string | null;
+                owner_agent_id: string;
+                /** Format: uint64 */
+                payload_size: number;
+                provenance: unknown;
+                /** Format: date-time */
+                received_at: string;
+                source: string;
+                subject?: string | null;
+                summary: string;
+                /** @enum {string} */
+                wake_class: "immediate" | "windowed" | "record_only";
+            };
+            payload?: ({
+                content_type: string;
+                payload_sha256: string;
+                /** Format: uint64 */
+                payload_size: number;
+            } & ({
+                payload_json: unknown;
+            } | {
+                payload_text: string;
+            } | {
+                payload_base64: string;
+            })) | null;
+        };
+        /** InboxMcpSubscriptionAddResponse */
+        InboxMcpSubscriptionAddResponse: {
+            agent_id: string;
+            binding_id: string;
+            connector_id: string;
+            created: boolean;
+            delivery_mode: string;
+            event_name: string;
+            /** Format: uint64 */
+            generation: number;
+            ok: boolean;
+            /** Format: uint64 */
+            start_position: number;
+            /** @enum {string} */
+            status: "opening" | "active" | "paused" | "revoked" | "degraded";
+        };
+        /** InboxMcpSubscriptionDiagnosticListResponse */
+        InboxMcpSubscriptionDiagnosticListResponse: {
+            agent_id: string;
+            items: {
+                binding_id: string;
+                diagnosis: {
+                    /** @enum {string} */
+                    automatic_recovery: "not_needed" | "possible" | "not_possible" | "unknown";
+                    next_step: string;
+                    /** @enum {string} */
+                    reason_code: "healthy" | "cursor_expired" | "opening" | "retired_on_terminal" | "expired" | "authorization_revoked" | "revoked" | "invalid_configuration" | "missing_reference" | "credentials_unavailable" | "temporary_network_failure" | "upstream_conflict" | "unknown";
+                    rebuild_guidance?: string | null;
+                };
+                gap_detected: boolean;
+                /** Format: uint64 */
+                generation: number;
+                has_checkpoint: boolean;
+                /** @enum {string} */
+                status: "opening" | "active" | "paused" | "revoked" | "degraded";
+                /** @enum {string|null} */
+                stop_reason?: "retired_on_terminal" | "expired" | "authorization_revoked" | "revoked" | null;
+            }[];
+            ok: boolean;
+        };
+        /** InboxMcpSubscriptionDiagnosticStatusResponse */
+        InboxMcpSubscriptionDiagnosticStatusResponse: {
+            ok: boolean;
+            subscription: {
+                binding_id: string;
+                diagnosis: {
+                    /** @enum {string} */
+                    automatic_recovery: "not_needed" | "possible" | "not_possible" | "unknown";
+                    next_step: string;
+                    /** @enum {string} */
+                    reason_code: "healthy" | "cursor_expired" | "opening" | "retired_on_terminal" | "expired" | "authorization_revoked" | "revoked" | "invalid_configuration" | "missing_reference" | "credentials_unavailable" | "temporary_network_failure" | "upstream_conflict" | "unknown";
+                    rebuild_guidance?: string | null;
+                };
+                gap_detected: boolean;
+                /** Format: uint64 */
+                generation: number;
+                has_checkpoint: boolean;
+                /** @enum {string} */
+                status: "opening" | "active" | "paused" | "revoked" | "degraded";
+                /** @enum {string|null} */
+                stop_reason?: "retired_on_terminal" | "expired" | "authorization_revoked" | "revoked" | null;
+            };
+        };
+        /** InboxMcpSubscriptionListResponse */
+        InboxMcpSubscriptionListResponse: {
+            agent_id: string;
+            items: {
+                arguments: {
+                    [key: string]: unknown;
+                };
+                binding_id: string;
+                connector_id: string;
+                /** Format: date-time */
+                created_at: string;
+                delivery_mode: string;
+                event_name: string;
+                /** Format: date-time */
+                expires_at?: string | null;
+                /** @description Independent exact filters on the normalized metadata of one binding. */
+                filters?: {
+                    receive?: {
+                        exclude?: {
+                            event_name?: string[] | null;
+                            group_key?: string[] | null;
+                        } | null;
+                        include?: {
+                            event_name?: string[] | null;
+                            group_key?: string[] | null;
+                        } | null;
+                    } | null;
+                    wake?: {
+                        exclude?: {
+                            event_name?: string[] | null;
+                            group_key?: string[] | null;
+                        } | null;
+                        include?: {
+                            event_name?: string[] | null;
+                            group_key?: string[] | null;
+                        } | null;
+                    } | null;
+                } | null;
+                gap_detected: boolean;
+                /** Format: uint64 */
+                generation: number;
+                last_error?: string | null;
+                /** Format: uint64 */
+                max_hold_ms: number;
+                /** @enum {string} */
+                notify_policy: "coalesced" | "quiet";
+                owner_agent_id: string;
+                /** Format: uint64 */
+                quiet_window_ms: number;
+                remote_checkpoint?: string | null;
+                retire_on_terminal: boolean;
+                /** @enum {string} */
+                status: "opening" | "active" | "paused" | "revoked" | "degraded";
+                /** @enum {string|null} */
+                stop_reason?: "retired_on_terminal" | "expired" | "authorization_revoked" | "revoked" | null;
+                /** Format: date-time */
+                updated_at: string;
+            }[];
+            ok: boolean;
+        };
+        /** InboxMcpSubscriptionRemoveResponse */
+        InboxMcpSubscriptionRemoveResponse: {
+            binding_id: string;
+            /** Format: uint64 */
+            generation: number;
+            ok: boolean;
+            owner_agent_id: string;
+            /** @enum {string} */
+            status: "opening" | "active" | "paused" | "revoked" | "degraded";
+            /** @enum {string|null} */
+            stop_reason?: "retired_on_terminal" | "expired" | "authorization_revoked" | "revoked" | null;
+        };
+        /** InboxMcpSubscriptionStatusResponse */
+        InboxMcpSubscriptionStatusResponse: {
+            ok: boolean;
+            subscription: {
+                arguments: {
+                    [key: string]: unknown;
+                };
+                binding_id: string;
+                connector_id: string;
+                /** Format: date-time */
+                created_at: string;
+                delivery_mode: string;
+                event_name: string;
+                /** Format: date-time */
+                expires_at?: string | null;
+                /** @description Independent exact filters on the normalized metadata of one binding. */
+                filters?: {
+                    receive?: {
+                        exclude?: {
+                            event_name?: string[] | null;
+                            group_key?: string[] | null;
+                        } | null;
+                        include?: {
+                            event_name?: string[] | null;
+                            group_key?: string[] | null;
+                        } | null;
+                    } | null;
+                    wake?: {
+                        exclude?: {
+                            event_name?: string[] | null;
+                            group_key?: string[] | null;
+                        } | null;
+                        include?: {
+                            event_name?: string[] | null;
+                            group_key?: string[] | null;
+                        } | null;
+                    } | null;
+                } | null;
+                gap_detected: boolean;
+                /** Format: uint64 */
+                generation: number;
+                last_error?: string | null;
+                /** Format: uint64 */
+                max_hold_ms: number;
+                /** @enum {string} */
+                notify_policy: "coalesced" | "quiet";
+                owner_agent_id: string;
+                /** Format: uint64 */
+                quiet_window_ms: number;
+                remote_checkpoint?: string | null;
+                retire_on_terminal: boolean;
+                /** @enum {string} */
+                status: "opening" | "active" | "paused" | "revoked" | "degraded";
+                /** @enum {string|null} */
+                stop_reason?: "retired_on_terminal" | "expired" | "authorization_revoked" | "revoked" | null;
+                /** Format: date-time */
+                updated_at: string;
+            };
+        };
+        /** InboxNotificationList */
+        InboxNotificationList: {
+            items: {
+                /** Format: date-time */
+                created_at: string;
+                id: string;
+                /** @enum {string} */
+                kind: "operator_first_brief" | "work_item_completed" | "operator_input_required";
+                summary?: string | null;
+                target: {
+                    agent_id: string;
+                    work_item_id?: string | null;
+                };
+                title?: string | null;
+            }[];
+        };
+        /** ReadPage */
+        InboxReadPage: {
+            entries: {
+                /** Format: uint64 */
+                count: number;
+                /** Format: uint64 */
+                first_position: number;
+                /** Format: uint64 */
+                last_position: number;
+                latest: {
+                    /** Format: date-time */
+                    acked_at?: string | null;
+                    /** Format: uint64 */
+                    binding_generation: number;
+                    binding_id: string;
+                    entity_key?: string | null;
+                    entry: {
+                        entry_id: string;
+                        /** Format: uint64 */
+                        position: number;
+                    };
+                    event_name: string;
+                    external_event_id?: string | null;
+                    group_key?: string | null;
+                    /** Format: date-time */
+                    occurred_at: string;
+                    operation_key?: string | null;
+                    owner_agent_id: string;
+                    /** Format: uint64 */
+                    payload_size: number;
+                    provenance: unknown;
+                    /** Format: date-time */
+                    received_at: string;
+                    source: string;
+                    subject?: string | null;
+                    summary: string;
+                    /** @enum {string} */
+                    wake_class: "immediate" | "windowed" | "record_only";
+                };
+            }[];
+            has_more: boolean;
+            /** Format: uint64 */
+            last_position?: number | null;
+            /** Format: uint64 */
+            next_after_position: number;
+        };
+        /** InboxWebhookEnsureRequest */
+        InboxWebhookEnsureRequest: {
+            /**
+             * @description Independent exact filters on the normalized metadata of one binding.
+             * @default null
+             */
+            filters: {
+                receive?: {
+                    exclude?: {
+                        event_name?: string[] | null;
+                        group_key?: string[] | null;
+                    } | null;
+                    include?: {
+                        event_name?: string[] | null;
+                        group_key?: string[] | null;
+                    } | null;
+                } | null;
+                wake?: {
+                    exclude?: {
+                        event_name?: string[] | null;
+                        group_key?: string[] | null;
+                    } | null;
+                    include?: {
+                        event_name?: string[] | null;
+                        group_key?: string[] | null;
+                    } | null;
+                } | null;
+            } | null;
+            /**
+             * Format: uint64
+             * @default null
+             */
+            max_hold_ms: number | null;
+            /** @default null */
+            name: string | null;
+            /**
+             * @default null
+             * @enum {string|null}
+             */
+            policy: "coalesced" | "quiet" | null;
+            /**
+             * Format: uint64
+             * @default null
+             */
+            quiet_window_ms: number | null;
+        };
+        /** InboxWebhookEnsureResponse */
+        InboxWebhookEnsureResponse: {
+            agent_id: string;
+            binding_id: string;
+            /** Format: uint64 */
+            generation: number;
+            ok: boolean;
+            rotated: boolean;
+            /** @enum {string} */
+            status: "opening" | "active" | "paused" | "revoked" | "degraded";
+            token_fingerprint: string;
+            webhook_name: string;
+            webhook_url: string;
+        };
+        /** InboxWebhookListResponse */
+        InboxWebhookListResponse: {
+            agent_id: string;
+            callback_base_url_is_loopback: boolean;
+            items: {
+                binding_id: string;
+                callback_base_url_is_loopback: boolean;
+                /** Format: date-time */
+                created_at?: string | null;
+                /** @description Independent exact filters on the normalized metadata of one binding. */
+                filters?: {
+                    receive?: {
+                        exclude?: {
+                            event_name?: string[] | null;
+                            group_key?: string[] | null;
+                        } | null;
+                        include?: {
+                            event_name?: string[] | null;
+                            group_key?: string[] | null;
+                        } | null;
+                    } | null;
+                    wake?: {
+                        exclude?: {
+                            event_name?: string[] | null;
+                            group_key?: string[] | null;
+                        } | null;
+                        include?: {
+                            event_name?: string[] | null;
+                            group_key?: string[] | null;
+                        } | null;
+                    } | null;
+                } | null;
+                gap_detected: boolean;
+                /** Format: uint64 */
+                generation: number;
+                last_error?: string | null;
+                /** Format: uint64 */
+                max_hold_ms: number;
+                /** @enum {string} */
+                notify_policy: "coalesced" | "quiet";
+                /** Format: uint64 */
+                quiet_window_ms: number;
+                /** @enum {string} */
+                status: "opening" | "active" | "paused" | "revoked" | "degraded";
+                token_fingerprint: string;
+                /** Format: date-time */
+                updated_at?: string | null;
+                webhook_name: string;
+            }[];
+            ok: boolean;
+        };
+        /** InboxWebhookRevokeRequest */
+        InboxWebhookRevokeRequest: {
+            /** @default null */
+            name: string | null;
+        };
+        /** InboxWebhookRevokeResponse */
+        InboxWebhookRevokeResponse: {
+            agent_id: string;
+            binding_id: string;
+            /** Format: uint64 */
+            generation: number;
+            ok: boolean;
+            /** @enum {string} */
+            status: "opening" | "active" | "paused" | "revoked" | "degraded";
+            webhook_name: string;
+        };
+        /** InboxWebhookRotateRequest */
+        InboxWebhookRotateRequest: {
+            /** @default null */
+            name: string | null;
+        };
         /** @description Baseline request DTO schema. Per-field schemas will be tightened as HTTP envelope and DTO contracts stabilize. */
         IncomingOrigin: {
             [key: string]: unknown;
+        };
+        /** InjectQueueMessageRequest */
+        InjectQueueMessageRequest: {
+            /**
+             * @description Optional expected target turn. When provided and different from the
+             *      currently open turn, the request is rejected instead of retargeting.
+             */
+            expected_turn_id?: string | null;
+        };
+        /** InjectQueueMessageResponse */
+        InjectQueueMessageResponse: {
+            agent_id: string;
+            /** @description True when this call recorded the first request for the current turn. */
+            first_request: boolean;
+            message_id: string;
+            /** @enum {string} */
+            state: "requested" | "received";
+            turn_id: string;
+        };
+        /**
+         * InputWithdrawal
+         * @description Successful withdrawal outcome. `first_withdrawal` is false for idempotent
+         *      retries that found the terminal marker.
+         */
+        InputWithdrawal: {
+            agent_id: string;
+            first_withdrawal: boolean;
+            message_id: string;
+            withdrawn_at: string;
         };
         /** @description Baseline request DTO schema. Per-field schemas will be tightened as HTTP envelope and DTO contracts stabilize. */
         InstallSkillRequest: {
@@ -3845,8 +13734,171 @@ export interface components {
         };
         /** @description Arbitrary JSON value. Used as a conservative baseline for routes whose DTO is not yet stabilized. */
         JsonValue: unknown;
+        ManagedWorktreeProjectionMetadata: {
+            original_branch: string;
+            original_cwd: string;
+            worktree_branch: string;
+            worktree_path: string;
+        };
+        /** MarkBriefReadRequest */
+        MarkBriefReadRequest: {
+            /** Format: uint64 */
+            read_through_event_seq: number;
+        };
+        MarkBriefReadResult: {
+            /** Format: int64 */
+            applied_read_through_event_seq: number;
+            state: components["schemas"]["BriefReadState"];
+        };
+        /** McpConnectorSessionKillRequest */
+        McpConnectorSessionKillRequest: {
+            session_key: string;
+        };
+        /** McpConnectorSessionKillResponse */
+        McpConnectorSessionKillResponse: {
+            /** Format: uint32 */
+            child_pid?: number | null;
+            connector_id: string;
+            killed: boolean;
+            ok: boolean;
+            session_key: string;
+        };
+        /** McpConnectorSessionListResponse */
+        McpConnectorSessionListResponse: {
+            agent_id?: string | null;
+            connector_id: string;
+            items: {
+                agent_id?: string | null;
+                /** Format: uint32 */
+                child_pid?: number | null;
+                connector_id: string;
+                exclusive_keys?: string[];
+                idle: boolean;
+                /** Format: uint64 */
+                idle_for_secs: number;
+                /** Format: uint64 */
+                idle_ttl_secs: number;
+                in_flight: boolean;
+                /** Format: date-time */
+                last_activity_at: string;
+                /** Format: uint64 */
+                reuse_count: number;
+                scope: string;
+                session_key: string;
+                transport: string;
+            }[];
+            ok: boolean;
+        };
+        /** McpConnectorSessionRestartResponse */
+        McpConnectorSessionRestartResponse: {
+            connector_id: string;
+            /** Format: uint */
+            evicted_pooled_sessions: number;
+            ok: boolean;
+            /** Format: uint */
+            restarted_subscription_workers: number;
+            /** Format: uint */
+            stopped_subscription_workers: number;
+        };
+        /** McpInstallationListResponse */
+        McpInstallationListResponse: {
+            agent_id: string;
+            items: {
+                /**
+                 * @description Whether access is granted directly, inherited via `"*"`, or both.
+                 * @enum {string|null}
+                 */
+                access_scope?: "direct" | "inherited" | "direct_and_inherited" | null;
+                connector_id: string;
+                granted_events: string[];
+                granted_tools: string[];
+                has_credential_profile: boolean;
+                /**
+                 * @description Effective projection source (`canonical` or `legacy_migrated`).
+                 * @enum {string|null}
+                 */
+                source?: "canonical" | "legacy_migrated" | null;
+                transport: string;
+            }[];
+            ok: boolean;
+        };
+        /** McpSubscriptionAddRequest */
+        McpSubscriptionAddRequest: {
+            /** @default {} */
+            arguments: {
+                [key: string]: unknown;
+            };
+            connector_id?: string | null;
+            /** @enum {string|null} */
+            delivery?: "auto" | "poll" | "stream" | null;
+            /** @default  */
+            event_name: string;
+            /** @description Independent exact filters on the normalized metadata of one binding. */
+            filters?: {
+                receive?: {
+                    exclude?: {
+                        event_name?: string[] | null;
+                        group_key?: string[] | null;
+                    } | null;
+                    include?: {
+                        event_name?: string[] | null;
+                        group_key?: string[] | null;
+                    } | null;
+                } | null;
+                wake?: {
+                    exclude?: {
+                        event_name?: string[] | null;
+                        group_key?: string[] | null;
+                    } | null;
+                    include?: {
+                        event_name?: string[] | null;
+                        group_key?: string[] | null;
+                    } | null;
+                } | null;
+            } | null;
+            /** Format: uint64 */
+            max_hold_ms?: number | null;
+            /** @enum {string|null} */
+            policy?: "coalesced" | "quiet" | null;
+            /** Format: uint64 */
+            quiet_window_ms?: number | null;
+            retire_on_terminal?: boolean | null;
+            /** Format: uint64 */
+            ttl_ms?: number | null;
+        };
+        /** McpToolCallRequest */
+        McpToolCallRequest: {
+            /** @default null */
+            arguments: unknown;
+            tool_name: string;
+        };
+        /** McpToolCallResponse */
+        McpToolCallResponse: {
+            agent_id: string;
+            connector_id: string;
+            content: unknown[];
+            is_error: boolean;
+            meta?: unknown;
+            ok: boolean;
+            structured_content?: unknown;
+            tool_name: string;
+        };
+        /** McpToolListResponse */
+        McpToolListResponse: {
+            agent_id: string;
+            connector_id: string;
+            ok: boolean;
+            tools: {
+                description?: string | null;
+                input_schema?: unknown;
+                name: string;
+                output_schema?: unknown;
+                title?: string | null;
+            }[];
+        };
         /** MemoryGetRequest */
         MemoryGetRequest: {
+            agent_id?: string | null;
             /** Format: uint */
             max_chars?: number | null;
             source_ref: string;
@@ -3903,6 +13955,22 @@ export interface components {
             /** @default false */
             write: boolean;
         };
+        /** NativeSessionResponse */
+        NativeSessionResponse: {
+            credential: string;
+            /** Format: date-time */
+            expires_at?: string | null;
+            ok: boolean;
+            user_id: string;
+        };
+        /** @enum {string} */
+        OperatorAttentionKind: "waiting_for_operator" | "blocked" | "cleanup_required" | "deletion_needs_attention";
+        OperatorAttentionProjection: {
+            kind: components["schemas"]["OperatorAttentionKind"];
+            reason: string;
+            /** Format: date-time */
+            since: string;
+        };
         /** @description Baseline request DTO schema. Per-field schemas will be tightened as HTTP envelope and DTO contracts stabilize. */
         OperatorIngressRequest: {
             [key: string]: unknown;
@@ -3910,6 +13978,16 @@ export interface components {
         /** @description Baseline request DTO schema. Per-field schemas will be tightened as HTTP envelope and DTO contracts stabilize. */
         OperatorTransportBindingRequest: {
             [key: string]: unknown;
+        };
+        /** PairingIssueResponse */
+        PairingIssueResponse: {
+            /** Format: date-time */
+            expires_at: string;
+            ticket: string;
+        };
+        /** PairingRedeemRequest */
+        PairingRedeemRequest: {
+            ticket: string;
         };
         /** PerformanceDiagnosticsSnapshot */
         PerformanceDiagnosticsSnapshot: {
@@ -3926,6 +14004,104 @@ export interface components {
                 total_ns: number;
             }[];
             captured_at: string;
+            /**
+             * @default {
+             *       "capability_unavailable": 0,
+             *       "cursor_failures": 0,
+             *       "legacy_unattributed_briefs": 0,
+             *       "limit_failures": 0,
+             *       "payload_failures": 0,
+             *       "queries": [],
+             *       "resets": {
+             *         "agent_not_found": 0,
+             *         "cursor_ahead": 0,
+             *         "event_log_epoch_mismatch": 0,
+             *         "query_version_mismatch": 0,
+             *         "replay_limit_exceeded": 0,
+             *         "retention_expired": 0,
+             *         "schema_version_mismatch": 0,
+             *         "slow_consumer": 0,
+             *         "stream_recovery_failed": 0,
+             *         "visibility_scope_mismatch": 0
+             *       },
+             *       "shadow_matches": 0,
+             *       "shadow_mismatches": 0,
+             *       "slow_consumers": 0,
+             *       "timeouts": 0
+             *     }
+             */
+            conversation: {
+                /** Format: uint64 */
+                capability_unavailable: number;
+                /** Format: uint64 */
+                cursor_failures: number;
+                /** Format: uint64 */
+                legacy_unattributed_briefs: number;
+                /** Format: uint64 */
+                limit_failures: number;
+                /** Format: uint64 */
+                payload_failures: number;
+                queries: {
+                    /** Format: double */
+                    avg_bytes?: number | null;
+                    /** Format: double */
+                    avg_ms: number;
+                    /** Format: uint64 */
+                    count: number;
+                    /** Format: uint64 */
+                    max_ms: number;
+                    name: string;
+                    /**
+                     * Format: uint64
+                     * @default 0
+                     */
+                    p50_ms: number;
+                    /**
+                     * Format: uint64
+                     * @default 0
+                     */
+                    p95_ms: number;
+                    /**
+                     * Format: uint64
+                     * @default 0
+                     */
+                    p99_ms: number;
+                    /** Format: uint64 */
+                    total_bytes?: number | null;
+                    /** Format: uint64 */
+                    total_ms: number;
+                }[];
+                resets: {
+                    /** Format: uint64 */
+                    agent_not_found: number;
+                    /** Format: uint64 */
+                    cursor_ahead: number;
+                    /** Format: uint64 */
+                    event_log_epoch_mismatch: number;
+                    /** Format: uint64 */
+                    query_version_mismatch: number;
+                    /** Format: uint64 */
+                    replay_limit_exceeded: number;
+                    /** Format: uint64 */
+                    retention_expired: number;
+                    /** Format: uint64 */
+                    schema_version_mismatch: number;
+                    /** Format: uint64 */
+                    slow_consumer: number;
+                    /** Format: uint64 */
+                    stream_recovery_failed: number;
+                    /** Format: uint64 */
+                    visibility_scope_mismatch: number;
+                };
+                /** Format: uint64 */
+                shadow_matches: number;
+                /** Format: uint64 */
+                shadow_mismatches: number;
+                /** Format: uint64 */
+                slow_consumers: number;
+                /** Format: uint64 */
+                timeouts: number;
+            };
             db: {
                 /** Format: double */
                 avg_bytes?: number | null;
@@ -3936,11 +14112,53 @@ export interface components {
                 /** Format: uint64 */
                 max_ms: number;
                 name: string;
+                /**
+                 * Format: uint64
+                 * @default 0
+                 */
+                p50_ms: number;
+                /**
+                 * Format: uint64
+                 * @default 0
+                 */
+                p95_ms: number;
+                /**
+                 * Format: uint64
+                 * @default 0
+                 */
+                p99_ms: number;
                 /** Format: uint64 */
                 total_bytes?: number | null;
                 /** Format: uint64 */
                 total_ms: number;
             }[];
+            /**
+             * @default {
+             *       "dropped_traces": 0,
+             *       "filtered_traces": 0,
+             *       "persisted_traces": 0,
+             *       "queue_depth": 0,
+             *       "queued_traces": 0,
+             *       "retention_deleted_traces": 0,
+             *       "writer_failures": 0
+             *     }
+             */
+            diagnostics_writer: {
+                /** Format: uint64 */
+                dropped_traces: number;
+                /** Format: uint64 */
+                filtered_traces: number;
+                /** Format: uint64 */
+                persisted_traces: number;
+                /** Format: uint64 */
+                queue_depth: number;
+                /** Format: uint64 */
+                queued_traces: number;
+                /** Format: uint64 */
+                retention_deleted_traces: number;
+                /** Format: uint64 */
+                writer_failures: number;
+            };
             http: {
                 /** Format: double */
                 avg_bytes?: number | null;
@@ -3951,11 +14169,92 @@ export interface components {
                 /** Format: uint64 */
                 max_ms: number;
                 name: string;
+                /**
+                 * Format: uint64
+                 * @default 0
+                 */
+                p50_ms: number;
+                /**
+                 * Format: uint64
+                 * @default 0
+                 */
+                p95_ms: number;
+                /**
+                 * Format: uint64
+                 * @default 0
+                 */
+                p99_ms: number;
                 /** Format: uint64 */
                 total_bytes?: number | null;
                 /** Format: uint64 */
                 total_ms: number;
             }[];
+            /**
+             * @default {
+             *       "foreground_queue_depth": 0,
+             *       "foreground_timeouts": 0,
+             *       "maintenance_queue_depth": 0,
+             *       "maintenance_timeouts": 0,
+             *       "max_foreground_queue_depth": 0,
+             *       "max_maintenance_queue_depth": 0,
+             *       "max_queue_depth": 0,
+             *       "operations": [],
+             *       "queue_depth": 0
+             *     }
+             */
+            memory_index_writer: {
+                /** Format: uint64 */
+                foreground_queue_depth: number;
+                /** Format: uint64 */
+                foreground_timeouts: number;
+                /** Format: uint64 */
+                maintenance_queue_depth: number;
+                /** Format: uint64 */
+                maintenance_timeouts: number;
+                /** Format: uint64 */
+                max_foreground_queue_depth: number;
+                /** Format: uint64 */
+                max_maintenance_queue_depth: number;
+                /** Format: uint64 */
+                max_queue_depth: number;
+                operations: {
+                    operation: string;
+                    queue_wait: {
+                        /** Format: double */
+                        avg_bytes?: number | null;
+                        /** Format: double */
+                        avg_ms: number;
+                        /** Format: uint64 */
+                        count: number;
+                        /** Format: uint64 */
+                        max_ms: number;
+                        name: string;
+                        /**
+                         * Format: uint64
+                         * @default 0
+                         */
+                        p50_ms: number;
+                        /**
+                         * Format: uint64
+                         * @default 0
+                         */
+                        p95_ms: number;
+                        /**
+                         * Format: uint64
+                         * @default 0
+                         */
+                        p99_ms: number;
+                        /** Format: uint64 */
+                        total_bytes?: number | null;
+                        /** Format: uint64 */
+                        total_ms: number;
+                    };
+                    /** Format: uint64 */
+                    timeouts: number;
+                }[];
+                /** Format: uint64 */
+                queue_depth: number;
+            };
             /** Format: uint64 */
             process_uptime_ms: number;
             projection_gate: {
@@ -3977,6 +14276,65 @@ export interface components {
                 max_active_permits: number;
                 /** Format: uint64 */
                 rejected: number;
+                /** Format: uint64 */
+                stale_expired: number;
+                /** Format: uint64 */
+                stale_served: number;
+            };
+            /**
+             * @default {
+             *       "assembly": {
+             *         "avg_ms": 0,
+             *         "count": 0,
+             *         "max_ms": 0,
+             *         "name": "",
+             *         "p50_ms": 0,
+             *         "p95_ms": 0,
+             *         "p99_ms": 0,
+             *         "total_ms": 0
+             *       },
+             *       "failures": 0,
+             *       "member_rows": 0
+             *     }
+             */
+            projection_snapshot: {
+                assembly: {
+                    /** Format: double */
+                    avg_bytes?: number | null;
+                    /** Format: double */
+                    avg_ms: number;
+                    /** Format: uint64 */
+                    count: number;
+                    /** Format: uint64 */
+                    max_ms: number;
+                    name: string;
+                    /**
+                     * Format: uint64
+                     * @default 0
+                     */
+                    p50_ms: number;
+                    /**
+                     * Format: uint64
+                     * @default 0
+                     */
+                    p95_ms: number;
+                    /**
+                     * Format: uint64
+                     * @default 0
+                     */
+                    p99_ms: number;
+                    /** Format: uint64 */
+                    total_bytes?: number | null;
+                    /** Format: uint64 */
+                    total_ms: number;
+                };
+                /** Format: uint64 */
+                failures: number;
+                /**
+                 * Format: uint64
+                 * @description Total members in successfully assembled snapshots.
+                 */
+                member_rows: number;
             };
             projections: {
                 /** Format: double */
@@ -3988,6 +14346,21 @@ export interface components {
                 /** Format: uint64 */
                 max_ms: number;
                 name: string;
+                /**
+                 * Format: uint64
+                 * @default 0
+                 */
+                p50_ms: number;
+                /**
+                 * Format: uint64
+                 * @default 0
+                 */
+                p95_ms: number;
+                /**
+                 * Format: uint64
+                 * @default 0
+                 */
+                p99_ms: number;
                 /** Format: uint64 */
                 total_bytes?: number | null;
                 /** Format: uint64 */
@@ -4003,11 +14376,267 @@ export interface components {
                 /** Format: uint64 */
                 max_ms: number;
                 name: string;
+                /**
+                 * Format: uint64
+                 * @default 0
+                 */
+                p50_ms: number;
+                /**
+                 * Format: uint64
+                 * @default 0
+                 */
+                p95_ms: number;
+                /**
+                 * Format: uint64
+                 * @default 0
+                 */
+                p99_ms: number;
                 /** Format: uint64 */
                 total_bytes?: number | null;
                 /** Format: uint64 */
                 total_ms: number;
             }[];
+            /**
+             * @description Process-lifetime reader-pool diagnostics for the `runtime_db` resource
+             *      scope, aggregated across every connected owner. Older snapshots omit
+             *      this field and deserialize as empty.
+             * @default []
+             */
+            reader_pools: {
+                /**
+                 * @description Fixed-bucket latency distribution.
+                 *
+                 *      `buckets` is cumulative: each entry counts observations at or below its
+                 *      upper bound, and the last entry is `+Inf`. Bounds are the shared fixed
+                 *      millisecond bounds, so they never depend on the workload.
+                 */
+                checkout_duration: {
+                    buckets: {
+                        /**
+                         * Format: uint64
+                         * @description Cumulative observation count at or below `upper_bound_ms`.
+                         */
+                        count: number;
+                        /**
+                         * Format: uint64
+                         * @description Inclusive upper bound in milliseconds; `None` denotes `+Inf`.
+                         */
+                        upper_bound_ms?: number | null;
+                    }[];
+                    /** Format: uint64 */
+                    count: number;
+                    /** Format: uint64 */
+                    max_ns: number;
+                    /** Format: uint64 */
+                    total_ns: number;
+                };
+                /** Format: uint64 */
+                checkouts_cancelled: number;
+                /** Format: uint64 */
+                checkouts_failed: number;
+                /** Format: uint64 */
+                checkouts_started: number;
+                /** Format: uint64 */
+                checkouts_succeeded: number;
+                /** Format: uint64 */
+                checkouts_timed_out: number;
+                /**
+                 * Format: uint64
+                 * @description Sum of live pools' configured capacities.
+                 */
+                configured_capacity: number;
+                /**
+                 * @description Fixed-bucket latency distribution.
+                 *
+                 *      `buckets` is cumulative: each entry counts observations at or below its
+                 *      upper bound, and the last entry is `+Inf`. Bounds are the shared fixed
+                 *      millisecond bounds, so they never depend on the workload.
+                 */
+                connect_duration: {
+                    buckets: {
+                        /**
+                         * Format: uint64
+                         * @description Cumulative observation count at or below `upper_bound_ms`.
+                         */
+                        count: number;
+                        /**
+                         * Format: uint64
+                         * @description Inclusive upper bound in milliseconds; `None` denotes `+Inf`.
+                         */
+                        upper_bound_ms?: number | null;
+                    }[];
+                    /** Format: uint64 */
+                    count: number;
+                    /** Format: uint64 */
+                    max_ns: number;
+                    /** Format: uint64 */
+                    total_ns: number;
+                };
+                /**
+                 * Format: uint64
+                 * @description Live configured connections (`ConnectionOpened` minus `ConnectionClosed`).
+                 */
+                connections: number;
+                /** Format: uint64 */
+                connections_closed: number;
+                /** Format: uint64 */
+                connections_opened: number;
+                /** Format: uint64 */
+                connects_failed: number;
+                /** Format: uint64 */
+                connects_started: number;
+                /** Format: uint64 */
+                connects_succeeded: number;
+                /**
+                 * Format: uint64
+                 * @description `connections` minus `in_use`, floored at zero.
+                 */
+                idle: number;
+                /**
+                 * Format: uint64
+                 * @description Live application lease holders (`LeaseStarted` minus `LeaseFinished`).
+                 */
+                in_use: number;
+                /**
+                 * Format: uint64
+                 * @description Live pool facades (`Created` minus `Dropped`).
+                 */
+                instances: number;
+                /** Format: uint64 */
+                instances_created: number;
+                /** Format: uint64 */
+                instances_dropped: number;
+                /**
+                 * @description Fixed-bucket latency distribution.
+                 *
+                 *      `buckets` is cumulative: each entry counts observations at or below its
+                 *      upper bound, and the last entry is `+Inf`. Bounds are the shared fixed
+                 *      millisecond bounds, so they never depend on the workload.
+                 */
+                lease_duration: {
+                    buckets: {
+                        /**
+                         * Format: uint64
+                         * @description Cumulative observation count at or below `upper_bound_ms`.
+                         */
+                        count: number;
+                        /**
+                         * Format: uint64
+                         * @description Inclusive upper bound in milliseconds; `None` denotes `+Inf`.
+                         */
+                        upper_bound_ms?: number | null;
+                    }[];
+                    /** Format: uint64 */
+                    count: number;
+                    /** Format: uint64 */
+                    max_ns: number;
+                    /** Format: uint64 */
+                    total_ns: number;
+                };
+                /** Format: uint64 */
+                leases_finished: number;
+                /** Format: uint64 */
+                leases_started: number;
+                /**
+                 * @description Fixed reader-pool role dimension.
+                 *
+                 *      Roles are the only permitted role label values in exported metrics;
+                 *      runtime code must not invent additional roles or free-form owner labels.
+                 * @enum {string}
+                 */
+                role: "ordinary" | "preparation";
+                /**
+                 * Format: uint64
+                 * @description Checkouts that started and have not finished yet. Execution time is not
+                 *      part of checkout waiting.
+                 */
+                waiting: number;
+            }[];
+            /**
+             * @default {
+             *       "assembly": {
+             *         "avg_ms": 0,
+             *         "count": 0,
+             *         "max_ms": 0,
+             *         "name": "",
+             *         "p50_ms": 0,
+             *         "p95_ms": 0,
+             *         "p99_ms": 0,
+             *         "total_ms": 0
+             *       },
+             *       "failures": 0,
+             *       "member_rows": 0
+             *     }
+             */
+            roster_snapshot: {
+                assembly: {
+                    /** Format: double */
+                    avg_bytes?: number | null;
+                    /** Format: double */
+                    avg_ms: number;
+                    /** Format: uint64 */
+                    count: number;
+                    /** Format: uint64 */
+                    max_ms: number;
+                    name: string;
+                    /**
+                     * Format: uint64
+                     * @default 0
+                     */
+                    p50_ms: number;
+                    /**
+                     * Format: uint64
+                     * @default 0
+                     */
+                    p95_ms: number;
+                    /**
+                     * Format: uint64
+                     * @default 0
+                     */
+                    p99_ms: number;
+                    /** Format: uint64 */
+                    total_bytes?: number | null;
+                    /** Format: uint64 */
+                    total_ms: number;
+                };
+                /** Format: uint64 */
+                failures: number;
+                /**
+                 * Format: uint64
+                 * @description Total members in successfully assembled snapshots.
+                 */
+                member_rows: number;
+            };
+            /**
+             * @default {
+             *       "busy": false,
+             *       "checkpointed_frames": 0,
+             *       "elapsed_ms": 0,
+             *       "last_pass_at": null,
+             *       "log_frames": 0,
+             *       "wal_bytes_after": 0,
+             *       "wal_bytes_before": 0
+             *     }
+             */
+            runtime_db_wal: {
+                busy: boolean;
+                /** Format: uint64 */
+                checkpointed_frames: number;
+                /** Format: uint64 */
+                elapsed_ms: number;
+                /**
+                 * @description RFC 3339 timestamp of the last maintenance checkpoint pass; `None`
+                 *      until the daemon completes its first round.
+                 * @default null
+                 */
+                last_pass_at: string | null;
+                /** Format: uint64 */
+                log_frames: number;
+                /** Format: uint64 */
+                wal_bytes_after: number;
+                /** Format: uint64 */
+                wal_bytes_before: number;
+            };
             scheduler: {
                 /** Format: double */
                 avg_bytes?: number | null;
@@ -4018,6 +14647,52 @@ export interface components {
                 /** Format: uint64 */
                 max_ms: number;
                 name: string;
+                /**
+                 * Format: uint64
+                 * @default 0
+                 */
+                p50_ms: number;
+                /**
+                 * Format: uint64
+                 * @default 0
+                 */
+                p95_ms: number;
+                /**
+                 * Format: uint64
+                 * @default 0
+                 */
+                p99_ms: number;
+                /** Format: uint64 */
+                total_bytes?: number | null;
+                /** Format: uint64 */
+                total_ms: number;
+            }[];
+            /** @default [] */
+            tools: {
+                /** Format: double */
+                avg_bytes?: number | null;
+                /** Format: double */
+                avg_ms: number;
+                /** Format: uint64 */
+                count: number;
+                /** Format: uint64 */
+                max_ms: number;
+                name: string;
+                /**
+                 * Format: uint64
+                 * @default 0
+                 */
+                p50_ms: number;
+                /**
+                 * Format: uint64
+                 * @default 0
+                 */
+                p95_ms: number;
+                /**
+                 * Format: uint64
+                 * @default 0
+                 */
+                p99_ms: number;
                 /** Format: uint64 */
                 total_bytes?: number | null;
                 /** Format: uint64 */
@@ -4033,6 +14708,21 @@ export interface components {
                 /** Format: uint64 */
                 max_ms: number;
                 name: string;
+                /**
+                 * Format: uint64
+                 * @default 0
+                 */
+                p50_ms: number;
+                /**
+                 * Format: uint64
+                 * @default 0
+                 */
+                p95_ms: number;
+                /**
+                 * Format: uint64
+                 * @default 0
+                 */
+                p99_ms: number;
                 /** Format: uint64 */
                 total_bytes?: number | null;
                 /** Format: uint64 */
@@ -4066,7 +14756,10 @@ export interface components {
         PickWorkItemResponse: {
             current_work_item: {
                 agent_id: string;
+                /** @description Descriptive note; never used as a scheduling gate. */
                 blocked_by?: string | null;
+                /** @description Historical wait-derived blocker metadata. New waits do not write it. */
+                blocked_by_wait_id?: string | null;
                 completion_intent?: {
                     /** Format: date-time */
                     created_at: string;
@@ -4088,6 +14781,14 @@ export interface components {
                 created_at: string;
                 id: string;
                 objective: string;
+                /**
+                 * Format: date-time
+                 * @description Stable entry timestamp of the current manual park (`blocked_by` set or
+                 *      `plan_status == NeedsInput`). Stamped on entering the park and cleared
+                 *      when leaving it, so attention `since` stays stable across unrelated
+                 *      objective/todo edits.
+                 */
+                parked_at?: string | null;
                 plan_artifact?: {
                     /** Format: uint64 */
                     bytes: number;
@@ -4107,7 +14808,10 @@ export interface components {
                 } | null;
                 /** @enum {string} */
                 plan_status: "draft" | "ready" | "needs_input";
-                /** Format: date-time */
+                /**
+                 * Format: date-time
+                 * @description Historical blocker recheck deadline; no longer scheduled.
+                 */
                 recheck_at?: string | null;
                 /** Format: date-time */
                 recheck_consumed_at?: string | null;
@@ -4149,7 +14853,10 @@ export interface components {
             current_work_item_id: string;
             previous_work_item?: {
                 agent_id: string;
+                /** @description Descriptive note; never used as a scheduling gate. */
                 blocked_by?: string | null;
+                /** @description Historical wait-derived blocker metadata. New waits do not write it. */
+                blocked_by_wait_id?: string | null;
                 completion_intent?: {
                     /** Format: date-time */
                     created_at: string;
@@ -4171,6 +14878,14 @@ export interface components {
                 created_at: string;
                 id: string;
                 objective: string;
+                /**
+                 * Format: date-time
+                 * @description Stable entry timestamp of the current manual park (`blocked_by` set or
+                 *      `plan_status == NeedsInput`). Stamped on entering the park and cleared
+                 *      when leaving it, so attention `since` stays stable across unrelated
+                 *      objective/todo edits.
+                 */
+                parked_at?: string | null;
                 plan_artifact?: {
                     /** Format: uint64 */
                     bytes: number;
@@ -4190,7 +14905,10 @@ export interface components {
                 } | null;
                 /** @enum {string} */
                 plan_status: "draft" | "ready" | "needs_input";
-                /** Format: date-time */
+                /**
+                 * Format: date-time
+                 * @description Historical blocker recheck deadline; no longer scheduled.
+                 */
                 recheck_at?: string | null;
                 /** Format: date-time */
                 recheck_consumed_at?: string | null;
@@ -4248,17 +14966,905 @@ export interface components {
                 }[];
             };
         };
+        /** @enum {string} */
+        Priority: "interject" | "next" | "normal" | "background";
         /**
-         * @description Additive top-level StreamEventEnvelope classification shared by event pages and SSE. The runtime event registry is the source of truth; legacy or otherwise unclassified events default conservatively to display_invalidation. Emitted only while events.projection-effect.v1 is advertised; introducing the field increments the envelope contract version.
+         * @description Additive top-level StreamEventEnvelope classification shared by event pages and SSE. The runtime event registry is the source of truth; recognizable legacy events classify conservatively as display_invalidation. Every delivered envelope carries the field while events.projection-effect.v1 is advertised; events the daemon cannot safely classify are never delivered (422 unsafe_event_gap blocks only the owning Agent; see #5808).
          * @enum {string}
          */
         ProjectionEffect: "none" | "display_invalidation";
+        /** PromoteAgentRequest */
+        PromoteAgentRequest: {
+            /**
+             * Format: uint64
+             * @description Optional target incarnation bound at resolution; mismatches are rejected.
+             */
+            expected_incarnation?: number | null;
+            /** @description Optional supervision edge ID bound at resolution; mismatches are rejected. */
+            expected_supervision_id?: string | null;
+            /**
+             * @description Optional new display name: after trimming, 1–64 Unicode scalar values and no control characters.
+             *      Omit to retain the current display name.
+             */
+            name?: string | null;
+        };
+        /** PromoteAgentResponse */
+        PromoteAgentResponse: {
+            already_promoted: boolean;
+            /** Format: date-time */
+            closed_at: string;
+            detail: {
+                bootstrap?: {
+                    initial_message: {
+                        /**
+                         * Format: uint32
+                         * @default 0
+                         */
+                        attempts: number;
+                        last_error?: string | null;
+                        /** @enum {string} */
+                        status: "pending" | "succeeded" | "failed";
+                        /** Format: date-time */
+                        updated_at: string;
+                    };
+                    model: {
+                        /**
+                         * Format: uint32
+                         * @default 0
+                         */
+                        attempts: number;
+                        last_error?: string | null;
+                        /** @enum {string} */
+                        status: "pending" | "succeeded" | "failed";
+                        /** Format: date-time */
+                        updated_at: string;
+                    };
+                    runtime: {
+                        /**
+                         * Format: uint32
+                         * @default 0
+                         */
+                        attempts: number;
+                        last_error?: string | null;
+                        /** @enum {string} */
+                        status: "pending" | "succeeded" | "failed";
+                        /** Format: date-time */
+                        updated_at: string;
+                    };
+                    /** @enum {string} */
+                    status: "ready" | "degraded";
+                    template: {
+                        /**
+                         * Format: uint32
+                         * @default 0
+                         */
+                        attempts: number;
+                        last_error?: string | null;
+                        /** @enum {string} */
+                        status: "pending" | "succeeded" | "failed";
+                        /** Format: date-time */
+                        updated_at: string;
+                    };
+                    workspace: {
+                        /**
+                         * Format: uint32
+                         * @default 0
+                         */
+                        attempts: number;
+                        last_error?: string | null;
+                        /** @enum {string} */
+                        status: "pending" | "succeeded" | "failed";
+                        /** Format: date-time */
+                        updated_at: string;
+                    };
+                } | null;
+                canonical_relations: {
+                    agent_id: string;
+                    capability_policy?: {
+                        agent_id: string;
+                        /** Format: date-time */
+                        created_at: string;
+                        /** Format: uint64 */
+                        revision: number;
+                        rules: {
+                            /** @enum {string} */
+                            effect: "allow" | "deny";
+                            /** @enum {string} */
+                            family: "core_agent" | "local_environment" | "web" | "agent_creation" | "authority_expanding" | "external_trigger";
+                        }[];
+                    } | null;
+                    durability?: {
+                        agent_id: string;
+                        /** Format: date-time */
+                        created_at: string;
+                        /** @enum {string} */
+                        durability: "persistent" | "ephemeral";
+                        /** Format: uint64 */
+                        revision: number;
+                    } | null;
+                    /** @enum {string} */
+                    identity_lifecycle: "active" | "deleting" | "deleted";
+                    issues?: {
+                        /** @enum {string} */
+                        axis: "lineage" | "supervision" | "durability" | "lifecycle_attachment" | "capability_policy" | "message_policy";
+                        detail: string;
+                        /** @enum {string} */
+                        resolution: "resolved" | "ambiguous" | "contradictory" | "missing_evidence";
+                    }[];
+                    lifecycle_attachment?: {
+                        agent_id: string;
+                        /** @enum {string} */
+                        attachment: "independent" | "supervision_attached";
+                        /** Format: date-time */
+                        created_at: string;
+                        /** Format: uint64 */
+                        revision: number;
+                    } | null;
+                    /** @enum {string} */
+                    lifecycle_fence: "open" | "deletion_fenced" | "tombstoned";
+                    lineage?: {
+                        child_agent_id: string;
+                        /** Format: date-time */
+                        created_at: string;
+                        /** @enum {string} */
+                        creation_cause: "legacy_spawn" | "create_agent" | "migration";
+                        parent_agent_id: string;
+                        /** Format: uint64 */
+                        revision: number;
+                    } | null;
+                    message_policy?: {
+                        agent_id: string;
+                        /** Format: date-time */
+                        created_at: string;
+                        /** @enum {string} */
+                        default_effect: "allow" | "deny";
+                        /** Format: uint64 */
+                        revision: number;
+                        rules: {
+                            /** @enum {string} */
+                            effect: "allow" | "deny";
+                            principal_id?: string | null;
+                            /** @enum {string} */
+                            principal_kind: "operator" | "supervising_parent" | "peer_agent" | "external_ingress" | "runtime_capability";
+                            route?: string | null;
+                        }[];
+                    } | null;
+                    /** @enum {string} */
+                    resolution: "resolved" | "ambiguous" | "contradictory" | "missing_evidence";
+                    sources: {
+                        /** @enum {string|null} */
+                        capability_policy?: "canonical" | "legacy" | null;
+                        /** @enum {string|null} */
+                        durability?: "canonical" | "legacy" | null;
+                        /** @enum {string|null} */
+                        lifecycle_attachment?: "canonical" | "legacy" | null;
+                        /** @enum {string|null} */
+                        lineage?: "canonical" | "legacy" | null;
+                        /** @enum {string|null} */
+                        message_policy?: "canonical" | "legacy" | null;
+                        /** @enum {string|null} */
+                        supervision?: "canonical" | "legacy" | null;
+                    };
+                    supervision?: {
+                        child_agent_id: string;
+                        /** Format: uint64 */
+                        child_incarnation?: number | null;
+                        /** @enum {string|null} */
+                        close_reason?: "deleted" | "promoted" | null;
+                        /** Format: date-time */
+                        closed_at?: string | null;
+                        /** Format: date-time */
+                        created_at: string;
+                        delegated_from_task_id?: string | null;
+                        delegated_from_work_item_id?: string | null;
+                        /** Format: uint64 */
+                        revision: number;
+                        /** @enum {string} */
+                        state: "active" | "cleanup_required" | "closed";
+                        supervision_id: string;
+                        supervisor_agent_id: string;
+                        /** Format: uint64 */
+                        supervisor_incarnation?: number | null;
+                        /** Format: date-time */
+                        updated_at: string;
+                    } | null;
+                };
+                /** Format: date-time */
+                created_at: string;
+                deletion?: {
+                    /** @description Cleanup scope recorded when an operator abandoned the job. */
+                    abandon_cleanup?: {
+                        /** @description Phases that had already completed when the job stopped. */
+                        completed_phases: ("fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize")[];
+                        /**
+                         * @description True when the private-history purge proof is current and no residue
+                         *      was found at abandonment time.
+                         */
+                        private_history_cleared: boolean;
+                        /** @description True when deletion phases or private-history/lineage artifacts remain. */
+                        residual_artifacts: boolean;
+                        /**
+                         * Format: uint64
+                         * @description Number of canonical lineage child records still attached at
+                         *      abandonment time.
+                         */
+                        retained_lineage_children: number;
+                    } | null;
+                    agent_id: string;
+                    /** @description Explicit user-retained export, outside the deleted AgentHome. */
+                    archive_path?: string | null;
+                    /** Format: uint32 */
+                    attempts: number;
+                    /** @default false */
+                    cascade_supervised_children: boolean;
+                    /** @description Resource dispositions, independent of the identity's deletion status. */
+                    cleanup_deferred?: string[];
+                    /** Format: date-time */
+                    completed_at?: string | null;
+                    /** Format: date-time */
+                    created_at: string;
+                    deletion_id: string;
+                    execution_blockers?: {
+                        agent_id: string;
+                        attempt_id?: string | null;
+                        /** Format: uint64 */
+                        incarnation: number;
+                        /** @description `live_execution`, `stale_projection`, or `unknown_execution`. */
+                        kind: string;
+                        message: string;
+                        /** @default [] */
+                        recovery_steps: string[];
+                        run_id?: string | null;
+                        task_id?: string | null;
+                        task_status?: string | null;
+                        turn_id?: string | null;
+                    }[];
+                    /** Format: uint64 */
+                    expected_identity_revision: number;
+                    failure_kind?: ("terminal_invariant" | "retry_budget_exhausted") | null;
+                    /**
+                     * @description Durable content-free audit record for an explicit control-plane force delete
+                     *      (`agent_force_delete_requested`) (#5575). Retained independently of AgentHome
+                     *      removal and runtime-history GC, and queryable by `deletion_id`.
+                     */
+                    force_delete_audit?: {
+                        /** @default [] */
+                        cascade_descendants: {
+                            agent_id: string;
+                            /** Format: uint64 */
+                            incarnation: number;
+                        }[];
+                        cascade_supervised_children: boolean;
+                        /** @description Original command monitor leases that must prove exit before advancing Fence. */
+                        command_leases?: {
+                            [key: string]: string;
+                        };
+                        /** @description Trusted control-plane principal derived strictly from control admission. */
+                        control_principal: string;
+                        /**
+                         * @description Separately labeled declared caller provenance (`HOLON_CALLER_AGENT_ID` /
+                         *      `X-Holon-Caller-Agent-Id`), never used as an authorization credential.
+                         */
+                        declared_caller_agent_id?: string | null;
+                        deletion_id: string;
+                        /**
+                         * @description Content-free summary of work and resources covered by a force-delete request
+                         *      (#5575). Never copies full messages, prompts, or sensitive payloads.
+                         */
+                        disposition_summary: {
+                            /** Format: uint */
+                            active_waits: number;
+                            archive_enabled: boolean;
+                            archive_path?: string | null;
+                            /** @default [] */
+                            external_root_ids: string[];
+                            had_pending_wake_hint: boolean;
+                            /** Format: uint */
+                            open_work_items: number;
+                            /** Format: uint */
+                            pending_deliveries: number;
+                            /** Format: uint */
+                            pending_timer_wakes: number;
+                            /** Format: uint */
+                            pending_timers: number;
+                            /** Format: uint */
+                            queued_inputs: number;
+                            /** Format: uint */
+                            unfinished_inbound_tasks: number;
+                        };
+                        event_kind: string;
+                        /** Format: date-time */
+                        original_sleeping_until?: string | null;
+                        reason: string;
+                        /** Format: date-time */
+                        requested_at: string;
+                        target_agent_id: string;
+                        /** Format: uint64 */
+                        target_incarnation: number;
+                    } | null;
+                    last_error?: string | null;
+                    /** @default delete */
+                    mode: ("delete" | "cleanup_repair") | "parent_cleanup";
+                    /** Format: date-time */
+                    next_attempt_at?: string | null;
+                    /** @enum {string} */
+                    phase: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize";
+                    /**
+                     * @description Durable receipt for explicitly migrating a paused pre-handoff Workspace
+                     *      deletion job from an identifiable handoff policy version (v1) to v2 (#5602).
+                     *      Bound strictly to the original job, incarnation, policy versions, and live
+                     *      evidence digest from read-only preflight; never skips Workspace.
+                     */
+                    policy_migration?: {
+                        /** Format: date-time */
+                        consumed_at?: string | null;
+                        evidence_sha256: string;
+                        /** Format: uint32 */
+                        from_policy_version: number;
+                        /** Format: uint64 */
+                        incarnation: number;
+                        /** Format: date-time */
+                        invalidated_at?: string | null;
+                        /** Format: date-time */
+                        migrated_at: string;
+                        operator: string;
+                        reason: string;
+                        /** Format: date-time */
+                        stopped_at: string;
+                        /** Format: uint32 */
+                        to_policy_version: number;
+                    } | null;
+                    /**
+                     * @description Durable evidence recorded when `--force` reaches its logical terminal state
+                     *      while provable physical cleanup has not finished. A quarantined job keeps
+                     *      the blocker and a content-free follow-up action so operators can continue
+                     *      cleanup without re-creating the identity.
+                     */
+                    quarantine?: {
+                        /**
+                         * Format: uint32
+                         * @description Number of attempts made before quarantine.
+                         */
+                        attempts: number;
+                        /** @description Stable classification for the blocker, if known. */
+                        failure_kind?: ("terminal_invariant" | "retry_budget_exhausted") | null;
+                        /** @description Operator-facing command or action that can continue cleanup. */
+                        next_action: string;
+                        /**
+                         * @description Phase that was executing when cleanup was parked.
+                         * @enum {string}
+                         */
+                        phase: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize";
+                        /** Format: date-time */
+                        quarantined_at: string;
+                        /** @description Bounded explanation copied from the failed phase, never full payloads. */
+                        reason: string;
+                        required_input?: ("ownership_resolution" | "abandon_decision" | "retry_quarantined" | "repair_reconcile" | "manual_intervention" | "unclassified") | null;
+                        /**
+                         * @description Whether retained resources or workload records were observed. `None`
+                         *      means the quarantine path did not perform a residue inspection.
+                         */
+                        residue_retained?: boolean | null;
+                    } | null;
+                    requested_by: string;
+                    /** @description Explicit operator input required to continue a stopped job. */
+                    required_input?: ("ownership_resolution" | "abandon_decision" | "retry_quarantined" | "repair_reconcile" | "manual_intervention" | "unclassified") | null;
+                    /**
+                     * Format: date-time
+                     * @description When the residue scanner last verified the private-history purge for
+                     *      a Completed job (or the pipeline itself completed it under the current
+                     *      deletion flow). Completed jobs carrying this marker are skipped by the
+                     *      legacy residue scan; marker-less historical Completed jobs converge by
+                     *      getting the marker after one verification pass.
+                     */
+                    residue_verified_at?: string | null;
+                    status: ("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "quarantined" | "abandoned";
+                    /** Format: date-time */
+                    updated_at: string;
+                    /**
+                     * @description Content-free structured diagnostic attached when Workspace handoff stops on
+                     *      a deterministic registration or occupancy conflict (#5574). Never embeds raw
+                     *      `payload_json`.
+                     */
+                    workspace_conflict?: {
+                        conflict_type: string;
+                        execution_root_id?: string | null;
+                        next_step: string;
+                        payload_execution_root_id?: string | null;
+                    } | null;
+                    /**
+                     * @description Durable receipt for isolating one conflicting registration row as a retained
+                     *      resource without rewriting the ambiguous registration or touching Git/disk
+                     *      (#5574). Scoped strictly to this job, incarnation, root, and snapshot digest.
+                     */
+                    workspace_conflict_resolution?: {
+                        conflict_type: string;
+                        /** Format: date-time */
+                        consumed_at?: string | null;
+                        /** Format: date-time */
+                        decided_at: string;
+                        evidence_sha256: string;
+                        execution_root_id: string;
+                        /** Format: uint64 */
+                        incarnation: number;
+                        /** Format: date-time */
+                        invalidated_at?: string | null;
+                        /** Format: date-time */
+                        stopped_at: string;
+                    } | null;
+                    /**
+                     * @description Additional audited conflict-root retention receipts when multiple
+                     *      conflicting registrations are isolated sequentially on the same job
+                     *      (#5843). Single-root jobs keep this empty for wire compatibility.
+                     */
+                    workspace_conflict_resolutions?: {
+                        conflict_type: string;
+                        /** Format: date-time */
+                        consumed_at?: string | null;
+                        /** Format: date-time */
+                        decided_at: string;
+                        evidence_sha256: string;
+                        execution_root_id: string;
+                        /** Format: uint64 */
+                        incarnation: number;
+                        /** Format: date-time */
+                        invalidated_at?: string | null;
+                        /** Format: date-time */
+                        stopped_at: string;
+                    }[];
+                    /** @description Durable receipt, not authority to skip a root on any other job or stop. */
+                    workspace_resume?: {
+                        /** Format: date-time */
+                        consumed_at?: string | null;
+                        /** Format: date-time */
+                        decided_at: string;
+                        evidence_sha256: string;
+                        execution_root_id: string;
+                        /** Format: uint64 */
+                        incarnation: number;
+                        /** Format: date-time */
+                        invalidated_at?: string | null;
+                        /** Format: date-time */
+                        stopped_at: string;
+                    } | null;
+                    /**
+                     * @description Durable receipt for explicitly re-verifying a stopped Workspace occupancy
+                     *      conflict / legacy `released_at` false-positive on the original deletion job
+                     *      (#5597). Scoped strictly to this job, incarnation, stopped checkpoint, and
+                     *      live evidence digest; never skips phases or resets the general retry budget.
+                     */
+                    workspace_reverify?: {
+                        /** Format: date-time */
+                        consumed_at?: string | null;
+                        /** Format: date-time */
+                        decided_at: string;
+                        evidence_sha256: string;
+                        /** Format: uint64 */
+                        incarnation: number;
+                        /** Format: date-time */
+                        invalidated_at?: string | null;
+                        legacy_occupancy_ids: string[];
+                        /** Format: date-time */
+                        stopped_at: string;
+                    } | null;
+                } | null;
+                display_name: string;
+                /**
+                 * @description Configuration-level execution driver. `None` (or omitted) keeps the
+                 *      native-driver interpretation for older payloads.
+                 */
+                execution_driver?: {
+                    /** @description ACP harness profile name; falls back to the runtime default profile. */
+                    harness_profile?: string | null;
+                    /**
+                     * @description Which execution engine owns an agent's inner turn loop.
+                     *
+                     *      `native` keeps Holon's own provider turn. `acp` hands the inner loop to an
+                     *      external ACP harness process that the runtime supervises.
+                     * @default native
+                     * @enum {string}
+                     */
+                    kind: "native" | "acp";
+                    /** @description Role text delivered through the negotiated persona channel. */
+                    role?: string | null;
+                } | null;
+                /**
+                 * @description Structured diagnosis for an identity whose canonical projection is
+                 *      missing (historical deletion limbo). Operators can inspect/repair it
+                 *      through the deletion repair entry instead of receiving a 500.
+                 */
+                history_limbo?: {
+                    after: {
+                        deletion_id?: string | null;
+                        deletion_status?: (("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "quarantined" | "abandoned") | null;
+                        /** @enum {string} */
+                        identity_status: "active" | "deleting" | "deleted";
+                        /** @enum {string|null} */
+                        observed_phase?: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize" | null;
+                        projection_status: string;
+                    };
+                    agent_id: string;
+                    before: {
+                        deletion_id?: string | null;
+                        deletion_status?: (("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "quarantined" | "abandoned") | null;
+                        /** @enum {string} */
+                        identity_status: "active" | "deleting" | "deleted";
+                        /** @enum {string|null} */
+                        observed_phase?: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize" | null;
+                        projection_status: string;
+                    };
+                    blockers?: string[];
+                    canonical_relations_status: string;
+                    confirmation_token?: string | null;
+                    deletion_id?: string | null;
+                    deletion_job: string;
+                    deletion_status?: (("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "quarantined" | "abandoned") | null;
+                    evidence_hash: string;
+                    /** Format: uint64 */
+                    evidence_revision: number;
+                    /** Format: uint64 */
+                    expected_incarnation: number;
+                    /** Format: uint64 */
+                    identity_revision: number;
+                    /** @enum {string} */
+                    identity_status: "active" | "deleting" | "deleted";
+                    invariants: {
+                        never_restore_active: boolean;
+                        workspace_handoff_guarded: boolean;
+                    };
+                    irreversible_cleanup_started: boolean;
+                    /** Format: uint64 */
+                    job_revision?: number | null;
+                    /**
+                     * @description Historical job metadata accepted as legacy residue for a sealed-ID
+                     *      cleanup. Only present when the finished job still carries
+                     *      `completed_at` / stale `required_input`. These fields are metadata,
+                     *      never cleanup proof, and must deserialize to the same list on replay.
+                     */
+                    legacy_job_metadata?: string[];
+                    missing_evidence?: string[];
+                    /**
+                     * @description Closed next-action vocabulary; never emits a rejected `abandon`.
+                     * @enum {string}
+                     */
+                    next_action: "repair_reconcile" | "finish_deleted_cleanup" | "inspect_only" | "retry_quarantined" | "manual_intervention";
+                    /** @enum {string|null} */
+                    observed_phase?: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize" | null;
+                    projection_status: string;
+                    runtime_presence: string;
+                    safe_to_delete: boolean;
+                    safe_to_repair: boolean;
+                    /** @description All local projections cleared for the sealed ID, across observers and incarnations. */
+                    sealed_id_cleanup?: {
+                        /**
+                         * Format: uint64
+                         * @description Target-scoped (`audit_events.agent_id = <agent_id>`) `agent_recreated`
+                         *      rows across incarnations queued for permanent deletion (#6047).
+                         * @default 0
+                         */
+                        agent_recreated_audits: number;
+                        /**
+                         * @description Explicit warning when target-scoped lifecycle `audit_events` rows will
+                         *      be permanently erased; only the sanitized host-scoped summary survives commit.
+                         */
+                        audit_erasure_notice?: string | null;
+                        /**
+                         * Format: uint64
+                         * @description Target-scoped (`audit_events.agent_id = <agent_id>`) `deletion_quiesce`
+                         *      rows across incarnations queued for permanent deletion (#6047).
+                         * @default 0
+                         */
+                        deletion_quiesce_audits: number;
+                        /** Format: uint64 */
+                        inbox_causes: number;
+                        /** Format: uint64 */
+                        inbox_records: number;
+                        /** Format: uint64 */
+                        index_cursors: number;
+                        /**
+                         * @description True when one or more target-scoped lifecycle `audit_events` rows will
+                         *      be permanently deleted without payload archival.
+                         * @default false
+                         */
+                        irreversible_audit_erasure: boolean;
+                        /** Format: uint64 */
+                        notifications: number;
+                        /** Format: uint64 */
+                        read_cursors: number;
+                    } | null;
+                    /** @enum {string} */
+                    state: "history_limbo";
+                    /**
+                     * @description Closed verdict vocabulary for historical deletion limbo / repair diagnostics.
+                     * @enum {string}
+                     */
+                    verdict: "repair_required" | "manual_intervention" | "blocked_workspace_handoff";
+                } | null;
+                identity: {
+                    agent_id: string;
+                    /**
+                     * @description True for an active Agent. The rename endpoint still checks control authorization.
+                     * @default false
+                     */
+                    can_rename: boolean;
+                    delegated_from_task_id?: string | null;
+                    /**
+                     * Format: uint64
+                     * @description Monotonic incarnation counter; 1 for the original identity and +1
+                     *      for every explicit recreation of the same agent id after a fully
+                     *      completed deletion.
+                     * @default 1
+                     */
+                    incarnation: number;
+                    is_default_agent: boolean;
+                    lineage_parent_agent_id?: string | null;
+                    name?: string | null;
+                    parent_agent_id?: string | null;
+                    /** @enum {string} */
+                    status: "active" | "deleting" | "deleted";
+                };
+                lineage_children?: {
+                    child_agent_id: string;
+                    /** Format: date-time */
+                    created_at: string;
+                    /** @enum {string} */
+                    creation_cause: "legacy_spawn" | "create_agent" | "migration";
+                    parent_agent_id: string;
+                    /** Format: uint64 */
+                    revision: number;
+                }[];
+                name?: string | null;
+                /** @description Unified driver-aware runtime model view; omitted for older payloads. */
+                runtime_model?: {
+                    acp?: {
+                        /** @enum {string|null} */
+                        attempt?: "pending" | "accepted" | "confirmed" | "failed" | null;
+                        can_refresh_choices?: boolean;
+                        choices: {
+                            id: string;
+                            name: string;
+                        }[];
+                        /** @enum {string|null} */
+                        choices_source?: "live" | "cached" | null;
+                        current_model?: string | null;
+                        current_thinking_level?: string | null;
+                        failure?: string | null;
+                        last_confirmed_model?: string | null;
+                        last_confirmed_thinking_level?: string | null;
+                        requested_model?: string | null;
+                        requested_thinking_level?: string | null;
+                        /** @enum {string} */
+                        source: "agent" | "profile" | "harness";
+                        /** @enum {string|null} */
+                        thinking_attempt?: "pending" | "accepted" | "confirmed" | "failed" | null;
+                        thinking_choices?: {
+                            name: string;
+                            value: string;
+                        }[];
+                        thinking_failure?: string | null;
+                        /** @enum {string|null} */
+                        thinking_source?: "agent" | "profile" | "harness" | null;
+                    } | null;
+                    kind: string;
+                    native?: {
+                        active_model?: string | null;
+                        effective_fallback_models?: string[];
+                        effective_model: string;
+                        /**
+                         * @description User preference; adapters own wire values such as Codex's `priority`.
+                         * @enum {string|null}
+                         */
+                        effective_service_tier?: "default" | "fast" | "ultrafast" | null;
+                        /** @default false */
+                        fallback_active: boolean;
+                        override_model?: string | null;
+                        override_reasoning_effort?: string | null;
+                        /**
+                         * @description User preference; adapters own wire values such as Codex's `priority`.
+                         * @enum {string|null}
+                         */
+                        override_service_tier?: "default" | "fast" | "ultrafast" | null;
+                        requested_model?: string | null;
+                        runtime_default_model: string;
+                        /** @enum {string} */
+                        source: "runtime_default" | "agent_override";
+                    } | null;
+                } | null;
+                /** Format: date-time */
+                updated_at: string;
+            };
+            ok: boolean;
+            /**
+             * @description True when this request performed the promotion; false when replaying the
+             *      same completed promotion without side effects.
+             */
+            promoted: boolean;
+            supervision_id: string;
+            supervisor_agent_id: string;
+            /** Format: uint64 */
+            supervisor_incarnation?: number | null;
+        };
+        /** PromoteQueueMessageResponse */
+        PromoteQueueMessageResponse: {
+            agent_id: string;
+            /**
+             * @description True when the entry sits at the dispatch head and the next
+             *      scheduling pass should admit it, absent other blockers.
+             */
+            at_head: boolean;
+            message_id: string;
+            /** @enum {string|null} */
+            previous_priority?: "interject" | "next" | "normal" | "background" | null;
+            /** @description False when the entry was already the head of the `next` class. */
+            promoted: boolean;
+            /**
+             * @description The message remains queued; actual admission still depends on
+             *      scheduler state and dependency readiness.
+             */
+            still_pending: boolean;
+        };
+        /** QueueDispositionsPage */
+        QueueDispositionsPage: {
+            agent_id: string;
+            counts: {
+                /** Format: uint64 */
+                dead_lettered: number;
+                /** Format: uint64 */
+                degraded: number;
+                /** Format: uint64 */
+                unacknowledged_dead_letters: number;
+            };
+            entries: {
+                /** Format: date-time */
+                acknowledged_at?: string | null;
+                agent_id: string;
+                /** Format: date-time */
+                disposed_at: string;
+                /** @enum {string} */
+                disposition: "degraded" | "dead_lettered";
+                /** Format: uint64 */
+                identity_incarnation: number;
+                message_id: string;
+                /** @enum {string|null} */
+                original_kind?: "operator_prompt" | "channel_event" | "webhook_event" | "callback_event" | "timer_tick" | "system_tick" | "task_result" | "task_status" | "control" | "brief_ack" | "brief_result" | "internal_followup" | null;
+                /** @enum {string} */
+                reason_code: "source_missing" | "source_invalid_payload" | "source_pruned" | "source_ownership_unproven" | "required_protocol_unproven" | "source_agent_mismatch" | "source_incarnation_mismatch" | "linked_target_missing" | "linked_history_pruned";
+                /** @enum {string} */
+                severity: "warning" | "security";
+            }[];
+            /** Format: uint64 */
+            identity_incarnation: number;
+            next_cursor?: string | null;
+        };
+        /** @enum {string} */
+        QueueInjectionState: "requested" | "received";
+        /**
+         * @description Injection request state. `received` means the message was attached to the
+         *      target turn; the request is consumed exactly once by queue admission.
+         */
+        QueueInjectionStatus: {
+            requested_at: string;
+            state: components["schemas"]["QueueInjectionState"];
+            turn_id: string;
+        };
+        /** @enum {string} */
+        QueueMessageAction: "promote" | "inject" | "discard";
+        /**
+         * QueueMessageInspection
+         * @description Extended diagnostics for one pending (or just-acted-on) queue message.
+         */
+        QueueMessageInspection: {
+            authority_class?: string | null;
+            /** @description Actions the runtime currently supports for this entry. */
+            available_actions: components["schemas"]["QueueMessageAction"][];
+            created_at: string;
+            delivery_surface?: string | null;
+            enqueued_at?: string | null;
+            /** @description Pending safe-point injection request, when one exists. */
+            injection_request?: components["schemas"]["QueueInjectionStatus"] | null;
+            kind?: string | null;
+            message_id: string;
+            /**
+             * Format: int64
+             * @description Durable dispatch-order hint (message_seq), when materialized.
+             */
+            message_seq?: number | null;
+            /** @description Human-oriented blocking explanations derived from queue state. */
+            notes: string[];
+            origin_kind?: string | null;
+            /**
+             * Format: uint64
+             * @description Zero-based position within the entry's own priority class, in
+             *      dispatch order.
+             */
+            position_in_priority: number;
+            priority: components["schemas"]["Priority"];
+            status: string;
+            task_id?: string | null;
+            /**
+             * Format: uint64
+             * @description Milliseconds the entry has been pending, computed at read time.
+             */
+            waiting_ms: number;
+            work_item_id?: string | null;
+        };
+        /**
+         * QueueMessageSummary
+         * @description One pending queue entry in dispatch order, metadata only.
+         */
+        QueueMessageSummary: {
+            authority_class?: string | null;
+            created_at: string;
+            delivery_surface?: string | null;
+            enqueued_at?: string | null;
+            kind?: string | null;
+            message_id: string;
+            origin_kind?: string | null;
+            /**
+             * Format: uint64
+             * @description Zero-based position within the entry's own priority class, in
+             *      dispatch order.
+             */
+            position_in_priority: number;
+            /** @enum {string} */
+            priority: "interject" | "next" | "normal" | "background";
+            status: string;
+            task_id?: string | null;
+            /**
+             * Format: uint64
+             * @description Milliseconds the entry has been pending, computed at read time.
+             */
+            waiting_ms: number;
+            work_item_id?: string | null;
+        };
+        /** QueueMessagesPage */
+        QueueMessagesPage: {
+            agent_id: string;
+            entries: {
+                authority_class?: string | null;
+                created_at: string;
+                delivery_surface?: string | null;
+                enqueued_at?: string | null;
+                kind?: string | null;
+                message_id: string;
+                origin_kind?: string | null;
+                /**
+                 * Format: uint64
+                 * @description Zero-based position within the entry's own priority class, in
+                 *      dispatch order.
+                 */
+                position_in_priority: number;
+                /** @enum {string} */
+                priority: "interject" | "next" | "normal" | "background";
+                status: string;
+                task_id?: string | null;
+                /**
+                 * Format: uint64
+                 * @description Milliseconds the entry has been pending, computed at read time.
+                 */
+                waiting_ms: number;
+                work_item_id?: string | null;
+            }[];
+            next_cursor?: string | null;
+            /** Format: uint64 */
+            total: number;
+        };
         /** RecentTrace */
         RecentTrace: {
             /** Format: date-time */
             completed_at: string;
             /** Format: uint64 */
             dropped_spans: number;
+            /**
+             * @description Span-name breakdown of `dropped_spans`.
+             *
+             *      Empty when no span was dropped, or when the trace came from a build
+             *      that predates classified dropping. Whenever the persisted column is
+             *      non-NULL the map sums exactly to `dropped_spans`.
+             */
+            dropped_spans_by_name?: {
+                [key: string]: number;
+            };
             /** Format: uint64 */
             duration_us: number;
             /** Format: uint */
@@ -4282,19 +15888,80 @@ export interface components {
                     /** Format: uint64 */
                     max_attempts?: number | null;
                     message_id?: string | null;
+                    /** @description Full resolved route ref (`provider@endpoint/model`) for this attempt. */
+                    model_ref?: string | null;
                     outcome?: string | null;
                     /** Format: uint64 */
                     output_tokens?: number | null;
                     provider?: string | null;
+                    /**
+                     * @description Endpoint segment of `model_ref` (`default`, `token-plan`, `messages`,
+                     *      ...). Paired with `provider` it is the surviving route identity when one
+                     *      provider id folds several billing endpoints.
+                     */
+                    provider_endpoint?: string | null;
                     provider_http_trace_id?: string | null;
                     provider_message_id?: string | null;
                     provider_request_id?: string | null;
                     /** Format: uint64 */
                     round?: number | null;
                     run_id?: string | null;
+                    /**
+                     * @description Service tier the provider actually served, when the transport reports
+                     *      it. `None` means "not reported", not "default".
+                     */
+                    served_service_tier?: string | null;
                     task_id?: string | null;
                     tool_name?: string | null;
+                    /**
+                     * @description Wire transport of this attempt (`anthropic_messages`, `openai_chat`,
+                     *      `openai_responses`, `gemini_generate_content`).
+                     */
+                    transport?: string | null;
                     turn_id?: string | null;
+                    /**
+                     * @description Transport-normalized token usage for one provider attempt
+                     *      (`attempt_token_usage.v1`).
+                     *
+                     *      The four flat token fields on [`TraceAttributes`]
+                     *      (`input_tokens`/`output_tokens`/`cache_read_input_tokens`/
+                     *      `cache_creation_input_tokens`) stay as raw per-transport wire evidence and
+                     *      keep their historical (transport-dependent) meaning. This object is the
+                     *      normalized view that downstream cost code can use without branching on
+                     *      transport.
+                     */
+                    usage?: {
+                        /**
+                         * Format: uint64
+                         * @description Cache read hits.
+                         */
+                        cache_read_tokens: number;
+                        /**
+                         * Format: uint64
+                         * @description Cache writes.
+                         */
+                        cache_write_tokens: number;
+                        /**
+                         * Format: uint64
+                         * @description Total billed output, including reasoning / thinking tokens.
+                         */
+                        output_tokens: number;
+                        /**
+                         * Format: uint64
+                         * @description Subset of `output_tokens`; `None` when the transport does not report it.
+                         */
+                        reasoning_tokens?: number | null;
+                        /**
+                         * @description Schema version of the normalization contract, currently
+                         *      `"attempt_token_usage.v1"`.
+                         */
+                        semantics: string;
+                        /**
+                         * Format: uint64
+                         * @description Input billed at full price (cache reads/writes excluded).
+                         */
+                        uncached_input_tokens: number;
+                    } | null;
                     work_item_id?: string | null;
                 };
                 /** Format: date-time */
@@ -4319,6 +15986,10 @@ export interface components {
             completed_at: string;
             /** Format: uint64 */
             dropped_spans: number;
+            /** @description Span-name breakdown of `dropped_spans`; see [`RecentTrace`]. */
+            dropped_spans_by_name?: {
+                [key: string]: number;
+            };
             /** Format: uint64 */
             duration_us: number;
             /** Format: uint */
@@ -4335,6 +16006,39 @@ export interface components {
         };
         /** RefreshCatalogRequest */
         RefreshCatalogRequest: Record<string, never>;
+        /** RemoteInvocation */
+        RemoteInvocation: {
+            invocation_id: string;
+            message_id: string;
+            reply?: string | null;
+            status: string;
+            target_agent_id: string;
+        };
+        /** RemoteMessageReceipt */
+        RemoteMessageReceipt: {
+            /** Format: date-time */
+            accepted_at?: string | null;
+            correlation_id?: string | null;
+            delivery_id: string;
+            idempotent_replay: boolean;
+            invocation_id?: string | null;
+            lifecycle_snapshot: components["schemas"]["AgentMessageAdmissionEvidence"];
+            message_id?: string | null;
+            outcome: components["schemas"]["AgentMessageDeliveryOutcome"];
+            rejection_code?: components["schemas"]["AgentMessageDeliveryRejectionCode"] | null;
+            retryable: boolean;
+            routing_context?: components["schemas"]["AgentMessageRoutingContext"] | null;
+            state: components["schemas"]["AgentMessageDeliveryState"];
+            target_agent_id: string;
+            /** Format: date-time */
+            terminal_at?: string | null;
+        };
+        /** RemoteMessageRequest */
+        RemoteMessageRequest: {
+            invoke: boolean;
+            message: string;
+            target_agent_id: string;
+        };
         /** @description Baseline request DTO schema. Per-field schemas will be tightened as HTTP envelope and DTO contracts stabilize. */
         RemoveSkillRequest: {
             [key: string]: unknown;
@@ -4343,9 +16047,161 @@ export interface components {
         RemoveTemplateRequest: {
             [key: string]: unknown;
         };
-        /** @description Baseline request DTO schema. Per-field schemas will be tightened as HTTP envelope and DTO contracts stabilize. */
+        /**
+         * RemoveWorktreeRequest
+         * @description Registered-worktree removal request aligned with the `RemoveWorktreeArgs`
+         *      contract: exactly one of `execution_root_id` or `path`.
+         */
+        RemoveWorktreeRequest: {
+            /**
+             * @description Branch policy aligned with `RemoveWorktreeArgs.branch_policy`.
+             * @enum {string|null}
+             */
+            branch_policy?: "keep" | "delete_if_merged" | null;
+            execution_root_id?: string | null;
+            merged_into?: string | null;
+            path?: string | null;
+            return_to?: string | null;
+        };
+        /** RemoveWorktreeResult */
+        RemoveWorktreeResult: {
+            branch?: string | null;
+            branch_deleted: boolean;
+            branch_retained_reason?: string | null;
+            branch_tip?: string | null;
+            changed_files?: string[];
+            disposition: string;
+            error?: string | null;
+            execution_root_id: string;
+            removed: boolean;
+            summary_text?: string | null;
+            switched: boolean;
+        };
+        /** RenameAgentRequest */
         RenameAgentRequest: {
-            [key: string]: unknown;
+            /** @description Display name: after trimming, 1–64 Unicode scalar values and no control characters. */
+            name: string;
+        };
+        /** RepairWorkspaceRequest */
+        RepairWorkspaceRequest: {
+            /** @description Absolute workspace path on the daemon host. */
+            path: string;
+        };
+        /** ResolveAgentDeletionRequest */
+        ResolveAgentDeletionRequest: {
+            /** @description Operator-scoped resolution decision for a stopped deletion job. */
+            decision: "abandon" | {
+                quarantine_worktree: {
+                    execution_root_id: string;
+                };
+            } | {
+                resume_workspace: {
+                    deletion_id: string;
+                    execution_root_id: string;
+                    /** Format: uint64 */
+                    incarnation: number;
+                };
+            } | {
+                retain_conflicting_root: {
+                    deletion_id: string;
+                    execution_root_id: string;
+                    /** Format: uint64 */
+                    incarnation: number;
+                };
+            } | {
+                reverify_workspace: {
+                    deletion_id: string;
+                    /** Format: uint64 */
+                    incarnation: number;
+                };
+            } | {
+                retry_archive: {
+                    deletion_id: string;
+                    /** Format: uint64 */
+                    incarnation: number;
+                };
+            } | {
+                retry_quarantined: {
+                    deletion_id: string;
+                    /** Format: uint64 */
+                    incarnation: number;
+                };
+            } | {
+                migrate_handoff_policy: {
+                    confirmation_token: string;
+                    deletion_id: string;
+                    /** Format: uint32 */
+                    expected_from_policy_version: number;
+                    /** Format: uint64 */
+                    incarnation: number;
+                    reason: string;
+                    /** Format: uint32 */
+                    target_policy_version: number;
+                };
+            };
+        };
+        /** ResolveFileReferencesRequest */
+        ResolveFileReferencesRequest: {
+            references: ({
+                absolute_path: string;
+                /** @constant */
+                type: "absolute_path";
+            } | {
+                /** @constant */
+                type: "workspace_uri";
+                workspace_uri: string;
+            } | {
+                base_file: {
+                    absolute_path: string;
+                    execution_root_id: string;
+                    /** @enum {string} */
+                    kind: "file" | "directory";
+                    path: string;
+                    /** @enum {string} */
+                    root_kind: "canonical_root" | "git_worktree_root";
+                    workspace_id: string;
+                };
+                relative_path: string;
+                /** @constant */
+                type: "relative_path";
+            })[];
+        };
+        /** ResolveFileReferencesResponse */
+        ResolveFileReferencesResponse: {
+            results: ({
+                location: {
+                    absolute_path: string;
+                    execution_root_id: string;
+                    /** @enum {string} */
+                    kind: "file" | "directory";
+                    path: string;
+                    /** @enum {string} */
+                    root_kind: "canonical_root" | "git_worktree_root";
+                    workspace_id: string;
+                };
+                /** @constant */
+                status: "resolved";
+            } | {
+                message: string;
+                reason: string;
+                /** @constant */
+                status: "unresolved";
+            })[];
+        };
+        /** RetryDeletionResource */
+        RetryDeletionResource: {
+            deletion_id: string;
+            execution_root_id: string;
+            /** Format: uint64 */
+            expected_version: number;
+            /** Format: uint64 */
+            incarnation: number;
+        };
+        /** RevealFileRequest */
+        RevealFileRequest: {
+            execution_root_id: string;
+            path: string;
+            workspace_id: string;
         };
         /** RuntimeConfigReadResponse */
         RuntimeConfigReadResponse: {
@@ -4361,11 +16217,15 @@ export interface components {
                 state: "idle" | "applying" | "completed" | "failed";
             };
             runtime_surface: {
+                /**
+                 * @description Supported profile IDs, not a check of local installation or authentication.
+                 * @default []
+                 */
+                available_acp_harness_profiles: string[];
                 /** @default [] */
                 available_search_provider_kinds: {
                     capabilities: {
-                        /** @enum {string} */
-                        auth: "none" | "api_key" | "native_provider" | "self_hosted";
+                        auth: ("none" | "api_key" | "native_provider" | "self_hosted") | "api_key_optional";
                         /** @enum {string} */
                         cost_class: "free" | "self_hosted" | "paid" | "provider_metered";
                         /** Format: uint16 */
@@ -4382,6 +16242,81 @@ export interface components {
                     };
                     kind: string;
                 }[];
+                /** Format: uint64 */
+                command_task_min_free_disk_bytes: number;
+                /** Format: uint8 */
+                command_task_min_free_disk_percent: number;
+                /** Format: uint64 */
+                command_task_output_quota_bytes: number;
+                /** Format: uint64 */
+                command_task_output_retention_bytes: number;
+                /**
+                 * @default {
+                 *       "available": false,
+                 *       "credential_configured": false,
+                 *       "decision_capable": false,
+                 *       "enabled": false,
+                 *       "local_onnx": {
+                 *         "checksum": null,
+                 *         "enabled": false,
+                 *         "model_dir": null,
+                 *         "num_threads": null,
+                 *         "preset": null,
+                 *         "variant": null
+                 *       },
+                 *       "model": null,
+                 *       "protocol": null,
+                 *       "tools": {
+                 *         "enabled": false,
+                 *         "max_calls_per_turn": null,
+                 *         "min_confidence_percent": 0,
+                 *         "timeout_ms": 1500
+                 *       }
+                 *     }
+                 */
+                decision: {
+                    /** @default false */
+                    available: boolean;
+                    /** @default false */
+                    credential_configured: boolean;
+                    /** @default false */
+                    decision_capable: boolean;
+                    enabled: boolean;
+                    endpoint?: string | null;
+                    local_onnx: {
+                        checksum?: string | null;
+                        enabled: boolean;
+                        model_dir?: string | null;
+                        /** Format: uint */
+                        num_threads?: number | null;
+                        preset?: string | null;
+                        variant?: string | null;
+                    };
+                    model?: string | null;
+                    protocol?: string | null;
+                    provider?: string | null;
+                    route_provider?: string | null;
+                    /**
+                     * @default {
+                     *       "enabled": false,
+                     *       "max_calls_per_turn": null,
+                     *       "min_confidence_percent": 0,
+                     *       "timeout_ms": 1500
+                     *     }
+                     */
+                    tools: {
+                        enabled: boolean;
+                        /** Format: uint */
+                        max_calls_per_turn?: number | null;
+                        /** Format: uint8 */
+                        min_confidence_percent: number;
+                        /** Format: uint64 */
+                        timeout_ms: number;
+                    };
+                    transport?: string | null;
+                    unavailable_reason?: string | null;
+                };
+                default_acp_harness_profile?: string | null;
                 /** Format: uint32 */
                 default_tool_output_tokens: number;
                 disable_provider_fallback: boolean;
@@ -4401,8 +16336,38 @@ export interface components {
                     credential_kind: string;
                     credential_profile?: string | null;
                     credential_source: string;
+                    /**
+                     * @description Effective model-discovery settings for a provider as resolved at runtime.
+                     *      `None` on [`RuntimeProviderSummary`] means nothing is configured and the
+                     *      built-in/transport default still applies.
+                     */
+                    discovery?: {
+                        /**
+                         * @description Resolved decoder name (`openai_compatible`, `magpie`, ...). Kept as a
+                         *      string so the wire surface stays stable if more decoders are added.
+                         */
+                        decoder?: string | null;
+                        kind: string;
+                        path?: string | null;
+                    } | null;
+                    /**
+                     * @description Endpoint this entry routes to; `default` is the provider entry point.
+                     * @default
+                     */
+                    endpoint: string;
+                    /**
+                     * @description `primary` for first-class providers, `advanced` for explicitly
+                     *      configured internal protocol sub-endpoints.
+                     * @default
+                     */
+                    exposure: string;
                     id: string;
                     oauth_supported: boolean;
+                    /**
+                     * @description Route provider this entry belongs to.
+                     * @default
+                     */
+                    route_provider: string;
                     transport: string;
                 }[];
                 runtime_db_retention: {
@@ -4423,6 +16388,10 @@ export interface components {
                     transcript_entries_days: number;
                     /** Format: uint */
                     transcript_entries_min_rows: number;
+                    /** Format: uint64 */
+                    usage_attempts_days: number;
+                    /** Format: uint */
+                    usage_attempts_min_rows: number;
                 };
                 /** Format: uint32 */
                 runtime_max_output_tokens: number;
@@ -4443,9 +16412,18 @@ export interface components {
                     base_url?: string | null;
                     credential_configured: boolean;
                     credential_profile?: string | null;
+                    engine_id?: string | null;
                     id: string;
                     kind: string;
                 }[];
+            };
+            /** @description Safe first-run projection; readiness is local construction, not a live request. */
+            setup: {
+                actions: string[];
+                default_model?: string | null;
+                provider?: string | null;
+                /** @enum {string} */
+                status: "ready" | "blocked";
             };
         };
         /** RuntimeConfigUpdateRequest */
@@ -4473,16 +16451,20 @@ export interface components {
             };
             results: {
                 /** @enum {string} */
-                effect: "accepted_requires_restart" | "accepted_reload_scheduled" | "rejected";
+                effect: "accepted_requires_restart" | "accepted_reload_scheduled" | "accepted_no_change" | "rejected";
                 key: string;
                 reason: string;
             }[];
             runtime_surface: {
+                /**
+                 * @description Supported profile IDs, not a check of local installation or authentication.
+                 * @default []
+                 */
+                available_acp_harness_profiles: string[];
                 /** @default [] */
                 available_search_provider_kinds: {
                     capabilities: {
-                        /** @enum {string} */
-                        auth: "none" | "api_key" | "native_provider" | "self_hosted";
+                        auth: ("none" | "api_key" | "native_provider" | "self_hosted") | "api_key_optional";
                         /** @enum {string} */
                         cost_class: "free" | "self_hosted" | "paid" | "provider_metered";
                         /** Format: uint16 */
@@ -4499,6 +16481,81 @@ export interface components {
                     };
                     kind: string;
                 }[];
+                /** Format: uint64 */
+                command_task_min_free_disk_bytes: number;
+                /** Format: uint8 */
+                command_task_min_free_disk_percent: number;
+                /** Format: uint64 */
+                command_task_output_quota_bytes: number;
+                /** Format: uint64 */
+                command_task_output_retention_bytes: number;
+                /**
+                 * @default {
+                 *       "available": false,
+                 *       "credential_configured": false,
+                 *       "decision_capable": false,
+                 *       "enabled": false,
+                 *       "local_onnx": {
+                 *         "checksum": null,
+                 *         "enabled": false,
+                 *         "model_dir": null,
+                 *         "num_threads": null,
+                 *         "preset": null,
+                 *         "variant": null
+                 *       },
+                 *       "model": null,
+                 *       "protocol": null,
+                 *       "tools": {
+                 *         "enabled": false,
+                 *         "max_calls_per_turn": null,
+                 *         "min_confidence_percent": 0,
+                 *         "timeout_ms": 1500
+                 *       }
+                 *     }
+                 */
+                decision: {
+                    /** @default false */
+                    available: boolean;
+                    /** @default false */
+                    credential_configured: boolean;
+                    /** @default false */
+                    decision_capable: boolean;
+                    enabled: boolean;
+                    endpoint?: string | null;
+                    local_onnx: {
+                        checksum?: string | null;
+                        enabled: boolean;
+                        model_dir?: string | null;
+                        /** Format: uint */
+                        num_threads?: number | null;
+                        preset?: string | null;
+                        variant?: string | null;
+                    };
+                    model?: string | null;
+                    protocol?: string | null;
+                    provider?: string | null;
+                    route_provider?: string | null;
+                    /**
+                     * @default {
+                     *       "enabled": false,
+                     *       "max_calls_per_turn": null,
+                     *       "min_confidence_percent": 0,
+                     *       "timeout_ms": 1500
+                     *     }
+                     */
+                    tools: {
+                        enabled: boolean;
+                        /** Format: uint */
+                        max_calls_per_turn?: number | null;
+                        /** Format: uint8 */
+                        min_confidence_percent: number;
+                        /** Format: uint64 */
+                        timeout_ms: number;
+                    };
+                    transport?: string | null;
+                    unavailable_reason?: string | null;
+                };
+                default_acp_harness_profile?: string | null;
                 /** Format: uint32 */
                 default_tool_output_tokens: number;
                 disable_provider_fallback: boolean;
@@ -4518,8 +16575,38 @@ export interface components {
                     credential_kind: string;
                     credential_profile?: string | null;
                     credential_source: string;
+                    /**
+                     * @description Effective model-discovery settings for a provider as resolved at runtime.
+                     *      `None` on [`RuntimeProviderSummary`] means nothing is configured and the
+                     *      built-in/transport default still applies.
+                     */
+                    discovery?: {
+                        /**
+                         * @description Resolved decoder name (`openai_compatible`, `magpie`, ...). Kept as a
+                         *      string so the wire surface stays stable if more decoders are added.
+                         */
+                        decoder?: string | null;
+                        kind: string;
+                        path?: string | null;
+                    } | null;
+                    /**
+                     * @description Endpoint this entry routes to; `default` is the provider entry point.
+                     * @default
+                     */
+                    endpoint: string;
+                    /**
+                     * @description `primary` for first-class providers, `advanced` for explicitly
+                     *      configured internal protocol sub-endpoints.
+                     * @default
+                     */
+                    exposure: string;
                     id: string;
                     oauth_supported: boolean;
+                    /**
+                     * @description Route provider this entry belongs to.
+                     * @default
+                     */
+                    route_provider: string;
                     transport: string;
                 }[];
                 runtime_db_retention: {
@@ -4540,6 +16627,10 @@ export interface components {
                     transcript_entries_days: number;
                     /** Format: uint */
                     transcript_entries_min_rows: number;
+                    /** Format: uint64 */
+                    usage_attempts_days: number;
+                    /** Format: uint */
+                    usage_attempts_min_rows: number;
                 };
                 /** Format: uint32 */
                 runtime_max_output_tokens: number;
@@ -4560,10 +16651,61 @@ export interface components {
                     base_url?: string | null;
                     credential_configured: boolean;
                     credential_profile?: string | null;
+                    engine_id?: string | null;
                     id: string;
                     kind: string;
                 }[];
             };
+            /** @description Safe first-run projection; readiness is local construction, not a live request. */
+            setup: {
+                actions: string[];
+                default_model?: string | null;
+                provider?: string | null;
+                /** @enum {string} */
+                status: "ready" | "blocked";
+            };
+        };
+        /** RuntimeDecisionTestRequest */
+        RuntimeDecisionTestRequest: {
+            /** @default null */
+            question: string | null;
+        };
+        /** RuntimeDecisionTestResponse */
+        RuntimeDecisionTestResponse: {
+            /** Format: float */
+            confidence?: number | null;
+            /** Format: uint64 */
+            elapsed_ms?: number | null;
+            error_code?: string | null;
+            ok: boolean;
+            outcome?: string | null;
+            status: string;
+        };
+        RuntimeErrorContext: {
+            causation_id?: string | null;
+            correlation_id?: string | null;
+            message_id?: string | null;
+            model_ref?: string | null;
+            provider?: string | null;
+            run_id?: string | null;
+            task_id?: string | null;
+            tool_execution_id?: string | null;
+            turn_id?: string | null;
+            work_item_id?: string | null;
+        };
+        /** @enum {string} */
+        RuntimeErrorDomain: "runtime" | "storage" | "policy" | "io" | "conflict" | "not_found" | "validation" | "provider" | "tool" | "task" | "http" | "unknown";
+        /**
+         * @description Unified driver-aware runtime model view exposed on agent list, detail, and state DTOs.
+         *
+         *      Uses an explicit `kind` string discriminator with optional typed payloads so
+         *      older OpenAPI/Kotlin/Swift/TypeScript clients ignore unknown future driver kinds
+         *      without failing deserialization.
+         */
+        RuntimeModelView: {
+            acp?: components["schemas"]["AcpModelView"] | null;
+            kind: string;
+            native?: components["schemas"]["SlimAgentModelDto"] | null;
         };
         /** SchedulerRepairInspection */
         SchedulerRepairInspection: {
@@ -4615,6 +16757,41 @@ export interface components {
                 work_item_id?: string | null;
             }[];
             agent_id: string;
+            source_revision_drifts: {
+                /** Format: uint64 */
+                durable_revision: number;
+                /** Format: uint64 */
+                generation: number;
+                /** Format: uint64 */
+                source_revision: number;
+                work_item_id: string;
+            }[];
+            source_revision_repair_blocks: {
+                alert_brief_id: string;
+                /** Format: uint64 */
+                alert_created_event_seq?: number | null;
+                drift: {
+                    /** Format: uint64 */
+                    durable_revision: number;
+                    /** Format: uint64 */
+                    generation: number;
+                    /** Format: uint64 */
+                    source_revision: number;
+                    work_item_id: string;
+                };
+                /** @description Computed from current canonical records, not the cached episode flag. */
+                drift_present: boolean;
+                episode_id: string;
+                first_attempt_id?: string | null;
+                first_message_id: string;
+                /** Format: uint64 */
+                incarnation: number;
+                rejection: string;
+                /** Format: uint64 */
+                retained_source_count: number;
+                /** @description Disappearance of drift does not authorize replay of a retained source. */
+                retained_source_disposition: string;
+            }[];
             wake_only_queue_entries: {
                 agent_id: string;
                 /** Format: date-time */
@@ -4622,7 +16799,7 @@ export interface components {
                 message_id: string;
                 /** @enum {string} */
                 priority: "interject" | "next" | "normal" | "background";
-                status: ("queued" | "dequeued" | "processed" | "interjected" | "aborted" | "dropped" | "quarantined") | "interrupted";
+                status: ("queued" | "dequeued" | "processed" | "interjected" | "aborted" | "dropped" | "quarantined") | "interrupted" | "withdrawn";
                 /** Format: date-time */
                 updated_at: string;
             }[];
@@ -4640,7 +16817,7 @@ export interface components {
                 kind: "cancel_wait";
                 wait_id: string;
             } | {
-                expected_status: ("queued" | "dequeued" | "processed" | "interjected" | "aborted" | "dropped" | "quarantined") | "interrupted";
+                expected_status: ("queued" | "dequeued" | "processed" | "interjected" | "aborted" | "dropped" | "quarantined") | "interrupted" | "withdrawn";
                 /** Format: date-time */
                 expected_updated_at: string;
                 /** @constant */
@@ -4661,8 +16838,7 @@ export interface components {
         };
         /** SearchRequest */
         SearchRequest: {
-            /** @default null */
-            agent_ids: string[] | null;
+            agent_ids?: string[] | null;
             /** @default false */
             include_all_workspaces: boolean;
             /** Format: uint */
@@ -4711,6 +16887,13 @@ export interface components {
                  * @description Exact pending outbox row count for this agent.
                  */
                 pending_count?: number;
+                /** Format: uint64 */
+                rebuild_documents_processed?: number | null;
+                /** Format: date-time */
+                rebuild_last_progress_at?: string | null;
+                rebuild_phase?: string | null;
+                /** Format: date-time */
+                rebuild_started_at?: string | null;
                 results_may_be_incomplete?: boolean;
                 /**
                  * Format: uint
@@ -4762,6 +16945,13 @@ export interface components {
                      * @description Exact pending outbox row count for this agent.
                      */
                     pending_count?: number;
+                    /** Format: uint64 */
+                    rebuild_documents_processed?: number | null;
+                    /** Format: date-time */
+                    rebuild_last_progress_at?: string | null;
+                    rebuild_phase?: string | null;
+                    /** Format: date-time */
+                    rebuild_started_at?: string | null;
                     results_may_be_incomplete?: boolean;
                     /**
                      * Format: uint
@@ -4798,13 +16988,77 @@ export interface components {
                 workspace_id?: string | null;
             }[];
         };
+        /**
+         * @description User preference; adapters own wire values such as Codex's `priority`.
+         * @enum {string}
+         */
+        ServiceTier: "default" | "fast" | "ultrafast";
+        /** SessionExchangeRequest */
+        SessionExchangeRequest: {
+            /**
+             * Format: uint16
+             * @default null
+             */
+            callback_port: number | null;
+            /** @default null */
+            client: string | null;
+            credential: string;
+            /** @default null */
+            native_verifier: string | null;
+        };
+        /** SessionResponse */
+        SessionResponse: {
+            /** Format: date-time */
+            expires_at?: string | null;
+            ok: boolean;
+            user_id: string;
+        };
+        SetAgentAcpModelRequest: ({
+            /** @enum {string} */
+            action: "set";
+            model_id?: string;
+            thinking_level?: string;
+        } | unknown | unknown) | {
+            /** @enum {string} */
+            action: "clear";
+            /** @enum {string} */
+            target?: "all" | "model" | "thinking_level";
+        };
         /** @description Baseline request DTO schema. Per-field schemas will be tightened as HTTP envelope and DTO contracts stabilize. */
         SetAgentModelRequest: {
             [key: string]: unknown;
         };
         /** @description Baseline request DTO schema. Per-field schemas will be tightened as HTTP envelope and DTO contracts stabilize. */
-        SetCredentialRequest: {
+        SetAgentTimezoneRequest: {
             [key: string]: unknown;
+        };
+        /** SetRuntimeCredentialRequest */
+        SetCredentialRequest: {
+            fields?: {
+                [key: string]: string;
+            };
+            headers?: {
+                [key: string]: string;
+            };
+            kind: string;
+            /** @default  */
+            material: string;
+            password?: string | null;
+            username?: string | null;
+        };
+        SlimAgentModelDto: {
+            active_model?: string | null;
+            effective_fallback_models?: string[];
+            effective_model: string;
+            effective_service_tier?: components["schemas"]["ServiceTier"] | null;
+            /** @default false */
+            fallback_active: boolean;
+            override_model?: string | null;
+            override_reasoning_effort?: string | null;
+            override_service_tier?: components["schemas"]["ServiceTier"] | null;
+            requested_model?: string | null;
+            runtime_default_model: string;
+            source: components["schemas"]["AgentModelSource"];
         };
         /** SlimTaskDto */
         SlimTaskDto: {
@@ -4813,11 +17067,21 @@ export interface components {
             created_at: string;
             id: string;
             /** @enum {string} */
-            kind: "actor_invocation" | "command_task" | "child_agent_task" | "sleep_job" | "subagent_task" | "worktree_subagent_task";
+            kind: "agent_message_wait" | "actor_invocation" | "command_task" | "child_agent_task" | "sleep_job" | "subagent_task" | "worktree_subagent_task";
             parent_message_id?: string | null;
             /** @enum {string} */
             status: "queued" | "running" | "cancelling" | "completed" | "failed" | "cancelled" | "interrupted";
             summary?: string | null;
+            target?: {
+                agent_id: string;
+                /**
+                 * Format: uint64
+                 * @description Absent for legacy evidence; must not be filled from a current identity.
+                 */
+                incarnation?: number | null;
+                /** @enum {string} */
+                kind: "child_agent" | "agent_message_wait";
+            } | null;
             /** Format: date-time */
             updated_at: string;
             work_item_id?: string | null;
@@ -4862,41 +17126,116 @@ export interface components {
             updated_at: string;
             workspace_id: string;
         };
-        /** StreamEventEnvelope */
+        /**
+         * StreamEventEnvelope
+         * @description One event on the public event surface. The `payload` object is the only
+         *      data source: correlation ids such as `message_id`, `task_id`,
+         *      `work_item_id`, `correlation_id`, and `causation_id` live in the payload
+         *      itself and are no longer duplicated into an envelope `provenance` object.
+         */
         StreamEventEnvelope: {
             agent_id: string;
-            /** Format: uint32 */
-            contract_version: number;
             event_log_epoch: string;
             /** Format: uint64 */
             event_seq: number;
             id: string;
             payload: unknown;
-            payload_schema: string;
+            /**
+             * @description Registry payload schema. Present only on typed events; legacy audit
+             *      events are schema-less and carry their data as-is. The envelope
+             *      contract version is declared per stream, not per event.
+             */
+            payload_schema?: string | null;
             /** Format: uint32 */
-            payload_schema_version: number;
+            payload_schema_version?: number | null;
             /**
              * @description Additive classification derived from the runtime event registry.
              *      Present only while `events.projection-effect.v1` is advertised.
              */
             projection_effect?: ("none" | "display_invalidation") | null;
-            provenance: {
-                admission_context?: unknown;
-                authority_class?: unknown;
-                causation_id?: unknown;
-                correlation_id?: unknown;
-                delivery_surface?: unknown;
-                message_id?: unknown;
-                origin?: unknown;
-                reply_route?: unknown;
-                source?: unknown;
-                task_id?: unknown;
-                transport?: unknown;
-                work_item_id?: unknown;
-            };
             /** Format: date-time */
             ts: string;
             type: string;
+        };
+        SubagentListItem: {
+            direct_supervisor_agent_id: string | null;
+            identity: components["schemas"]["AgentIdentityView"];
+            latest_brief: components["schemas"]["AgentLatestBrief"] | null;
+            scheduling_posture: components["schemas"]["AgentPostureProjection"];
+            status: components["schemas"]["AgentStatus"];
+            /** Format: date-time */
+            updated_at: string;
+        };
+        SubagentListPage: {
+            limit: number;
+            next_cursor: string | null;
+            subagents: components["schemas"]["SubagentListItem"][];
+        };
+        /**
+         * SwitchWorkspaceRequest
+         * @description Workspace switch request aligned with the `SwitchWorkspaceArgs` contract:
+         *      exactly one of `workspace_id`, `execution_root_id`, or `path`.
+         */
+        SwitchWorkspaceRequest: {
+            /**
+             * @description Legacy compatibility field: `shared_read` remains read-only;
+             *      `exclusive_write` is rejected before mutation with upgrade guidance.
+             * @enum {string|null}
+             */
+            access_mode?: "shared_read" | "exclusive_write" | null;
+            cwd?: string | null;
+            /**
+             * @description Exclusivity flag: `Some(true)` is rejected before mutation;
+             *      `Some(false)` explicitly requests non-exclusive semantics.
+             */
+            exclusive?: boolean | null;
+            execution_root_id?: string | null;
+            /**
+             * @description Desired non-exclusive usage intent (`read` or `write`). Writes are
+             *      non-exclusive and can interfere across concurrent writers; create a
+             *      separate worktree when isolation matters.
+             * @enum {string|null}
+             */
+            intent?: "read" | "write" | null;
+            path?: string | null;
+            workspace_id?: string | null;
+        };
+        /** SwitchWorkspaceResult */
+        SwitchWorkspaceResult: {
+            /**
+             * @description Legacy compatibility field: emitted only as `shared_read` for read-only
+             *      selections; never emitted as `exclusive_write` by non-exclusive servers.
+             * @enum {string|null}
+             */
+            access_mode?: "shared_read" | "exclusive_write" | null;
+            /** @description Advisory warning when another writer already shares this root. */
+            concurrent_write_warning?: string | null;
+            cwd: string;
+            disposition: string;
+            /**
+             * @description Effective workspace access derived from current grants and policy,
+             *      independent of usage intent.
+             * @enum {string|null}
+             */
+            effective_access?: "unauthorized" | "read_only" | "read_write" | null;
+            /**
+             * @description Explicitly `Some(false)` from non-exclusive servers. Absent when
+             *      decoding a response from a legacy server.
+             */
+            exclusive?: boolean | null;
+            execution_root: string;
+            execution_root_id: string;
+            /**
+             * @description Non-exclusive usage intent (`read` or `write`). Absent only when
+             *      decoding a response from a legacy server.
+             * @enum {string|null}
+             */
+            intent?: "read" | "write" | null;
+            /** @enum {string} */
+            projection_kind: "canonical_root" | "git_worktree_root";
+            summary_text?: string | null;
+            workspace_anchor: string;
+            workspace_id: string;
         };
         /** SyncTemplateRemoteSourcesRequest */
         SyncTemplateRemoteSourcesRequest: {
@@ -4910,6 +17249,22 @@ export interface components {
              *      are synchronized.
              */
             source_id?: string | null;
+        };
+        /** TailscaleServeStatus */
+        TailscaleServeStatus: {
+            available: boolean;
+            conflict: boolean;
+            connected: boolean;
+            control_authentication_available: boolean;
+            desired_enabled: boolean;
+            details?: string | null;
+            hostname?: string | null;
+            message: string;
+            serve_url?: string | null;
+            serving: boolean;
+            /** @enum {string} */
+            state: "unavailable" | "stopped" | "logged_out" | "connected" | "serving" | "unknown";
+            status_known: boolean;
         };
         /** @description Baseline request DTO schema. Per-field schemas will be tightened as HTTP envelope and DTO contracts stabilize. */
         TaskInputRequest: {
@@ -4973,6 +17328,27 @@ export interface components {
                     exit_status?: number | null;
                     input_target?: string | null;
                     login?: boolean | null;
+                    output_capture?: {
+                        /** Format: uint64 */
+                        available_disk_bytes?: number | null;
+                        /** Format: uint64 */
+                        decoded_bytes: number;
+                        /** Format: uint64 */
+                        dropped_bytes: number;
+                        /** Format: uint64 */
+                        emitted_bytes: number;
+                        /** Format: uint64 */
+                        execution_quota_bytes: number;
+                        /** @enum {string|null} */
+                        failure_code?: "output_limit_exceeded" | "low_disk_space" | "output_persistence_failed" | null;
+                        /** Format: uint64 */
+                        required_free_disk_bytes?: number | null;
+                        /** Format: uint64 */
+                        retained_bytes: number;
+                        /** Format: uint64 */
+                        retention_limit_bytes: number;
+                        truncated: boolean;
+                    } | null;
                     output_path?: string | null;
                     promoted_from_exec_command?: boolean | null;
                     result_summary?: string | null;
@@ -4983,6 +17359,18 @@ export interface components {
                 } | null;
                 /** Format: date-time */
                 created_at: string;
+                initial_input_delivery?: {
+                    child_agent_id?: string | null;
+                    /** Format: uint64 */
+                    child_incarnation?: number | null;
+                    identity_state: "not_created" | "created" | "unconfirmed";
+                    next_step: string;
+                    reason: string;
+                    recovery_action: "safe_to_redispatch" | "inspect_original_execution" | "hold_and_recheck";
+                    source_message_id?: string | null;
+                    source_turn_id?: string | null;
+                    state: "not_committed" | "committed" | "unknown";
+                } | null;
                 kind: string;
                 model_resolution?: {
                     policy_notes?: string[];
@@ -5008,6 +17396,16 @@ export interface components {
                 /** @enum {string} */
                 status: "queued" | "running" | "cancelling" | "completed" | "failed" | "cancelled" | "interrupted";
                 summary?: string | null;
+                target?: {
+                    agent_id: string;
+                    /**
+                     * Format: uint64
+                     * @description Absent for legacy evidence; must not be filled from a current identity.
+                     */
+                    incarnation?: number | null;
+                    /** @enum {string} */
+                    kind: "child_agent" | "agent_message_wait";
+                } | null;
                 task_id: string;
                 token_usage?: {
                     last_turn?: {
@@ -5035,6 +17433,10 @@ export interface components {
                 wait_policy: "background";
             };
         };
+        /** @enum {string} */
+        TaskKind: "agent_message_wait" | "actor_invocation" | "command_task" | "child_agent_task" | "sleep_job" | "subagent_task" | "worktree_subagent_task";
+        /** Array_of_TaskRecordDto */
+        TaskListResponse: components["schemas"]["TaskRecordDto"][];
         /** TaskOutputResult */
         TaskOutputResult: {
             /** @enum {string} */
@@ -5110,6 +17512,27 @@ export interface components {
                 kind: string;
                 /** Format: uint */
                 output_artifact?: number | null;
+                output_capture?: {
+                    /** Format: uint64 */
+                    available_disk_bytes?: number | null;
+                    /** Format: uint64 */
+                    decoded_bytes: number;
+                    /** Format: uint64 */
+                    dropped_bytes: number;
+                    /** Format: uint64 */
+                    emitted_bytes: number;
+                    /** Format: uint64 */
+                    execution_quota_bytes: number;
+                    /** @enum {string|null} */
+                    failure_code?: "output_limit_exceeded" | "low_disk_space" | "output_persistence_failed" | null;
+                    /** Format: uint64 */
+                    required_free_disk_bytes?: number | null;
+                    /** Format: uint64 */
+                    retained_bytes: number;
+                    /** Format: uint64 */
+                    retention_limit_bytes: number;
+                    truncated: boolean;
+                } | null;
                 output_preview: string;
                 output_truncated: boolean;
                 result_summary?: string | null;
@@ -5139,6 +17562,87 @@ export interface components {
                 } | null;
             };
         };
+        /** @description Keep the original task-list fields while sharing the state/detail target contract. */
+        TaskRecordDto: {
+            agent_id: string;
+            /** Format: date-time */
+            created_at: string;
+            /** @default null */
+            detail: unknown;
+            id: string;
+            kind: components["schemas"]["TaskKind"];
+            parent_message_id?: string | null;
+            /** @default null */
+            recovery: components["schemas"]["TaskRecoverySpec"] | null;
+            status: components["schemas"]["TaskStatus"];
+            summary?: string | null;
+            target?: components["schemas"]["TaskTargetRef"] | null;
+            /** Format: date-time */
+            updated_at: string;
+            work_item_id?: string | null;
+        };
+        TaskRecoverySpec: {
+            /** Format: int64 */
+            after_delivery_rowid?: number | null;
+            authority_class: components["schemas"]["AuthorityClass"];
+            delivery_id?: string | null;
+            /** @constant */
+            kind: "agent_message_wait";
+            message: string;
+            /**
+             * Format: date-time
+             * @description Missing on historical tasks: retain unlimited waiting.
+             */
+            reply_deadline_at?: string | null;
+            /**
+             * Format: uint64
+             * @description Required for runtime-derived replies, never inferred on recovery.
+             */
+            requester_incarnation?: number | null;
+            summary: string;
+            target_agent_id: string;
+        } | {
+            authority_class: components["schemas"]["AuthorityClass"];
+            created_new_subagent: boolean;
+            /** @constant */
+            kind: "agent_invocation";
+            /** @default retain */
+            lifecycle_disposition: components["schemas"]["AgentLifecycleDisposition"];
+            prompt: string;
+            summary: string;
+            target_agent_id?: string | null;
+            workspace_mode: components["schemas"]["ChildAgentWorkspaceMode"];
+        } | {
+            authority_class: components["schemas"]["AuthorityClass"];
+            /** @constant */
+            kind: "child_agent_task";
+            /** @default delete_on_terminal */
+            lifecycle_disposition: components["schemas"]["AgentLifecycleDisposition"];
+            prompt: string;
+            summary: string;
+            workspace_mode: components["schemas"]["ChildAgentWorkspaceMode"];
+        } | {
+            authority_class: components["schemas"]["AuthorityClass"];
+            /** @constant */
+            kind: "subagent_task";
+            prompt: string;
+            summary: string;
+        } | {
+            authority_class: components["schemas"]["AuthorityClass"];
+            /** @constant */
+            kind: "worktree_subagent_task";
+            prompt: string;
+            summary: string;
+        } | {
+            authority_class: components["schemas"]["AuthorityClass"];
+            /** @constant */
+            kind: "command_task";
+            promoted_from_exec_command: boolean;
+            spec: components["schemas"]["CommandTaskSpec"];
+            summary: string;
+        };
+        /** @enum {string} */
+        TaskStatus: "queued" | "running" | "cancelling" | "completed" | "failed" | "cancelled" | "interrupted";
         /** TaskStatusSnapshot */
         TaskStatusSnapshot: {
             child_agent_id?: string | null;
@@ -5191,6 +17695,27 @@ export interface components {
                 exit_status?: number | null;
                 input_target?: string | null;
                 login?: boolean | null;
+                output_capture?: {
+                    /** Format: uint64 */
+                    available_disk_bytes?: number | null;
+                    /** Format: uint64 */
+                    decoded_bytes: number;
+                    /** Format: uint64 */
+                    dropped_bytes: number;
+                    /** Format: uint64 */
+                    emitted_bytes: number;
+                    /** Format: uint64 */
+                    execution_quota_bytes: number;
+                    /** @enum {string|null} */
+                    failure_code?: "output_limit_exceeded" | "low_disk_space" | "output_persistence_failed" | null;
+                    /** Format: uint64 */
+                    required_free_disk_bytes?: number | null;
+                    /** Format: uint64 */
+                    retained_bytes: number;
+                    /** Format: uint64 */
+                    retention_limit_bytes: number;
+                    truncated: boolean;
+                } | null;
                 output_path?: string | null;
                 promoted_from_exec_command?: boolean | null;
                 result_summary?: string | null;
@@ -5201,6 +17726,18 @@ export interface components {
             } | null;
             /** Format: date-time */
             created_at: string;
+            initial_input_delivery?: {
+                child_agent_id?: string | null;
+                /** Format: uint64 */
+                child_incarnation?: number | null;
+                identity_state: "not_created" | "created" | "unconfirmed";
+                next_step: string;
+                reason: string;
+                recovery_action: "safe_to_redispatch" | "inspect_original_execution" | "hold_and_recheck";
+                source_message_id?: string | null;
+                source_turn_id?: string | null;
+                state: "not_committed" | "committed" | "unknown";
+            } | null;
             kind: string;
             model_resolution?: {
                 policy_notes?: string[];
@@ -5226,6 +17763,16 @@ export interface components {
             /** @enum {string} */
             status: "queued" | "running" | "cancelling" | "completed" | "failed" | "cancelled" | "interrupted";
             summary?: string | null;
+            target?: {
+                agent_id: string;
+                /**
+                 * Format: uint64
+                 * @description Absent for legacy evidence; must not be filled from a current identity.
+                 */
+                incarnation?: number | null;
+                /** @enum {string} */
+                kind: "child_agent" | "agent_message_wait";
+            } | null;
             task_id: string;
             token_usage?: {
                 last_turn?: {
@@ -5312,6 +17859,27 @@ export interface components {
                     exit_status?: number | null;
                     input_target?: string | null;
                     login?: boolean | null;
+                    output_capture?: {
+                        /** Format: uint64 */
+                        available_disk_bytes?: number | null;
+                        /** Format: uint64 */
+                        decoded_bytes: number;
+                        /** Format: uint64 */
+                        dropped_bytes: number;
+                        /** Format: uint64 */
+                        emitted_bytes: number;
+                        /** Format: uint64 */
+                        execution_quota_bytes: number;
+                        /** @enum {string|null} */
+                        failure_code?: "output_limit_exceeded" | "low_disk_space" | "output_persistence_failed" | null;
+                        /** Format: uint64 */
+                        required_free_disk_bytes?: number | null;
+                        /** Format: uint64 */
+                        retained_bytes: number;
+                        /** Format: uint64 */
+                        retention_limit_bytes: number;
+                        truncated: boolean;
+                    } | null;
                     output_path?: string | null;
                     promoted_from_exec_command?: boolean | null;
                     result_summary?: string | null;
@@ -5322,6 +17890,18 @@ export interface components {
                 } | null;
                 /** Format: date-time */
                 created_at: string;
+                initial_input_delivery?: {
+                    child_agent_id?: string | null;
+                    /** Format: uint64 */
+                    child_incarnation?: number | null;
+                    identity_state: "not_created" | "created" | "unconfirmed";
+                    next_step: string;
+                    reason: string;
+                    recovery_action: "safe_to_redispatch" | "inspect_original_execution" | "hold_and_recheck";
+                    source_message_id?: string | null;
+                    source_turn_id?: string | null;
+                    state: "not_committed" | "committed" | "unknown";
+                } | null;
                 kind: string;
                 model_resolution?: {
                     policy_notes?: string[];
@@ -5347,6 +17927,16 @@ export interface components {
                 /** @enum {string} */
                 status: "queued" | "running" | "cancelling" | "completed" | "failed" | "cancelled" | "interrupted";
                 summary?: string | null;
+                target?: {
+                    agent_id: string;
+                    /**
+                     * Format: uint64
+                     * @description Absent for legacy evidence; must not be filled from a current identity.
+                     */
+                    incarnation?: number | null;
+                    /** @enum {string} */
+                    kind: "child_agent" | "agent_message_wait";
+                } | null;
                 task_id: string;
                 token_usage?: {
                     last_turn?: {
@@ -5374,9 +17964,36 @@ export interface components {
                 wait_policy: "background";
             };
         };
+        /** @enum {string} */
+        TaskTargetKind: "child_agent" | "agent_message_wait";
+        TaskTargetRef: {
+            agent_id: string;
+            /**
+             * Format: uint64
+             * @description Absent for legacy evidence; must not be filled from a current identity.
+             */
+            incarnation?: number | null;
+            kind: components["schemas"]["TaskTargetKind"];
+        };
+        /**
+         * TimerContentPatch
+         * @description Omitted fields are unchanged; an explicit null clears the value.
+         */
+        TimerContentPatch: {
+            instruction?: string | null;
+            /** @description Legacy alias for instruction; do not send both. */
+            summary?: string | null;
+            title?: string | null;
+        };
         /** TimerRecord */
         TimerRecord: {
             agent_id: string;
+            calendar?: {
+                /** @description A standard five-field cron expression. */
+                expression: string;
+                /** @description An IANA timezone name, for example `America/Los_Angeles`. */
+                timezone: string;
+            } | null;
             /** Format: date-time */
             created_at: string;
             /** Format: uint64 */
@@ -5387,6 +18004,7 @@ export interface components {
              */
             fire_count: number;
             id: string;
+            instruction?: string | null;
             /** Format: uint64 */
             interval_ms?: number | null;
             /**
@@ -5399,13 +18017,25 @@ export interface components {
              * @default null
              */
             next_fire_at: string | null;
+            /**
+             * Format: uint64
+             * @description Frozen time until the next non-calendar trigger, in milliseconds.
+             */
+            paused_remaining_ms?: number | null;
             repeat: boolean;
+            /**
+             * Format: uint64
+             * @description Fences scheduler producers across a pause, even if resumed at the same instant.
+             */
+            schedule_generation?: number;
             /**
              * @default active
              * @enum {string}
              */
-            status: "active" | "completed" | "cancelled";
+            status: "active" | "paused" | "completed" | "cancelled";
+            /** @description Legacy alias for `instruction`. */
             summary?: string | null;
+            title?: string | null;
         };
         /** ToolExecutionArtifactContent */
         ToolExecutionArtifactContent: {
@@ -5420,6 +18050,14 @@ export interface components {
             agent_id: string;
             /** @enum {string} */
             authority_class: "operator_instruction" | "runtime_instruction" | "integration_signal" | "external_evidence";
+            call_binding?: {
+                assistant_round_id: string;
+                /** Format: uint64 */
+                incarnation: number;
+                /** Format: uint */
+                model_output_budget: number;
+                tool_call_id: string;
+            } | null;
             /**
              * Format: date-time
              * @default null
@@ -5437,7 +18075,7 @@ export interface components {
             invocation_surface?: string | null;
             output: unknown;
             /** @enum {string} */
-            status: "deferred" | "success" | "error" | "interrupted";
+            status: "pending" | "deferred" | "success" | "error" | "interrupted";
             summary: string;
             tool_name: string;
             turn_id?: string | null;
@@ -5448,8 +18086,69 @@ export interface components {
             turn_index: number;
             work_item_id?: string | null;
         };
+        /**
+         * TurnContentDeletion
+         * @description Successful deletion outcome. `already_deleted` retries keep the first
+         *      timestamp and bump no revision.
+         */
+        TurnContentDeletion: {
+            agent_id: string;
+            already_deleted: boolean;
+            content_deleted_at: string;
+            /** Format: uint */
+            invalidated_episodes: number;
+            /** Format: uint */
+            removed_evidence: number;
+            /** Format: uint64 */
+            revision: number;
+            turn_id: string;
+            /** Format: uint64 */
+            turn_index: number;
+        };
+        /**
+         * TurnContentDeletionPreview
+         * @description Confirmation impact scope for a turn deletion. Never carries bodies.
+         */
+        TurnContentDeletionPreview: {
+            agent_id: string;
+            already_deleted: boolean;
+            /** Format: uint */
+            brief_count: number;
+            content_deleted_at?: string | null;
+            /**
+             * @description Human-readable handling notes for derived content (episodes,
+             *      compression, search index, artifacts). No bodies.
+             */
+            derived_handling: string[];
+            /** Format: uint */
+            input_count: number;
+            /** Format: uint64 */
+            revision: number;
+            /** Format: uint */
+            tool_execution_count: number;
+            /** Format: uint */
+            transcript_count: number;
+            turn_id: string;
+            /** Format: uint64 */
+            turn_index: number;
+        };
         /** @description Baseline request DTO schema. Per-field schemas will be tightened as HTTP envelope and DTO contracts stabilize. */
         UninstallSkillRequest: {
+            [key: string]: unknown;
+        };
+        /** @description Per-Agent unsafe_event_gap body for event pages and per-Agent SSE. Emitted when a page or replay position reaches an event the daemon cannot safely classify (unknown typed kind, schema mismatch, future version, or corrupt row). Carries no event bodies. Distinct from cursor_not_found: the owning Agent stays blocked at this gap until an authoritative snapshot or a compatible runtime version resolves it; other Agents are unaffected. */
+        UnsafeEventGapError: {
+            agent_id: string;
+            /** @constant */
+            code: "unsafe_event_gap";
+            error: string;
+            event_log_epoch: string;
+            event_seq: number;
+            kind: string;
+            /** @constant */
+            ok: false;
+            reason: string;
+        } & {
             [key: string]: unknown;
         };
         /** ReconcileSkillRequest */
@@ -5487,10 +18186,15 @@ export interface components {
                 text: string;
             }[] | null;
         };
+        /** @enum {string} */
+        WaitingReason: "awaiting_operator_input" | "awaiting_external_change" | "awaiting_task_result" | "awaiting_timer";
         /** WorkItemRecord */
         WorkItemRecord: {
             agent_id: string;
+            /** @description Descriptive note; never used as a scheduling gate. */
             blocked_by?: string | null;
+            /** @description Historical wait-derived blocker metadata. New waits do not write it. */
+            blocked_by_wait_id?: string | null;
             completion_intent?: {
                 /** Format: date-time */
                 created_at: string;
@@ -5512,6 +18216,14 @@ export interface components {
             created_at: string;
             id: string;
             objective: string;
+            /**
+             * Format: date-time
+             * @description Stable entry timestamp of the current manual park (`blocked_by` set or
+             *      `plan_status == NeedsInput`). Stamped on entering the park and cleared
+             *      when leaving it, so attention `since` stays stable across unrelated
+             *      objective/todo edits.
+             */
+            parked_at?: string | null;
             plan_artifact?: {
                 /** Format: uint64 */
                 bytes: number;
@@ -5531,7 +18243,10 @@ export interface components {
             } | null;
             /** @enum {string} */
             plan_status: "draft" | "ready" | "needs_input";
-            /** Format: date-time */
+            /**
+             * Format: date-time
+             * @description Historical blocker recheck deadline; no longer scheduled.
+             */
             recheck_at?: string | null;
             /** Format: date-time */
             recheck_consumed_at?: string | null;
@@ -5569,6 +18284,325 @@ export interface components {
             }[];
             /** @default agent_home */
             workspace_id: string;
+        };
+        /** @enum {string} */
+        WorkspaceAccessMode: "shared_read" | "exclusive_write";
+        /** WorkspaceListResponse */
+        WorkspaceListResponse: {
+            agent_id?: string | null;
+            workspaces: {
+                active: boolean;
+                repo_name?: string | null;
+                workspace_alias?: string | null;
+                workspace_anchor: string;
+                workspace_id: string;
+            }[];
+        };
+        /** @enum {string} */
+        WorkspaceProjectionKind: "canonical_root" | "git_worktree_root";
+        /**
+         * @description Typed metadata for workspace projections, replacing untyped `serde_json::Value`.
+         *      Uses `untagged` serde for backward compatibility with previously serialized JSON.
+         */
+        WorkspaceProjectionMetadata: components["schemas"]["ManagedWorktreeProjectionMetadata"] | components["schemas"]["ExistingGitWorktreeProjectionMetadata"];
+        /** WorkspaceReconcileReport */
+        WorkspaceReconcileReport: {
+            applied: boolean;
+            batch_id: string;
+            roots: {
+                evidence: string;
+                execution_root_id: string;
+                next_step: string;
+                /** @enum {string} */
+                outcome: "eligible" | "archived" | "already_removed" | "present" | "referenced" | "repository_identity_unproven" | "uncertain" | "failed";
+                released_occupancy_ids?: string[];
+            }[];
+            summary: {
+                /** Format: uint */
+                already_removed: number;
+                /** Format: uint */
+                archived: number;
+                /** Format: uint */
+                eligible: number;
+                /** Format: uint */
+                failed: number;
+                /** Format: uint */
+                present: number;
+                /** Format: uint */
+                referenced: number;
+                /**
+                 * Format: uint
+                 * @default 0
+                 */
+                repository_identity_unproven: number;
+                /** Format: uint */
+                uncertain: number;
+            };
+            workspace_id: string;
+        };
+        /**
+         * WorkspaceReconcileRequest
+         * @description One workspace, with a read-only default. The wire request deliberately has
+         *      no field for a previous preview or a caller-selected list of roots.
+         */
+        WorkspaceReconcileRequest: {
+            /** @default false */
+            apply: boolean;
+        };
+        /** WorkspaceRepairResponse */
+        WorkspaceRepairResponse: {
+            /** Format: uint32 */
+            changed_rows: number;
+            expected_workspace_id: string;
+            old_workspace_id?: string | null;
+            operator_hint?: string | null;
+            reason?: string | null;
+            /** @enum {string} */
+            status: "repaired" | "unchanged" | "blocked";
+        };
+        /** WorkspaceStateResult */
+        WorkspaceStateResult: {
+            /**
+             * @description Public wire/tool view of an agent's active workspace projection.
+             *
+             *      Exposes `intent: read|write`, `exclusive: false`, and independent
+             *      `effective_access` without advertising legacy `exclusive_write` as a new
+             *      write response, while still decoding legacy server payloads that only sent
+             *      `access_mode`.
+             */
+            active?: {
+                /**
+                 * @description Legacy compatibility field: emitted only as `shared_read` for read-only
+                 *      selections; never emitted as `exclusive_write` by non-exclusive servers.
+                 * @enum {string|null}
+                 */
+                access_mode?: "shared_read" | "exclusive_write" | null;
+                cwd: string;
+                /**
+                 * @description Effective workspace access derived from current grants and execution policy.
+                 *
+                 *      Missing authorization (`Unauthorized`) never defaults to write, and intent
+                 *      can only narrow access — never elevate `Unauthorized` or `ReadOnly`.
+                 * @enum {string|null}
+                 */
+                effective_access?: "unauthorized" | "read_only" | "read_write" | null;
+                exclusive?: boolean | null;
+                execution_root: string;
+                execution_root_id: string;
+                /**
+                 * @description Non-exclusive usage intent derived from a workspace selection, task, or execution.
+                 *
+                 *      Intent describes what a holder plans to do on a root; it never grants access
+                 *      and never elevates a read-only or missing authorization.
+                 * @enum {string|null}
+                 */
+                intent?: "read" | "write" | null;
+                occupancy_id?: string | null;
+                /** @enum {string} */
+                projection_kind: "canonical_root" | "git_worktree_root";
+                projection_metadata?: ({
+                    original_branch: string;
+                    original_cwd: string;
+                    worktree_branch: string;
+                    worktree_path: string;
+                } | {
+                    worktree_root: string;
+                }) | null;
+                workspace_anchor: string;
+                workspace_id: string;
+            } | null;
+            agent_id: string;
+            attached_workspace_ids: string[];
+            execution_roots: {
+                /** Format: date-time */
+                created_at: string;
+                execution_root_id: string;
+                filesystem_path: string;
+                /** Format: date-time */
+                removed_at?: string | null;
+                /** @enum {string} */
+                root_kind: "canonical_root" | "git_worktree_root";
+                workspace_id: string;
+                worktree?: {
+                    authorized_agent_ids?: string[];
+                    /**
+                     * @description Live availability observed during state inspection (`available`,
+                     *      `removed`, or `unavailable`). Persisted registrations leave this `None`.
+                     * @enum {string|null}
+                     */
+                    availability?: "available" | "removed" | "unavailable" | null;
+                    branch?: string | null;
+                    branch_ref?: string | null;
+                    /** @default false */
+                    detached: boolean;
+                    /**
+                     * @description Identity collected when registering both the checkout and its Git
+                     *      administrative state. A Git path or branch can be reused by a new checkout.
+                     */
+                    generation?: {
+                        /** Format: date-time */
+                        checkout_birth: string;
+                        /** Format: date-time */
+                        repository_birth: string;
+                        token: string;
+                    } | null;
+                    git_common_dir?: string | null;
+                    git_dir?: string | null;
+                    head_commit?: string | null;
+                    last_cleanup?: {
+                        changed_files?: string[];
+                        error?: string | null;
+                        /** Format: date-time */
+                        inspected_at: string;
+                        status: string;
+                    } | null;
+                    /** @enum {string} */
+                    provenance: "runtime_created" | "discovered";
+                    registered_by_agent_id?: string | null;
+                    /**
+                     * Format: uint64
+                     * @description Creating agent's identity generation captured at registration. Reclaim
+                     *      retains it with the registration provenance while validating the current
+                     *      Git identity and authorized owner before removal.
+                     */
+                    registered_by_incarnation?: number | null;
+                    /**
+                     * @description A generation token for historical cleanup, or a non-replayable
+                     *      `explicit:` operation ID (never proof of the original checkout).
+                     */
+                    removal_intent?: string | null;
+                    requested_base_ref?: string | null;
+                    resolved_base_commit?: string | null;
+                } | null;
+            }[];
+            /**
+             * @description Legacy occupancy list retained empty by non-exclusive servers for wire
+             *      compatibility during rollout.
+             * @default []
+             */
+            occupancies: {
+                /** @enum {string} */
+                access_mode: "shared_read" | "exclusive_write";
+                /** Format: date-time */
+                acquired_at: string;
+                execution_root_id: string;
+                holder_agent_id: string;
+                occupancy_id: string;
+                /** Format: date-time */
+                released_at?: string | null;
+                workspace_id: string;
+            }[];
+            summary_text?: string | null;
+            /**
+             * @description Derived non-exclusive usage view for visible workspaces/roots
+             *      (`intent: read|write`, `exclusive: false`, completeness, and concurrent
+             *      writer warnings), filtered by display visibility.
+             */
+            usage?: {
+                /** @enum {string} */
+                completeness: "complete" | "incomplete";
+                /**
+                 * @description Advisory warning when multiple writers share this root; never blocks
+                 *      or requires confirmation.
+                 */
+                concurrent_write_warning?: string | null;
+                /** @description Always `false` under non-exclusive multi-writer semantics. */
+                exclusive: boolean;
+                execution_root_id?: string | null;
+                /** @default false */
+                has_redacted_write_intent: boolean;
+                holders: {
+                    agent_id: string;
+                    /**
+                     * @description Always `false`: writes are non-exclusive and concurrent authorized
+                     *      writers may interfere; use separate worktrees when isolation matters.
+                     */
+                    exclusive: boolean;
+                    execution_root_id?: string | null;
+                    execution_root_path?: string | null;
+                    /** Format: uint64 */
+                    incarnation?: number | null;
+                    /**
+                     * @description Non-exclusive usage intent (`read` or `write`). Never grants access.
+                     * @enum {string}
+                     */
+                    intent: "read" | "write";
+                    reasons: ({
+                        exclusive: boolean;
+                        execution_root_id: string;
+                        /**
+                         * @description Non-exclusive usage intent derived from a workspace selection, task, or execution.
+                         *
+                         *      Intent describes what a holder plans to do on a root; it never grants access
+                         *      and never elevates a read-only or missing authorization.
+                         * @enum {string}
+                         */
+                        intent: "read" | "write";
+                        /** @constant */
+                        kind: "active_selection";
+                        /** @enum {string} */
+                        projection_kind: "canonical_root" | "git_worktree_root";
+                    } | {
+                        /** @constant */
+                        kind: "legacy_worktree_session";
+                        worktree_path?: string | null;
+                    } | {
+                        /** @constant */
+                        kind: "nonterminal_task";
+                        status: string;
+                        task_id: string;
+                        task_kind: string;
+                    } | {
+                        execution_id: string;
+                        /** @constant */
+                        kind: "in_flight_execution";
+                        source: string;
+                        state: string;
+                    })[];
+                    root_generation?: string | null;
+                    workspace_id: string;
+                }[];
+                /**
+                 * Format: uint
+                 * @default 0
+                 */
+                redacted_holder_count: number;
+                /**
+                 * Format: uint
+                 * @default 0
+                 */
+                uncertainty_count: number;
+                uncertainty_kinds?: string[];
+                workspace_id: string;
+            }[];
+            /**
+             * @description Explicit server capability proof for non-exclusive multi-writer
+             *      semantics (#5844). Absent on older servers.
+             */
+            workspace_capabilities?: {
+                /**
+                 * @description True when multiple authorized writers may concurrently select and write
+                 *      to the same execution root without write-lock exclusion.
+                 */
+                non_exclusive_write: boolean;
+                /**
+                 * @description True when usage views expose `intent: read|write`, `exclusive: false`,
+                 *      and independent `effective_access`.
+                 */
+                usage_intent_surface: boolean;
+            } | null;
+            workspaces: {
+                /** Format: date-time */
+                created_at: string;
+                owner_agent_id?: string | null;
+                repo_name?: string | null;
+                /** Format: date-time */
+                updated_at: string;
+                workspace_alias?: string | null;
+                workspace_anchor: string;
+                workspace_id: string;
+                workspace_kind?: string | null;
+            }[];
         };
     };
     responses: never;
@@ -5617,7 +18651,7 @@ export interface operations {
             };
         };
     };
-    listAgents: {
+    briefReadStates: {
         parameters: {
             query?: never;
             header?: never;
@@ -5626,13 +18660,63 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Successful JSON response. Baseline schema is intentionally loose until per-route response DTO contracts are stabilized. */
+            /** @description Successful JSON response using a stable DTO schema. */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["JsonValue"];
+                    "application/json": components["schemas"]["BriefReadStates"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    listAgents: {
+        parameters: {
+            query?: {
+                /** @description Exact canonical lineage parent agent id; matches canonical lineage only and never returns supervision-only children. */
+                lineage_parent?: string;
+                /** @description Exact direct supervisor agent id; returns direct supervision children (non-recursive) including alive non-hot children. */
+                supervisor_id?: string;
+                /** @description Include alive non-hot visible entries excluded from the default hot roster (excludes deleted/retired identities and never expands authorization). */
+                all?: boolean;
+                /**
+                 * @deprecated
+                 * @description Legacy alias for lineage_parent; prefer lineage_parent.
+                 */
+                parent?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentListResponse"];
                 };
             };
             /** @description Client error JSON response. */
@@ -5695,7 +18779,10 @@ export interface operations {
     };
     getAgent: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Response detail level. compact is the default and returns the lightweight projection. full is deprecated (#5336): it returns the complete AgentSummary read model during the deprecation window and will be removed in a future breaking release; prefer compact plus dedicated detail queries (model, state, tasks, work-items, timers, briefs, transcript, queue dispositions). */
+                detail?: "compact" | "full";
+            };
             header?: never;
             path: {
                 /** @description Agent id. */
@@ -5712,6 +18799,177 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["JsonValue"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    agentAvatar: {
+        parameters: {
+            query?: {
+                /** @description Omission permanently selects this exact version, not latest. Unknown or repeated parameters return 400. */
+                version?: "light-mech-1-vivid-2";
+                /** @description Explicit artwork only; the server does not read runtime status. */
+                expression?: "neutral" | "focused" | "questioning" | "waiting" | "sleeping";
+                format?: "png" | "svg";
+                /** @description PNG pixel dimensions. SVG uses viewBox 0 0 100 100 and rejects size. */
+                size?: 32 | 64 | 128 | 256 | 512;
+            };
+            header?: {
+                /** @description Compare the actual image byte ETag, after authenticating and checking the target. */
+                "If-None-Match"?: string;
+            };
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Built-in SVG or PNG, at most 2 MiB. No user strings or external resources. */
+            200: {
+                headers: {
+                    "Cache-Control"?: "private, no-cache";
+                    /** @description Strong SHA-256 ETag of actual bytes. */
+                    ETag?: string;
+                    "X-Content-Type-Options"?: "nosniff";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "image/png": string;
+                    "image/svg+xml": string;
+                };
+            };
+            /** @description Not modified. No response body; authorization and target access were rechecked. */
+            304: {
+                headers: {
+                    "Cache-Control"?: "private, no-cache";
+                    ETag?: string;
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unknown, repeated, or invalid semantic parameter, or invalid Agent ID. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Bounded image generation capacity exhausted. Retry later. */
+            503: {
+                headers: {
+                    "Retry-After"?: "1";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Existing session and Agent access errors; never image content. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    markBriefRead: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MarkBriefReadRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MarkBriefReadResult"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    briefReadState: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BriefReadState"];
                 };
             };
             /** @description Client error JSON response. */
@@ -5854,6 +19112,141 @@ export interface operations {
             };
             /** @description Server error JSON response. */
             "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    agentConversation: {
+        parameters: {
+            query?: {
+                /** @description Bounded page size. */
+                limit?: number;
+                /** @description Opaque pagination cursor returned by the preceding page. */
+                before?: string;
+                /** @description Opaque forward history cursor. Mutually exclusive with before; not a stream checkpoint. */
+                after?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConversationSummaryResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    agentConversationLocate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConversationLocateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConversationLocateResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    agentConversationStream: {
+        parameters: {
+            query?: {
+                /** @description Opaque conversation checkpoint. Last-Event-ID takes precedence when both are supplied. */
+                after?: string;
+                /** @description Maximum canonical ledger events recovered in one batch. */
+                limit?: number;
+                /** @description Maximum active-turn activity items recovered across one batch. */
+                activity_limit?: number;
+            };
+            header?: {
+                /** @description Opaque conversation checkpoint from the last fully consumed checkpoint event. */
+                "Last-Event-ID"?: string;
+            };
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Server-Sent Events stream. Each data frame contains a StreamEventEnvelope JSON object. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/event-stream": string;
+                };
+            };
+            /** @description Client error before stream establishment. */
+            "4XX": {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -6024,6 +19417,49 @@ export interface operations {
             };
         };
     };
+    agentMessageWithdraw: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+                /** @description Message id. */
+                message_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InputWithdrawal"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     agentMessagesBatchGet: {
         parameters: {
             query?: never;
@@ -6069,6 +19505,47 @@ export interface operations {
             };
         };
     };
+    agentModel: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response. Baseline schema is intentionally loose until per-route response DTO contracts are stabilized. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JsonValue"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     agentProjectionSnapshot: {
         parameters: {
             query?: never;
@@ -6088,6 +19565,227 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AgentProjectionSnapshot"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    agentQueueMessages: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["QueueMessagesPage"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    agentQueueMessageInspect: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+                /** @description Message id. */
+                message_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["QueueMessageInspection"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    agentQueueMessageDiscard: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+                /** @description Message id. */
+                message_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DiscardQueueMessageRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DiscardQueueMessageResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    agentQueueMessageInject: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+                /** @description Message id. */
+                message_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["InjectQueueMessageRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InjectQueueMessageResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    agentQueueMessagePromote: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+                /** @description Message id. */
+                message_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PromoteQueueMessageResponse"];
                 };
             };
             /** @description Client error JSON response. */
@@ -6237,7 +19935,10 @@ export interface operations {
     };
     agentStatus: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Response detail level. compact is the default and returns the lightweight projection. full is deprecated (#5336): it returns the complete AgentSummary read model during the deprecation window and will be removed in a future breaking release; prefer compact plus dedicated detail queries (model, state, tasks, work-items, timers, briefs, transcript, queue dispositions). */
+                detail?: "compact" | "full";
+            };
             header?: never;
             path: {
                 /** @description Agent id. */
@@ -6276,9 +19977,14 @@ export interface operations {
             };
         };
     };
-    agentTasks: {
+    listSubagents: {
         parameters: {
-            query?: never;
+            query?: {
+                filter?: "folded" | "active" | "all";
+                limit?: number;
+                /** @description Opaque next_cursor from a page for the same supervisor and filter. */
+                cursor?: string;
+            };
             header?: never;
             path: {
                 /** @description Agent id. */
@@ -6288,13 +19994,59 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Successful JSON response. Baseline schema is intentionally loose until per-route response DTO contracts are stabilized. */
+            /** @description Successful JSON response using a stable DTO schema. */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["JsonValue"];
+                    "application/json": components["schemas"]["SubagentListPage"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    agentTasks: {
+        parameters: {
+            query?: {
+                /** @description Select active tasks or terminal history. */
+                status?: "active" | "terminal";
+                /** @description Active tasks default to 50; terminal tasks default to and are capped at 20. */
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TaskListResponse"];
                 };
             };
             /** @description Client error JSON response. */
@@ -6405,7 +20157,12 @@ export interface operations {
     };
     agentTimers: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Select all records, nonterminal active records, or terminal history before limiting. */
+                status?: "all" | "active" | "terminal";
+                /** @description Maximum number of selected records; defaults to 50. */
+                limit?: number;
+            };
             header?: never;
             path: {
                 /** @description Agent id. */
@@ -6702,9 +20459,151 @@ export interface operations {
             };
         };
     };
-    agentWorkItems: {
+    agentConversationActivities: {
+        parameters: {
+            query?: {
+                /** @description Bounded page size. */
+                limit?: number;
+                /** @description Opaque pagination cursor returned by the preceding page. */
+                before?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+                /** @description Native turn id. */
+                turn_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConversationActivityResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    agentTurnContentDelete: {
+        parameters: {
+            query?: {
+                /** @description Optional turn summary revision captured at confirmation time. Deletion re-validates it and fails closed on drift, so content added after confirmation is never deleted silently. */
+                expected_revision?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+                /** @description Native turn id. */
+                turn_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TurnContentDeletion"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    agentTurnDeletionPreview: {
         parameters: {
             query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+                /** @description Native turn id. */
+                turn_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TurnContentDeletionPreview"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    agentWorkItems: {
+        parameters: {
+            query?: {
+                /** @description Select all records, nonterminal active records, or terminal history before limiting. */
+                status?: "all" | "active" | "terminal";
+                /** @description Maximum number of selected records; defaults to 50. */
+                limit?: number;
+            };
             header?: never;
             path: {
                 /** @description Agent id. */
@@ -6865,6 +20764,216 @@ export interface operations {
             };
         };
     };
+    deviceLoginCancel: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DeviceLoginCancelRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeviceLoginCancelResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    deviceLoginDecision: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DeviceLoginDecisionRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeviceLoginDecisionResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    deviceLoginLookup: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DeviceLoginLookupRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeviceLoginLookupResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    deviceLoginPoll: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DeviceLoginPollRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response. Baseline schema is intentionally loose until per-route response DTO contracts are stabilized. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JsonValue"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    deviceLoginStart: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DeviceLoginStartRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeviceLoginStartResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     authMethod: {
         parameters: {
             query?: never;
@@ -6874,13 +20983,219 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Successful JSON response. Baseline schema is intentionally loose until per-route response DTO contracts are stabilized. */
+            /** @description Successful JSON response using a stable DTO schema. */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["JsonValue"];
+                    "application/json": components["schemas"]["AuthMethodResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    pairingIssue: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PairingIssueResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    pairingRedeem: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PairingRedeemRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SessionResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    pairingRedeemNative: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PairingRedeemRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NativeSessionResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    sessionExchange: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SessionExchangeRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SessionResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    sessionExchangeNative: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SessionExchangeRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NativeSessionResponse"];
                 };
             };
             /** @description Client error JSON response. */
@@ -6912,13 +21227,13 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Successful JSON response. Baseline schema is intentionally loose until per-route response DTO contracts are stabilized. */
+            /** @description Successful JSON response using a stable DTO schema. */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["JsonValue"];
+                    "application/json": components["schemas"]["CurrentUserResponse"];
                 };
             };
             /** @description Client error JSON response. */
@@ -6945,7 +21260,10 @@ export interface operations {
         parameters: {
             query?: never;
             header?: never;
-            path?: never;
+            path: {
+                /** @description Provider id taken verbatim from `GET /api/models/providers`. */
+                provider: string;
+            };
             cookie?: never;
         };
         requestBody?: never;
@@ -7017,7 +21335,7 @@ export interface operations {
             };
         };
     };
-    callbackEnqueue: {
+    callbackWake: {
         parameters: {
             query?: never;
             header?: never;
@@ -7062,29 +21380,198 @@ export interface operations {
             };
         };
     };
-    callbackWake: {
+    createContentReport: {
         parameters: {
             query?: never;
             header?: never;
-            path: {
-                /** @description Opaque callback capability token. This is a secret and must not be exposed in examples. */
-                callback_token: string;
-            };
+            path?: never;
             cookie?: never;
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["CallbackBody"];
+                "application/json": components["schemas"]["CreateContentReportRequest"];
             };
         };
         responses: {
-            /** @description Successful JSON response. Baseline schema is intentionally loose until per-route response DTO contracts are stabilized. */
+            /** @description Successful JSON response using a stable DTO schema. */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["JsonValue"];
+                    "application/json": components["schemas"]["CreateContentReportResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    listAgentDeletions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentDeletionListResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    listDeletionResources: {
+        parameters: {
+            query?: {
+                deletion_id?: string;
+                incarnation?: number;
+                include_incomplete?: boolean;
+                execution_root_id?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeletionResources"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    retryDeletionResource: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RetryDeletionResource"];
+            };
+        };
+        responses: {
+            /** @description Retry accepted; inspect the original deletion for the outcome. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        accepted: boolean;
+                    };
+                };
+            };
+            /** @description Stale version or ineligible resource. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    getAgentDeletionRecord: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentDeletionRecordResponse"];
                 };
             };
             /** @description Client error JSON response. */
@@ -7190,6 +21677,486 @@ export interface operations {
             };
         };
     };
+    listAcpInteractions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response. Baseline schema is intentionally loose until per-route response DTO contracts are stabilized. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JsonValue"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    resolveAcpInteraction: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response. Baseline schema is intentionally loose until per-route response DTO contracts are stabilized. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JsonValue"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    setAgentAcpModel: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SetAgentAcpModelRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response. Baseline schema is intentionally loose until per-route response DTO contracts are stabilized. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JsonValue"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    refreshAgentAcpModels: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response. Baseline schema is intentionally loose until per-route response DTO contracts are stabilized. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JsonValue"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    preflightAgentCleanup: {
+        parameters: {
+            query: {
+                /** @description Exact target identity incarnation to check against durable runtime state. */
+                expected_incarnation: number;
+            };
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentCleanupPreflightResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    listAgentConnectors: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpInstallationListResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    ensureAgentConnectorBinding: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+                /** @description Connector ID. */
+                connector_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConnectorBindingUpsertRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectorBindingWriteResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    removeAgentConnectorBinding: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+                /** @description Connector ID. */
+                connector_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConnectorBindingRemoveRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectorBindingRemoveResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    syncAgentConnector: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+                /** @description Connector ID. */
+                connector_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectorSyncResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    listAgentConnectorTools: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+                /** @description Connector ID. */
+                connector_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpToolListResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    callAgentConnectorTool: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+                /** @description Connector ID. */
+                connector_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["McpToolCallRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpToolCallResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     controlAgent: {
         parameters: {
             query?: never;
@@ -7213,6 +22180,50 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["JsonValue"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    agentConversationShadowDiagnostics: {
+        parameters: {
+            query?: {
+                /** @description Maximum recent canonical turns compared. The server applies the bounded maximum. */
+                turn_limit?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConversationShadowDiagnostics"];
                 };
             };
             /** @description Client error JSON response. */
@@ -7411,6 +22422,185 @@ export interface operations {
             };
         };
     };
+    preflightDeletionPolicyMigration: {
+        parameters: {
+            query: {
+                /** @description Exact target identity incarnation to check against durable runtime state. */
+                expected_incarnation: number;
+                /** @description Original paused pre-handoff deletion job ID. */
+                deletion_id: string;
+                /** @description Target handoff policy version (defaults to 2). */
+                target_policy_version?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeletionPolicyMigrationPreflightResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    inspectAgentDeletionRepair: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentDeletionRepairResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    applyAgentDeletionRepair: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AgentDeletionRepairRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentDeletionRepairResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    resolveAgentDeletion: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ResolveAgentDeletionRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentDeletionResolveResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     agentDetail: {
         parameters: {
             query?: never;
@@ -7430,6 +22620,956 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AgentDetail"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    controlEnqueueAgent: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional ambient caller declaration for audit provenance. Declared caller context never grants or restricts peer access; malformed declarations fail closed. */
+                "x-holon-caller-agent-id"?: string;
+            };
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ControlAgentEnqueueRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EnqueueResult"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    listExternalTriggers: {
+        parameters: {
+            query?: {
+                limit?: number;
+                cursor?: string;
+                fingerprint?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExternalTriggerListResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    ensureExternalTrigger: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    "Cache-Control": "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExternalTriggerEnsureResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    revokeExternalTrigger: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["ExternalTriggerRevokeRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExternalTriggerRevokeResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    revealExternalTrigger: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response. Baseline schema is intentionally loose until per-route response DTO contracts are stabilized. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JsonValue"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    ackInboxEntries: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional ambient caller declaration. A declared caller may only access its own inbox; control authentication is still required. */
+                "x-holon-caller-agent-id"?: string;
+            };
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["InboxAckRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InboxAckResponse"];
+                };
+            };
+            /** @description position_beyond_head (includes head_position), or gap_detected (includes retained_floor_position) if read_next starts below the retained floor. No entries are acknowledged on conflict. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    getInboxContext: {
+        parameters: {
+            query: {
+                /** @description Exact delivery position of the anchor in the target inbox. */
+                position: number;
+                /** @description Maximum number of matching entries preceding the anchor. */
+                before?: number;
+                /** @description Maximum number of matching entries following the anchor. */
+                after?: number;
+            };
+            header?: {
+                /** @description Optional ambient caller declaration. A declared caller may only access its own inbox; control authentication is still required. */
+                "x-holon-caller-agent-id"?: string;
+            };
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    "Cache-Control": "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InboxContextWindow"];
+                };
+            };
+            /** @description No retained entry at this position in the authorized inbox. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    listInboxEntries: {
+        parameters: {
+            query?: {
+                /** @description Exclusive cursor. Defaults to the current retained floor; an explicit value below the floor returns 409 gap_detected. */
+                after_position?: number;
+                binding_id?: string;
+                group_key?: string;
+                group_by_key?: boolean;
+                include_acked?: boolean;
+                limit?: number;
+            };
+            header?: {
+                /** @description Optional ambient caller declaration. A declared caller may only access its own inbox; control authentication is still required. */
+                "x-holon-caller-agent-id"?: string;
+            };
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InboxReadPage"];
+                };
+            };
+            /** @description gap_detected (includes retained_floor_position): the cursor is below the retained floor. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    getInboxEntry: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional ambient caller declaration. A declared caller may only access its own inbox; control authentication is still required. */
+                "x-holon-caller-agent-id"?: string;
+            };
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    "Cache-Control": "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InboxEntryDetail"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    lookupInboxBusinessKey: {
+        parameters: {
+            query?: {
+                entity_key?: string;
+                operation_key?: string;
+                /** @description Exclusive position. Defaults to the current retained floor. */
+                after_position?: number;
+                limit?: number;
+            };
+            header?: {
+                /** @description Optional ambient caller declaration. A declared caller may only access its own inbox; control authentication is still required. */
+                "x-holon-caller-agent-id"?: string;
+            };
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InboxBusinessKeyPage"];
+                };
+            };
+            /** @description gap_detected (includes retained_floor_position): the cursor is below the retained floor. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    getInboxStatus: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional ambient caller declaration. A declared caller may only access its own inbox; control authentication is still required. */
+                "x-holon-caller-agent-id"?: string;
+            };
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InboxAgentStatus"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    listInboxSubscriptions: {
+        parameters: {
+            query?: {
+                /** @description Use diagnosis for read-only health evidence and recovery guidance without subscription arguments, checkpoint tokens, or worker error messages. Omit for the original subscription representation. */
+                view?: "diagnosis";
+            };
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InboxMcpSubscriptionListResponse"] | components["schemas"]["InboxMcpSubscriptionDiagnosticListResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    addInboxSubscription: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["McpSubscriptionAddRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InboxMcpSubscriptionAddResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    getInboxSubscriptionStatus: {
+        parameters: {
+            query?: {
+                /** @description Use diagnosis for read-only health evidence and recovery guidance without subscription arguments, checkpoint tokens, or worker error messages. Omit for the original subscription representation. */
+                view?: "diagnosis";
+            };
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+                /** @description Inbox subscription binding id. */
+                binding_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InboxMcpSubscriptionStatusResponse"] | components["schemas"]["InboxMcpSubscriptionDiagnosticStatusResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    removeInboxSubscription: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+                /** @description Inbox subscription binding id. */
+                binding_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InboxMcpSubscriptionRemoveResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    listInboxWebhooks: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InboxWebhookListResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    ensureInboxWebhook: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["InboxWebhookEnsureRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InboxWebhookEnsureResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    revokeInboxWebhook: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["InboxWebhookRevokeRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InboxWebhookRevokeResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    rotateInboxWebhook: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["InboxWebhookRotateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InboxWebhookEnsureResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    controlInvokeAgent: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional ambient caller declaration for audit provenance. Declared caller context never grants or restricts peer access; malformed declarations fail closed. */
+                "x-holon-caller-agent-id"?: string;
+            };
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ControlAgentInvokeRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentInvocationReceipt"];
                 };
             };
             /** @description Client error JSON response. */
@@ -7677,6 +23817,51 @@ export interface operations {
             };
         };
     };
+    promoteAgent: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PromoteAgentRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PromoteAgentResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     controlPrompt: {
         parameters: {
             query?: never;
@@ -7693,6 +23878,47 @@ export interface operations {
             };
         };
         responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EnqueueResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    retryConstructorQuarantine: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
             /** @description Successful JSON response. Baseline schema is intentionally loose until per-route response DTO contracts are stabilized. */
             200: {
                 headers: {
@@ -7700,6 +23926,99 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["JsonValue"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    acknowledgeQueueDeadLetter: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+                /** @description Message id. */
+                message_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AckDeadLetterRequest"];
+            };
+        };
+        responses: {
+            /** @description Acknowledged; an identical retry is also successful. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Client error; a missing dead letter or stale incarnation returns 404. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    queueDispositions: {
+        parameters: {
+            query?: {
+                disposition?: "degraded" | "dead_lettered";
+                include_acknowledged?: boolean;
+                /** @description Use next_cursor from the previous page. */
+                cursor?: string;
+                /** @description Page size is clamped to 1–200. */
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["QueueDispositionsPage"];
                 };
             };
             /** @description Client error JSON response. */
@@ -7868,6 +24187,54 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SchedulerRepairResult"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    controlSendAgentMessage: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional ambient caller declaration for audit provenance. Declared caller context never grants or restricts peer access; malformed declarations fail closed. */
+                "x-holon-caller-agent-id"?: string;
+            };
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ControlAgentSendMessageRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentMessageDeliveryReceipt"];
                 };
             };
             /** @description Client error JSON response. */
@@ -8254,6 +24621,53 @@ export interface operations {
             };
         };
     };
+    editTimerContent: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+                /** @description Timer id. */
+                timer_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TimerContentPatch"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TimerRecord"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     cancelTimer: {
         parameters: {
             query?: never;
@@ -8279,6 +24693,231 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["TimerRecord"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    pauseTimer: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+                /** @description Timer id. */
+                timer_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CancelTimerRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TimerRecord"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    resumeTimer: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+                /** @description Timer id. */
+                timer_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CancelTimerRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TimerRecord"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    getAgentTimezone: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response. Baseline schema is intentionally loose until per-route response DTO contracts are stabilized. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JsonValue"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    setAgentTimezone: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SetAgentTimezoneRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response. Baseline schema is intentionally loose until per-route response DTO contracts are stabilized. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JsonValue"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    clearAgentTimezone: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ClearAgentTimezoneRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response. Baseline schema is intentionally loose until per-route response DTO contracts are stabilized. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JsonValue"];
                 };
             };
             /** @description Client error JSON response. */
@@ -8667,6 +25306,1332 @@ export interface operations {
             };
         };
     };
+    workspaceState: {
+        parameters: {
+            query?: {
+                /** @description Include historical soft-deleted (`removed`) execution-root tombstones in `execution_roots` (an active projection tombstone that is visible to the agent is always retained). */
+                include_removed?: boolean;
+                /** @description Run live per-worktree `git status` working-tree checks on available linked worktrees instead of returning durable historical `last_cleanup` evidence only. */
+                include_git_status?: boolean;
+                /** @description Bypass the host's short-lived read-only Git display cache. Alone (`include_git_status=false`), refreshes only worktree inventory and marker scans without running `git status`. */
+                refresh?: boolean;
+            };
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkspaceStateResult"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    switchWorkspace: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SwitchWorkspaceRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SwitchWorkspaceResult"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    createWorktree: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateWorktreeRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CreateWorktreeResult"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    removeWorktree: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RemoveWorktreeRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RemoveWorktreeResult"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    listConnectorPackages: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectorPackageListResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    listConnectorCatalog: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectorCatalogListResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    getConnectorCatalogIcon: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Connector ID. */
+                connector_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Catalog-level 128x128 PNG service logo, at most 64 KiB. */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    "X-Content-Type-Options"?: "nosniff";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "image/png": string;
+                };
+            };
+            /** @description Client error JSON response. Missing catalog icon uses 404 connector_icon_not_found. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    importConnectorPackage: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConnectorPackageImportRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectorPackageImportResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    installConnectorPackage: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConnectorPackageInstallRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectorPackageInstallResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    cancelConnectorPackageOAuthDeviceLogin: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectorPackageOAuthDeviceCancelResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    uninstallConnectorPackage: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectorPackageUninstallResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    exportConnectorPackage: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectorPackageExportResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    getConnectorPackageOAuthDeviceCapabilities: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectorPackageOAuthDeviceCapabilitiesResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    startConnectorPackageOAuthDeviceLogin: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConnectorPackageOAuthDeviceStartRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectorPackageOAuthDeviceStartResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    listConnectors: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectorDefinitionListResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    syncConnectors: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConnectorSyncRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectorSyncResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    normalizeConnectors: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectorNormalizeResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    getConnector: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Connector ID. */
+                connector_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectorDefinitionShowResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    ensureConnector: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Connector ID. */
+                connector_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConnectorInstanceConfigFile"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectorDefinitionWriteResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    deleteConnector: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Connector ID. */
+                connector_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectorDefinitionRemoveResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    setConnectorEnabled: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Connector ID. */
+                connector_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConnectorEnabledRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectorDefinitionWriteResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    setConnectorLaunchApproval: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Connector ID. */
+                connector_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConnectorLaunchApprovalRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectorDefinitionWriteResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    rollbackConnectorPackage: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Connector ID. */
+                connector_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConnectorPackageSwitchRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectorPackageSwitchResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    listConnectorSessions: {
+        parameters: {
+            query?: {
+                /** @description Optional explicit agent ID filter for per-agent pooled sessions. Omitting agent_id returns all active sessions for the target connector. */
+                agent_id?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Connector ID. */
+                connector_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpConnectorSessionListResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    killConnectorSession: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Connector ID. */
+                connector_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["McpConnectorSessionKillRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpConnectorSessionKillResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    restartConnectorSessions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Connector ID. */
+                connector_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpConnectorSessionRestartResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    upgradeConnectorPackage: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Connector ID. */
+                connector_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConnectorPackageSwitchRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectorPackageSwitchResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    tailscaleServeStatus: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TailscaleServeStatus"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    disableTailscaleServe: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TailscaleServeStatus"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    enableTailscaleServe: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TailscaleServeStatus"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    controlRemoteInvocation: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional ambient caller declaration for audit provenance. Declared caller context never grants or restricts peer access; malformed declarations fail closed. */
+                "x-holon-caller-agent-id"?: string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RemoteInvocation"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    controlRemoteMessage: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional ambient caller declaration for audit provenance. Declared caller context never grants or restricts peer access; malformed declarations fail closed. */
+                "x-holon-caller-agent-id"?: string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RemoteMessageRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RemoteMessageReceipt"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     runtimeConfig: {
         parameters: {
             query?: never;
@@ -8885,6 +26850,200 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["JsonValue"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    runtimeDecisionLocalOnnxPreset: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response. Baseline schema is intentionally loose until per-route response DTO contracts are stabilized. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JsonValue"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    runtimeDecisionLocalOnnxPresetDownload: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response. Baseline schema is intentionally loose until per-route response DTO contracts are stabilized. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JsonValue"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    runtimeDecisionLocalOnnxPresetCancel: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response. Baseline schema is intentionally loose until per-route response DTO contracts are stabilized. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JsonValue"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    testDecision: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RuntimeDecisionTestRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RuntimeDecisionTestResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    runtimeMetrics: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OpenMetrics 1.0 text exposition. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/openmetrics-text; version=1.0.0; charset=utf-8": string;
                 };
             };
             /** @description Client error JSON response. */
@@ -9263,6 +27422,216 @@ export interface operations {
             };
         };
     };
+    listWorkspaces: {
+        parameters: {
+            query?: {
+                /** @description Exact agent ID whose bindings to list. Cannot be combined with all=true. */
+                agent?: string;
+                /** @description Set to true to list the entire registry, including unbound workspaces, without an active workspace. Requires operator access and cannot be combined with agent. */
+                all?: boolean;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkspaceListResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    repairWorkspace: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RepairWorkspaceRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkspaceRepairResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    reconcileWorkspaceRoots: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Workspace id. */
+                workspace_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WorkspaceReconcileRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkspaceReconcileReport"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    desktopCapabilities: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DesktopCapabilities"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    desktopReveal: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RevealFileRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response. Baseline schema is intentionally loose until per-route response DTO contracts are stabilized. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JsonValue"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     enqueueDefault: {
         parameters: {
             query?: never;
@@ -9334,6 +27703,48 @@ export interface operations {
             };
         };
     };
+    resolveFileReferences: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ResolveFileReferencesRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ResolveFileReferencesResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     handshake: {
         parameters: {
             query?: never;
@@ -9342,6 +27753,48 @@ export interface operations {
             cookie?: never;
         };
         requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HandshakeResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    inboxWebhookIngress: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CallbackBody"];
+            };
+        };
         responses: {
             /** @description Successful JSON response. Baseline schema is intentionally loose until per-route response DTO contracts are stabilized. */
             200: {
@@ -9532,6 +27985,99 @@ export interface operations {
             };
         };
     };
+    modelProviders: {
+        parameters: {
+            query?: {
+                /** @description Restrict to entries with a model that is call-selectable for this media operation. Ignored when `include_unavailable=true`. */
+                operation?: "view_image" | "generate_image";
+                /** @description Diagnostic view. When true, both the availability and `operation` filters are skipped so every resolved entry is returned. */
+                include_unavailable?: boolean;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response. Baseline schema is intentionally loose until per-route response DTO contracts are stabilized. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JsonValue"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    providerModels: {
+        parameters: {
+            query?: {
+                /** @description Restrict to entries with a model that is call-selectable for this media operation. Ignored when `include_unavailable=true`. */
+                operation?: "view_image" | "generate_image";
+                /** @description Diagnostic view. When true, both the availability and `operation` filters are skipped so every resolved entry is returned. */
+                include_unavailable?: boolean;
+                /** @description Maximum models returned in one page. Values outside the range are clamped. */
+                limit?: number;
+                /** @description Opaque `model_ref` cursor returned by the preceding page. Pages concatenate back into the full filtered sequence; an unknown cursor returns `invalid_cursor` instead of restarting. */
+                cursor?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Provider id taken verbatim from `GET /api/models/providers`. */
+                provider: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response. Baseline schema is intentionally loose until per-route response DTO contracts are stabilized. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JsonValue"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     refreshModels: {
         parameters: {
             query?: never;
@@ -9548,6 +28094,82 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["JsonValue"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    pendingNotifications: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InboxNotificationList"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    recentNotifications: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InboxNotificationList"];
                 };
             };
             /** @description Client error JSON response. */
@@ -9983,7 +28605,10 @@ export interface operations {
     };
     defaultStatus: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Response detail level. compact is the default and returns the lightweight projection. full is deprecated (#5336): it returns the complete AgentSummary read model during the deprecation window and will be removed in a future breaking release; prefer compact plus dedicated detail queries (model, state, tasks, work-items, timers, briefs, transcript, queue dispositions). */
+                detail?: "compact" | "full";
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -10217,56 +28842,14 @@ export interface operations {
             };
         };
     };
-    genericWebhook: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Agent id. */
-                agent_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["GenericJsonPayload"];
-            };
-        };
-        responses: {
-            /** @description Successful JSON response. Baseline schema is intentionally loose until per-route response DTO contracts are stabilized. */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["JsonValue"];
-                };
-            };
-            /** @description Client error JSON response. */
-            "4XX": {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description Server error JSON response. */
-            "5XX": {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-        };
-    };
     workspaceFilesRoot: {
         parameters: {
             query?: never;
             header?: never;
-            path?: never;
+            path: {
+                /** @description Workspace id. */
+                workspace_id: string;
+            };
             cookie?: never;
         };
         requestBody?: never;
@@ -10304,7 +28887,10 @@ export interface operations {
         parameters: {
             query?: never;
             header?: never;
-            path?: never;
+            path: {
+                /** @description Workspace id. */
+                workspace_id: string;
+            };
             cookie?: never;
         };
         requestBody?: never;

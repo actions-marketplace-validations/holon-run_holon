@@ -93,6 +93,13 @@ atomically when a command changes them:
 - `runtime_sequences` used by committed ledgers;
 - `runtime_index_outbox`.
 
+`AgentState.pending` is the number of `queued` and `interrupted` Queue entries.
+The runtime publishes it with the Queue facts acknowledged by the transaction.
+Bootstrap and unloaded reads reconstruct it from Queue membership in their
+read transaction. State payloads written by older versions may carry a
+`pending` value, which is superseded by the Queue projection on read. A
+Queue-only change leaves the Agent control row and its revision untouched.
+
 ### Durable derived intent
 
 `runtime_index_outbox` is a durable instruction to refresh the rebuildable
@@ -257,13 +264,81 @@ Runtime code must not mutate shared projection state before step 7.
 | validation or expected-state check | no writes | typed conflict or command error |
 | canonical write | full rollback | commit failed |
 | audit or outbox write | full rollback | commit failed |
-| SQLite commit | full rollback or SQLite-defined commit outcome | commit failed unless commit was confirmed |
-| cache update | commit remains authoritative | committed with post-commit warning |
+| SQLite commit | full rollback or SQLite-defined commit outcome | commit failed unless commit was confirmed; `Indeterminate` fails closed as non-retryable unknown outcome |
+| derived projection / cache update | commit remains authoritative (`KnownCommit` retained on slot) | typed `StateMutationPostCommitError` carrying commit certainty, phase, failed derived domains, scope, recoverability, and any authoritative `delivery_receipt` |
 | event publication | commit remains authoritative | committed with post-commit warning |
 | worker/scheduler notification | commit remains authoritative | committed with post-commit warning |
 
 Callers must not retry the business command merely because a post-commit
-effect failed. They may retry the effect or rebuild the projection.
+effect failed. They may retry the effect or rebuild the projection. When a
+post-commit failure is proven committed for the same `(agent_id, incarnation)`,
+carries an authoritative `Accepted` delivery receipt for the current request,
+and failed only in recoverable derived publication, the HTTP prompt boundary
+preserves `200` with the original `message_id`, emits a sanitized `WARN`, and
+wakes reconciliation so the accepted message is consumed once after recovery.
+Unknown commit outcomes and post-commit invariant or cross-scope violations
+remain non-retryable `500` errors that preserve commit-certainty evidence
+without disguising them as uncommitted or successful. Prior uncommitted
+reconciliation blocks (`NeedsReconcile` with an unfinished original attempt)
+stay distinct from unrecoverable unknown prior commits
+(`StateMutationReconcileUnknownError`).
+
+### Startup post-commit derived-domain publication recovery
+
+During startup bootstrap, a committed transition can fail while installing one
+or more post-commit derived domains (`current_read_writes`, `episodes`,
+`input_evidence`, `work`, `task`, or `scheduling`, or via a cross-scope
+`scheduler_events` ACK). The runtime carries structured typed evidence on this
+boundary—commit certainty, failing phase, every failed domain with its
+per-domain recoverability classification, single-scope reservation and effect
+proof, rebuild attempts/outcome, and sanitized static reason codes—while
+preserving the original committed state, queue, and post-commit obligations in
+`KnownCommit`.
+
+Recoverability is never inferred from free-form error text, a single domain in
+isolation, or the mere presence of `KnownCommit`. `scheduler_events` failures
+are always cross-scope ACKs and are never rebuildable; `current_read_writes`
+binding, revision, ledger, owning-body, or notification-qualification failures
+are likewise unsafe and never rebuildable (only a stale in-memory query
+baseline mismatch on an otherwise validated `current_read_writes` ACK is
+rebuildable, and committed audit notifications retain or re-verify their
+authoritative `Current` qualification before publication). Post-SQL failures in
+`record_committed_facts`, `install_known_group`, or `publish_all_known` during
+startup also surface typed `KnownGroupPublication` hard failures. An in-place
+authoritative rebuild is permitted during startup bootstrap only when all of
+the following hold:
+
+1. Commit certainty is `ConfirmedCommitted` (never unknown or indeterminate).
+2. The commit group belongs strictly to one still-active `(agent_id,
+   identity_incarnation)` with no multi-owner reservation group or cross-scope
+   effects.
+3. Every failed derived domain in the commit group is classified as rebuildable
+   from authoritative durable facts (no cross-scope ACK, identity/binding
+   mismatch, notification-qualification violation, or shared storage/system
+   error).
+4. The commit group has not already consumed its startup rebuild budget (at
+   most one in-place rebuild per commit group per startup).
+
+The in-place rebuild reads authoritative canonical facts from SQLite in a read
+view, verifies active identity, incarnation, canonical `AgentState`, and
+rebuilt domain scopes, updates the held `KnownCommit`, and continues normal
+publication without replaying SQL writes, business commands, or the entire
+bootstrap sequence. The runtime becomes ready only after all required bootstrap
+steps finish.
+
+If the in-place rebuild fails persistently with a local rebuildable error, or
+when in-place rebuild is skipped only due to an exhausted rebuild budget on an
+otherwise proven single-incarnation committed group, startup recovery may
+escalate to post-commit single-agent quarantine as defined in
+[Runtime Host Activation Admission And Read Projections](./runtime-host-activation-admission-and-read-projections.md).
+Any shared storage/system failure, unknown commit outcome, cross-scope ACK,
+multi-scope group, identity/binding contradiction, mixed safe/unsafe domain
+failure, or inability to preserve obligations remains a hard failure (#4713).
+
+Diagnostics and runtime loop failure logs record only allowlisted structured
+metadata (phase, domains, commit certainty, rebuild attempts and outcome,
+disposition/reason, and static sanitized reason codes) and must never emit raw
+payloads, credentials, or unfiltered inner error text.
 
 ## Fault Injection Contract
 

@@ -65,6 +65,8 @@ async fn live_openai_codex_remote_compact_route_probe() -> Result<()> {
     let provider = OpenAiCodexProvider::from_config(&config, &model)?;
     let output = provider
         .complete_turn(ProviderTurnRequest {
+            dispatch_guard: None,
+            provider_session_id: None,
             continuation_scope_id: ContinuationScopeId::new("live-openai-codex-compact-probe"),
             prompt_frame: ProviderPromptFrame::structured(
                 "Reply briefly. Do not include private information.",
@@ -325,8 +327,16 @@ async fn post_codex_probe(
             format!("Bearer {}", credential.access_token),
         )
         .header("chatgpt-account-id", &credential.account_id)
-        .header("OpenAI-Beta", "responses=experimental")
         .header("originator", "codex_cli_rs")
+        .header(
+            "user-agent",
+            format!(
+                "codex_cli_rs/0.160.0 ({}; {}) holon/{}",
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+                env!("CARGO_PKG_VERSION")
+            ),
+        )
         .json(&body)
         .send()
         .await

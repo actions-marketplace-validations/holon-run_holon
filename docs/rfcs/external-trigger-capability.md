@@ -182,6 +182,81 @@ WorkItem `blocked_by`. A future `RecordExternalWait` tool may record
 `external_trigger_id`. A corresponding wait-cancellation tool would cancel the
 waiting state only; it would not revoke the ingress capability.
 
+### Default Trigger Controls
+
+Default wake capabilities are provisioned on demand. Turn dispatch and prompt
+preview do not create them, and model context does not include their URLs.
+`WaitFor(wake="external")` can register without a default capability; in that
+case the wait has no default trigger ID. Registering a wait does not provision
+a callback or subscribe an external sender.
+
+`POST /api/control/agents/{agent_id}/external-triggers/ensure` returns the
+agent's single active default `wake_hint` capability. It returns an existing
+verified URL with `created: false`, or provisions a new URL with
+`created: true` when there is no active default. Concurrent requests do not
+provision multiple active defaults. The response carries
+`Cache-Control: no-store`; reuse is audited without recording the URL or token.
+
+`POST /api/control/agents/{agent_id}/external-triggers/revoke` with no body or
+an empty object revokes the current default, if any. An explicit
+`external_trigger_id` selects a record owned by the target agent; an unknown
+or foreign identifier returns `404`. Revocation does not provision a
+replacement. A subsequent ensure can provision a new capability, while
+`POST /api/control/agents/{agent_id}/reset-callback` continues to rotate it
+in one operation.
+
+`holon agent trigger url|status|rotate|revoke` follows the
+[peer control-plane contract](./agent-control-plane-model.md#peer-control-plane-access).
+An explicit target B takes precedence over defaulting to the declared agent A.
+Check the target's `ExternalTrigger` capability and scope trigger identifiers
+to that target, regardless of the declaration. Reject malformed context
+without falling back to operator mode. A may manage B's trigger; it cannot
+use B's route to revoke a trigger owned by A.
+
+### Read-Only Diagnostic Surfaces
+
+The control API exposes two read-only surfaces for diagnosing retained
+external trigger records (from #4233). Neither surface mints, rotates,
+revokes, or delivers anything.
+
+`GET /api/control/agents/{agent_id}/external-triggers` lists retained
+active and revoked records for the target agent under standard control
+authorization:
+
+- cursor pagination over `(created_at DESC, external_trigger_id DESC)`,
+  default 20 entries, maximum 100
+- optional exact `fingerprint` filter over the first 16 lowercase hex
+  characters of the SHA-256 token hash; collisions return every retained
+  match and stay pageable
+- each item carries `external_trigger_id`, `delivery_mode`, `status`,
+  `created_at`, `revoked_at`, and `token_fingerprint` only
+- the top-level `callback_base_url_is_loopback` flag reports whether the
+  configured callback host is `localhost`, `127.0.0.1`, or `::1`; it does not
+  establish that any other host is publicly reachable
+
+The list never returns tokens, full token hashes, or callback URLs, and it
+never feeds `AgentSummary`.
+
+`POST /api/control/agents/{agent_id}/external-triggers/{external_trigger_id}/reveal`
+returns the stored plain-text token for exactly one trigger. The token is a
+bearer capability. Like `ensure`, `reveal` uses ordinary control admission
+(#5205), with no separate static token requirement:
+
+- trusted local connections and supported sessions admitted by that policy
+  can read even non-default triggers by ID under the explicit target;
+  caller declarations do not authorize access
+- it never creates, rotates, or restores a trigger
+- it returns `200` with `external_trigger_id`, `delivery_mode`, `token`, and
+  `trigger_url` (constructed by the same callback URL rule as issuance) only
+  when the record is still active and the stored token verifies against its
+  hash; responses carry `Cache-Control: no-store`
+- it answers `404` when the target agent or the trigger under that target
+  does not exist, `409 trigger_not_active` when the record is revoked, and
+  `409 token_unavailable` when no stored token can be safely verified; a
+  revoked identifier is never silently replaced by the current active one
+- logs, errors, and OpenAPI examples for this surface carry metadata or
+  placeholders only, never response secrets
+
 ### `CancelExternalTrigger`
 
 Explicit capability revocation should be an admin/diagnostic operation:

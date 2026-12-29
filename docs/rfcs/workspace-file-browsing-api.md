@@ -4,6 +4,7 @@ date: 2026-06-25
 status: draft
 issue:
   - 1796
+  - 3032
 ---
 
 # RFC: Workspace File Browsing API
@@ -72,10 +73,11 @@ selecting which root to browse:
 GET /workspaces/{workspace_id}/files/{path}?execution_root_id=<id>
 ```
 
-When omitted, the workspace's canonical anchor path is used. Passing
-`execution_root_id` currently returns a 400 error; resolving isolated execution
-roots to filesystem paths requires wiring up lookup from agent-scoped
-`ActiveWorkspaceEntry` data and is planned as follow-up work.
+When omitted, the workspace's canonical anchor path is used. Both
+`execution_root_id` and the historical `root` alias are accepted. If both are
+present they must be equal. The selector is an opaque registry key; it is
+never parsed as a filesystem path. Unknown roots return 404, removed roots
+return 410, and roots owned by another workspace return 403.
 
 ### 5. No dotfile hiding
 
@@ -120,6 +122,10 @@ of the workspace is addressed as `/workspaces/{workspace_id}/files` or
   "type": "directory",
   "path": "src/http",
   "workspace_id": "ws-abc123",
+  "execution_root_id": "canonical_root:ws-abc123",
+  "absolute_path": "/srv/holon/workspaces/ws-abc123/src/http",
+  "kind": "directory",
+  "root_kind": "canonical_root",
   "entries": [
     { "name": "mod.rs", "type": "file", "size": 1092, "mime_type": "text/x-rust" },
     { "name": "control.rs", "type": "file", "size": 5000, "mime_type": "text/x-rust" },
@@ -137,6 +143,10 @@ Each entry includes `name`, `type` (`file` | `directory` | `symlink`),
   "type": "file",
   "path": "src/http/mod.rs",
   "workspace_id": "ws-abc123",
+  "execution_root_id": "git_worktree_root:opaque-token",
+  "absolute_path": "/srv/holon/worktrees/issue-3032/src/http/mod.rs",
+  "kind": "file",
+  "root_kind": "git_worktree_root",
   "content": "...file content...",
   "size": 1092,
   "mime_type": "text/x-rust",
@@ -153,6 +163,10 @@ When `truncated` is `true`, the response also includes `total_size`.
   "type": "file",
   "path": "logo.png",
   "workspace_id": "ws-abc123",
+  "execution_root_id": "canonical_root:ws-abc123",
+  "absolute_path": "/srv/holon/workspaces/ws-abc123/logo.png",
+  "kind": "file",
+  "root_kind": "canonical_root",
   "size": 40960,
   "mime_type": "image/png",
   "truncated": false
@@ -187,12 +201,93 @@ buffering the file in memory:
 ## Path Security
 
 All requested paths are resolved against the workspace's execution root using
-the existing `normalize_path` function from `src/system/workspace.rs`. The
+the `normalize_path` function in `crates/holon-system/src/workspace.rs`. The
 normalized path must start with the execution root prefix. Any path that
 escapes the execution root returns `403 Forbidden`.
 
-This protects against path traversal attacks (`../../../etc/passwd`) without
-requiring a separate validation layer.
+Existing paths are also canonicalized so a symlink cannot escape the selected
+root. A failed explicit root lookup never falls back to the canonical root.
+Canonical selectors must exactly equal `canonical_root:<workspace_id>`; a
+matching prefix is insufficient.
+
+## File Reference Resolution
+
+The browsing API remains the only file-content read surface. A separate thin
+endpoint translates references into complete locations:
+
+```
+POST /file-references/resolve
+```
+
+The request contains up to 64 tagged references:
+
+- `absolute_path`: a Unix host path, used literally rather than URI-decoded;
+- `workspace_uri`: a historical `workspace://` URI, decoded once, with an
+  optional opaque `?root=` selector;
+- `relative_path` plus `base_file`: resolved from the base file's containing
+  directory inside the same execution root. Legal `..` segments may move
+  within that root but never select another root.
+
+Each result is independently either `resolved` with a `FileLocation` or
+`unresolved` with a stable reason (`invalid_reference`, `not_found`,
+`root_removed`, `forbidden`, or `ambiguous_root`). The endpoint locates only:
+it does not return file contents, directory listings, bearer URLs, or
+capabilities. Callers use the returned `workspace_id`, `execution_root_id`,
+and root-relative `path` with the existing GET endpoint.
+
+Absolute-path matching considers all registered roots, including removed
+tombstones, and selects the unique most-specific path-component match. This
+prevents a removed nested root from being silently reinterpreted through a
+wider canonical root. Roots are first deduplicated by normalized anchor path,
+so multiple root ids claiming the same directory (stale registry rows, or the
+legacy `agent_home` alias next to a canonical `agent_home:<id>` anchor)
+cannot yield `ambiguous_root`; the live workspace anchor wins over stale
+registry rows, non-removed entries over tombstones, and canonical
+`agent_home:<id>` over the legacy shared alias. `FileLocation` is a location,
+not a permanent content identity; path reuse after cleanup is outside this
+contract.
+
+When no registered root claims an absolute path, resolution also recognizes an
+existing linked Git worktree of a registered workspace. The worktree's `.git`
+file must point into that workspace anchor's `.git/worktrees` administration
+directory, and the admin `gitdir` file must point back to the worktree. The
+resolver returns the server-derived `git_worktree_root:<workspace_id>:<path>`
+root id, and file reads accept that id only after repeating the same Git
+metadata check. Removed registered roots still take precedence, and forged or
+missing worktree metadata keeps the existing unresolved/not-found behavior.
+
+## Optional desktop integration
+
+`holon serve --desktop-integration` (also accepted by `daemon start/restart`)
+opts into macOS Finder integration. The flag defaults to off, is retained in
+daemon launch arguments, and can be explicitly disabled with
+`--desktop-integration=false`. Enabling it requires macOS; LAN and Serve
+exposure do not change the opt-in or the host capability.
+
+This is an operator grant to reveal validated files in the daemon host's Finder,
+including for authenticated remote API callers. It is not a same-device claim.
+Neither a loopback URL nor the existing `connection.mode = local` proves that
+the browser and runtime share a filesystem. The GUI therefore calls these
+URLs “Loopback address”, and otherwise displays the endpoint host.
+
+- `GET /desktop/capabilities` returns `{ "reveal_in_finder": boolean }` after
+  control authentication. It reports the host capability when explicitly
+  enabled on macOS, independent of request locality.
+- `POST /desktop/reveal` accepts `{ workspace_id, execution_root_id, path }`.
+  It requires control authentication, the same capability conditions, and an
+  explicit Origin matching the request Host (including port). Cross-site
+  Fetch Metadata is rejected. Missing or null Origin fails closed.
+- The server resolves the opaque root and relative path through the existing
+  workspace file resolver, validates canonical containment and existence,
+  then invokes the fixed `/usr/bin/open -R <canonical path>` argument vector.
+  No shell, arbitrary executable, or client-supplied absolute path is accepted.
+- Finder availability is advisory; POST rechecks all boundaries. A failed
+  launch produces an error shown in the GUI. This API does not edit files.
+
+The GUI displays the action only at a localhost/loopback browser entry point
+with this host capability. This is a UX policy, not an API authorization
+boundary; LAN/Serve entry points hide it even on the same Mac. Older servers and unsupported platforms retain preview,
+copy, and download. Authentication and file/root identity are unchanged.
 
 ## MIME Type Inference
 

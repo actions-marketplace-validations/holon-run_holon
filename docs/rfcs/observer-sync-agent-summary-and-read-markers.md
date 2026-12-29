@@ -36,11 +36,151 @@ projections, unread baselines, and read markers in IndexedDB. Unread is a local
 product state for one browser profile. It is derived from hydrated
 `brief_created` events and is not a server-owned fact.
 
+These browser-local projection markers are distinct from the authoritative
+Brief read-state API. That API stores a cursor per observer principal and
+Agent, intentionally sharing Brief read progress across clients of the same
+OIDC account. It does not identify physical devices or replace browser-local
+hydration and event-consumption markers.
+
+The Brief read-state handlers resolve principal and entitlement before database
+admission. Each request runs its synchronous database work in one blocking task,
+with runtime identity and policy generation read inside the cursor operation's
+transaction, not through roster assembly. Batch reads retain their deferred,
+read-only default cursor behavior; single reads and read-marker updates retain
+the existing writer transaction semantics. Up to four unread jobs per HTTP
+application may be queued or running; excess requests return retryable
+`503 unread_busy` with `Retry-After: 1`. Cancellation does not release capacity
+until the blocking job finishes. This gate does not cache authority or change
+the projection gate, browser retries, or timeout budgets.
+This boundary covers unread database work, not the existing synchronous session
+authentication and session-touch operations that precede unread admission.
+
 This design reuses the event ordering that is already implemented, supports
 both compact and verbose views, and makes roster discovery, retention gaps,
 epoch resets, authorization changes, and hydration failure explicit.
 
 ## Status And Implementation Boundary
+
+### Web GUI transport update (#3808, 2026-10-29)
+
+The Web GUI no longer opens the dormant global or per-Agent SSE transports.
+It also removes the coordinator's in-memory per-Agent events catch-up.
+Agent detail and conversation history use conversation snapshots and cursors;
+roster discovery remains an authoritative HTTP snapshot cycle, refreshed on
+bootstrap, explicit refresh, local membership changes, and resume.
+Transient roster failures retain bounded retries and `Retry-After`; roster
+HTTP 401 is the live authorization-rejection signal.
+
+Slice 3 retires the browser event ledger, its restart scan, roster recovery
+hints, hydration pipeline, and raw Timeline Events panel. The Web GUI has no
+event-page or event-stream client. The server's canonical events APIs remain
+unchanged. Conversation snapshots and Brief caches retain their independent
+IndexedDB offline lifecycle; legacy session cleanup must not clear them.
+The retired ledger database is no longer opened or used as a readiness source.
+
+Brief read-marker advancement now requires the selected, visible, uncovered
+conversation to be ready, outside browsing/source navigation, and at or beyond
+the server read-state head. Its runtime, visibility scope, and epoch must match
+fresh roster discovery and the server read-state identity. Only that observed
+head is acknowledged, never an unrendered newer head. Catch-up retries follow
+the displayed conversation's `through_seq`, not a raw-event ingestion cursor.
+The existing cross-tab channel still only requests server revalidation.
+This acknowledges the displayed conversation scope/head, not successful lazy
+Brief-body hydration: loading or failed Brief text does not block it. Unlike
+the retired ledger's full hydration gate, it does not prove that the canonical
+Brief text has been presented.
+
+E2E diagnostic ledger methods remain compatibility tombstones: status explicitly
+reports `retired` / `unavailable`, snapshots return null, and partitions are
+empty. They never reopen the old database or claim successful ingestion.
+Conversation diagnostics expose the actual selected scope's status, epoch,
+through-sequence and item identities. The current persistent web observer uses
+network/DOM/runtime-trace evidence and does not require the old ledger methods.
+Production builds exclude the E2E bridge and raw events endpoint strings;
+browser acceptance also rejects raw events requests on the wire. CI runs the
+DOM/network scenario against static production assets without the bridge,
+covering bootstrap, selection, refresh, reconnect, and epoch rotation.
+
+### Selected Agent resource freshness (2026-10-31)
+
+The selected, admitted Agent route owns a bounded HTTP refresh scheduler.
+Committed live conversation checkpoint advancement is an invalidation hint,
+not a WorkItem or Agent-state payload. Same-head reconnect completion, route
+entry, visibility/online restoration and explicit refresh also revalidate.
+History pagination, lazy Brief reads and unchanged checkpoints do not.
+
+`/agents/{id}/state` owns focus, active tasks and workspace state;
+`/agents/{id}/work-items` independently owns WorkItem membership. The current
+work bar and inspector consume these shared resources, not independent polls.
+Continuous admission revalidates the identity endpoint, not a second state
+poller. Route entry and admission-error recovery still pair online identity
+and state; cached presentation alone never grants access.
+A successful empty list or cleared focus is authoritative. Roster discovery
+must not resurrect an older cached list or overwrite refreshed resource data.
+Independent failures retain last-good data, mark only that resource stale,
+and do not declare conversation synchronization offline.
+
+Hints coalesce at a fixed 300 ms deadline with a 5 s minimum automatic
+interval per resource. State polls at 5 s while running/holding active tasks,
+otherwise 30 s; WorkItem membership has a 30 s no-notification fallback.
+Entry, explicit refresh and restoration may bypass ordinary throttling, but
+not server `Retry-After`. Each resource is single-flight with bounded retry
+backoff and one trailing read when a change arrives during a request.
+Hidden/offline or nonselected routes do not issue automatic resource reads.
+Client/auth/runtime/epoch/incarnation changes fence old responses.
+These GET reads neither write read markers nor change scheduling state.
+
+WorkItem list/detail reads accept the existing
+`x-holon-expected-incarnation` header and bind successful responses to the
+Agent identity. Identity and work-queue facts are read in one database
+snapshot, so an old scope cannot admit a recreated Agent's list.
+
+The visible WorkItem/Task/Tool inspector owns one additional scheduler resource.
+Opening or returning to a detail revalidates it; WorkItem details have a 30 s
+silent fallback, and active Task/Tool details poll every 5 s. A terminal Task
+status alone does not stop polling until final output has also been read.
+Terminal details stop periodic reads but still accept hints and explicit retries.
+Closing the inspector or hiding/leaving its route stops its automatic reads.
+Task status and output each count as an HTTP read; the former private 4 s
+Task poller no longer runs.
+
+Initial, manual and scheduled detail reads share scoped single-flight admission.
+Forced reads do not bypass an existing request, and replaced-scope completions
+cannot settle or release a newer request. Detail data survives background
+failures with local stale/error and last-success feedback; partial Task success
+does not mark its failed endpoint fresh. Navigation resolves an entity ID against
+the live cache, with the original label only a fallback. Detail-owned plan,
+todo, references and results are not replaced by an embedded navigation snapshot;
+list membership and current focus remain independent.
+
+Visible Overview Timers and expanded recent tasks each own a separate 30 s
+fallback budget with the same checkpoint, restore and failure rules. Collapsed
+sections, other inspector views and a closed inspector do not poll them.
+The route publishes its admitted context to these local resource hooks; card
+mount alone cannot grant read admission. Their cached data and in-flight reads
+are fenced by that complete context, and their GETs use the existing incarnation
+request/response contract. A client-generation replacement renews this admission,
+aborts obsolete reads and revalidates without discarding same-identity cached data.
+Deferred global resume reconciliation holds partition activation and restore
+reads until its final rerun settles, avoiding reads in a scope about to be replaced.
+Explicit operator retries remain available during that admission wait.
+Timer cancellation keeps the existing write action,
+applies its precise result locally and explicitly revalidates the visible list.
+
+Skill catalogs revalidate on entry after 60 s and after existing enable/disable
+actions or manual refresh. They do not poll or follow conversation checkpoints.
+Retry attempts and pending retry timers are reset when the catalog scope changes.
+Workspace directories and file bodies remain explicitly read resources, keyed
+by workspace, execution root and path. A changed plan descriptor may offer a
+reload hint; background resource refresh never replaces the displayed body.
+Plan hashes use the newer list/detail descriptor so a paused detail does not
+hide updates while its file remains open.
+
+There is no new server invalidation protocol or atomic cross-resource
+snapshot guarantee, and no raw-events transport is reintroduced.
+
+The browser-ledger storage and SSE recovery steps below describe the earlier
+design, not the current Web GUI implementation.
 
 This RFC replaces the previous design in this file. The previous design
 proposed an observer-scoped sync token, `observer_change_seq`, Agent
@@ -103,6 +243,9 @@ or authorization principal would merge reading performed on different devices.
 A marker associated with an SSE connection or tab would not survive reconnect.
 The service cannot infer a stable physical device identity from a request.
 
+This constraint applies to browser-local projection markers. Principal-scoped
+Brief read states explicitly choose account-wide progress, not device isolation.
+
 ## Goals
 
 - preserve the existing event identity and ordering contract;
@@ -142,8 +285,8 @@ The event ledger is the only incremental ordering domain used by Phase 3.
 Info, verbose, and debug views differ in presentation policy, not replay
 identity.
 
-A client stores one contiguous raw cursor per Agent. Display filters such as
-`max_level` may reduce a history response for a user-visible view, but the
+A client stores one contiguous raw cursor per Agent. Event-kind filters such as
+`event_kind` may reduce a history response, but the
 highest sequence in a filtered response must never be treated as proof that all
 raw events through that sequence were ingested.
 
@@ -236,6 +379,14 @@ The server owns these canonical facts:
 - the stable relationship between a Brief and its unique `brief_created`
   event; and
 - strict roster and projection snapshot consistency.
+
+Within the server, `holon-storage` owns the SQLite snapshot queries, event
+recovery windows, and durable capability verification. `holon-runtime` selects
+the connection and read transaction, supplies the resource budget, and
+throttles capability self-healing. The reservation probe uses the runtime's
+registry write path and rolls its transaction back. Audit event appends carry
+their per-event classification and no longer maintain a whole-inventory
+projection-effect proof (#5808).
 
 The browser owns these derived facts:
 
@@ -345,6 +496,13 @@ and a visibility policy generation. Credential rotation with unchanged
 entitlement should keep it stable. A principal, entitlement, or policy change
 must rotate it. Local unauthenticated mode uses a runtime-local public scope.
 
+In OIDC mode, roster snapshots, Agent projection snapshots, conversation
+summaries, activities, streams and shadow diagnostics, and Brief read states
+all resolve the same authenticated user principal. Snapshot coalescing,
+fresh caches, and stale fallback are partitioned by that principal; no caller
+may receive another user's scope from a shared cache. Static-token deployments
+retain their shared control scope, including across token rotation.
+
 `event_head_seq` is the greatest committed `event_seq` visible in the response
 read view. It comes from the Agent's committed `runtime_sequences` row, not an
 in-memory watcher, the allocator's next value, or an aggregate over retained
@@ -370,12 +528,31 @@ participate in exact unread calculation.
 
 The roster snapshot is authoritative for membership, authorization visibility,
 and event-window anchors. In Phase 3 its visibility set is the same set of
-active public Agents exposed by the existing remote-access Agent list and
-global event stream. Private child Agents are not added to the Web roster.
-Future expansion to a broader authorized visibility model requires an explicit
-contract revision and visibility policy generation change. The roster is not a
+active Independent Agents and currently active or attention-worthy
+SupervisionAttached Agents. The remote-access Agent list uses the same
+membership rule. Creation lineage does not turn an Independent Agent into a
+child. The roster is not a
 conversation projection snapshot and does not allow the client to skip event
 replay.
+
+The roster returns current direct supervision and a flattened Independent root.
+Cold attached identities are counted at their root but do not consume hot
+roster entries. `GET /api/agents/{agent_id}/subagents` enumerates folded, active
+or all attached identities with the same remote-access authorization, without
+starting a runtime. The page cursor is a continuation over `(updated_at DESC,
+agent_id ASC)` for that supervisor and filter, not a pinned roster snapshot.
+
+Operator attention uses the timestamp of the underlying wait, recovery pause,
+or lifecycle transition. Without a matching wait, a WorkItem in `NeedsInput`
+uses `parked_at`, stamped on entry and preserved across objective, todo and
+note edits. A `blocked_by` note alone does not request operator attention;
+entering `NeedsInput` supersedes any earlier note timestamp. Legacy records
+without a transition timestamp use WorkItem creation as a stable lower bound.
+Live ACP permission and elicitation prompts contribute
+only their kind-specific reason and creation time, not their payload. The host
+captures that live metadata as the first SQLite read pins its committed view;
+answering, timing out or dropping a prompt removes it rather than relying on
+audit history to infer whether it is still pending.
 
 The following must be read under one consistent database view or an equivalent
 pinned snapshot:
@@ -489,31 +666,59 @@ legacy or otherwise unclassified events default conservatively to
 version; clients still accept older envelopes under the compatibility rules
 below.
 
-Capability verification distinguishes recognizable legacy envelopes from
-unsupported typed shapes. A legacy envelope remains complete when it can be
-soundly classified as `display_invalidation`, even if its wire name is now a
-known registry kind; completeness does not imply the most precise effect.
-Unknown typed kinds, mismatched typed schemas, and future schema versions keep
-the capability disabled.
+## Per-Event Classification And Per-Agent Gap Isolation (#5808)
 
-The durable verification proof is keyed by an explicit classifier version,
-`event_log_epoch`, and an audit-event mutation generation. The audit table
-advances that generation for inserts and classification-relevant updates.
-Trusted runtime appends classify the new envelope and advance the verified
-generation in the same transaction; direct SQL, import, or recovery writes
-that bypass the trusted append helper leave the proof stale. Database open
-reuses a current proof and performs the full historical inventory only after a
-classifier/epoch change or a stale mutation generation. `event_seq` is
-Agent-scoped, so the mutation generation is the global verification boundary
-rather than a fabricated global event sequence.
+`events.projection-effect.v1` guarantees only that every *successfully
+delivered* event carries a reliable `projection_effect`. It does not guarantee
+that the whole stored inventory is classifiable, and the runtime no longer
+depends on any whole-inventory classification proof: there is no startup scan,
+no handshake or output gate keyed on the legacy proof row, and no proof
+maintenance during appends, redaction, or out-of-band writes. The legacy
+`observer_sync_capability_verifications` row, its triggers, and its generation
+counters are retained unchanged for observability; they no longer gate
+delivery, are never backfilled or forged, and reopen performs no full-history
+rescan over them.
+
+Classification is uniform across event pages, per-Agent SSE replay, and live
+output:
+
+1. A typed kind known to the local registry with a matching
+   `payload_schema`/`payload_schema_version` is classified by the registry.
+2. A recognizable legacy event (including typed shapes whose wire name is now
+   a known registry kind) is classified as `display_invalidation`.
+3. Unknown typed kinds, schema mismatches, future schema versions, and
+   corrupt rows that cannot be safely interpreted are *unsafe*: they are never
+   delivered as `legacy`, `none`, or a normal success.
+
+An unsafe event blocks only the Agent that owns it:
+
+* An event page containing an unsafe event fails with an identifiable
+  non-success error (HTTP 422, `code = "unsafe_event_gap"`), distinct from
+  `cursor_not_found`; the response carries no event bodies.
+* An in-progress per-Agent SSE stream stops before the unsafe event: the event
+  is neither sent nor crossed. Reconnect from the last safe position stays
+  blocked at the same gap until an authoritative snapshot or a binary that
+  supports the event resolves it.
+* The affected Agent's projection readiness watermark never advances past the
+  gap; clients must not skip the gap, reset to the newest sequence, or treat
+  the error as global disconnection.
+* Other Agents keep syncing normally; there is no global `Disconnected`.
+
+Trusted write paths keep their write legality checks, in-place redaction
+boundaries, and transactional rollback (`#5587` turns remain redacted with
+classification inputs preserved). Out-of-band writes and drift are handled per
+Agent at delivery instead of being re-verified by a global scan. `event_seq`
+is Agent-scoped, so per-Agent gap isolation is the delivery boundary rather
+than a fabricated global event sequence.
 
 A known self-contained event may be applied directly. A reference event creates
 or updates durable hydration work. A delete event must include enough tombstone
 identity to complete projection without fetching a record that no longer
 exists.
 
-Unknown events remain stored as diagnostic evidence. An unknown event marked
-`none` does not block projection readiness. An unknown event marked
+Unknown events remain stored as diagnostic evidence, never delivered as
+successes (see per-event classification above). An unknown event marked `none`
+does not block projection readiness. An unknown event marked
 `display_invalidation` blocks readiness until a supported snapshot or newer
 client resolves it. If an older envelope omits `projection_effect`, a client
 may use its static registry only for a known schema and version; an unknown
@@ -554,6 +759,24 @@ create a separate delivery ledger.
 Existing Briefs may be backfilled from a unique historical `brief_created`
 event. If no unique event can be proved, `created_event_seq` remains absent and
 the Agent stays in legacy or uncertain unread mode for that history.
+
+Audit-event retention does not clear or rewrite `briefs.created_event_seq` when
+a continuous prefix of `audit_events` ages out and advances the Agent's durable
+`audit_event_retention_watermarks.oldest_retained_seq`. Capability verification
+for `briefs.atomic-created-event.v1` therefore scopes event-existence checks to
+the explicit per-Agent retention boundary:
+
+- a missing event is exempt only when no `audit_events` row exists for that
+  Agent at `created_event_seq` and `0 < created_event_seq < oldest_retained_seq`
+  for the same `agent:<agent_id>` scope;
+- absent or zero watermarks, watermarks from another scope, and sequences at or
+  above `oldest_retained_seq` never exempt a missing event, and watermarks are
+  never inferred from an empty table or `MIN(event_seq)`;
+- any surviving `audit_events` row at that Agent scope and sequence—even below
+  `oldest_retained_seq`—must remain unique and match `kind = 'brief_created'`,
+  Agent identity, and Brief identity; and
+- full-range `(agent_id, created_event_seq)` uniqueness across non-null Briefs
+  and existing `NULL` linkage semantics remain enforced.
 
 ## Discovery State Machine
 
@@ -919,8 +1142,9 @@ a consistency boundary when one record or watermark failed to load.
 - make canonical record and event visibility atomic through a transaction or
   durable outbox; and
 - persist the projection-effect classifier version, event-log epoch, audit
-  mutation generation, and verified generation so unchanged history is not
-  re-inventoried on every database open; and
+  mutation generation, and verified generation as legacy observability state
+  only; delivery no longer depends on it and reopening performs no full
+  inventory rescan (#5808); and
 - keep capabilities disabled until migration verification succeeds.
 
 ### Phase 2: Recovery Endpoints
@@ -1012,8 +1236,9 @@ They should not be implemented as aliases for the new contract.
 14. Retention loss is represented as truncation, not fabricated exact history.
 15. Epoch and visibility changes partition or clear local state before reuse.
 16. Global SSE is a hint and never the sole correctness source.
-17. A projection-effect capability is advertised only while its classifier,
-    epoch, and verified audit-mutation generation match the current database.
+17. A projection-effect capability is advertised while the binary supports
+    per-event classification (#5808); delivery guarantees are enforced per
+    Agent at the point of service, not by a whole-inventory proof.
 
 ## Acceptance Matrix
 
@@ -1093,7 +1318,12 @@ The server should report:
 
 - roster snapshot duration, Agent count, response bytes, and failure reason;
 - projection snapshot duration, boundary, head distance, and failure reason;
-- capability enablement and migration verification status;
+- capability enablement and migration verification status, including per-database
+  and per-capability state-transition logging (`WARN` on first observed absence
+  or `available -> missing` transition, deduplicated while continuously missing,
+  and `INFO` with state reset on recovery, reporting reason code, capability
+  name, both generations, classifier version, epoch match status, and recovery
+  hint without event bodies);
 - cursor-not-found counts by Agent scope without exposing private identifiers;
 - record/event outbox lag or transaction failure; and
 - identity-registry or Brief-linkage invariant violations.
@@ -1133,8 +1363,10 @@ add deltas only after measured scale requires them.
 
 ### Store Read Markers By Observer Principal
 
-This merges all devices for one principal and contradicts the desired
-per-browser unread behavior. It also cannot distinguish browser profiles.
+For browser-local projection markers, this merges all devices for one principal
+and contradicts the desired per-browser behavior. It also cannot distinguish
+browser profiles. This rejection does not apply to the separate Brief read-state
+API, whose authoritative account-wide cursor intentionally has shared semantics.
 
 ### Store Read Markers By Connection Or User-Agent
 

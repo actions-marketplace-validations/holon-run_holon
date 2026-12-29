@@ -1,0 +1,294 @@
+//! A named reader candidate carries observations, never admission authority.
+use super::*;
+use crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger;
+
+#[derive(Debug, thiserror::Error)]
+#[error("Task preparation dependency changed: {0}")]
+pub(crate) struct TaskPreparationCandidateStale(pub(crate) &'static str);
+
+/// Capture the reader's canonical revision and exact lifecycle observation.
+pub(super) struct CandidateRecordDependency {
+    pub(super) key: TaskKey,
+    pub(super) canonical_observation: CanonicalRecordObservation,
+    pub(super) revision: u64,
+}
+
+pub(super) struct CandidateAbsenceDependency {
+    pub(super) key: TaskKey,
+    pub(super) publication: Option<TaskPublication>,
+}
+
+/// Invalid Result targets need not be selected Task members. Their exact
+/// predicate authority must still survive the reader-to-writer handoff.
+#[derive(PartialEq, Eq)]
+struct CandidateResultTargetDependency {
+    key: TaskKey,
+    predicate_digest: Option<String>,
+    publication: Option<TaskPublication>,
+    known: bool,
+}
+
+fn result_target_dependency_tx(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    key: TaskKey,
+) -> Result<CandidateResultTargetDependency> {
+    // Task revisions are millisecond timestamps, not unique generations.
+    // Re-observe only the exact predicate projection, never the Task body.
+    let predicate = result_relation::TASK_PREDICATE_SQL;
+    let raw: Option<String> = tx
+        .query_row(
+            &format!("SELECT {predicate} FROM tasks WHERE task_id=?1"),
+            [&key.id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(CandidateResultTargetDependency {
+        predicate_digest: raw.map(|raw| digest(raw.as_bytes())),
+        publication: publication(tx, scope, &key)?,
+        known: known_anywhere(tx, &key)?,
+        key,
+    })
+}
+
+#[derive(Default)]
+pub(super) struct CandidateQualification {
+    pub(super) records: Vec<Arc<QualifiedTaskFact>>,
+    pub(super) present: Vec<CandidateRecordDependency>,
+    pub(super) absent: Vec<CandidateAbsenceDependency>,
+}
+
+pub(crate) struct TaskPreparationCandidate {
+    snapshot: TaskCurrentSnapshot,
+    qualification: CandidateQualification,
+    coverage_json: String,
+    base_revision: u64,
+    base_coverage_json: String,
+    binding: Option<String>,
+    invalid_targets: Vec<CandidateResultTargetDependency>,
+}
+
+pub(in crate::runtime_db) fn qualified_recovery_selectors_tx(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    keys: &BTreeSet<TaskKey>,
+    candidate: &TaskPreparationCandidate,
+) -> Result<BTreeSet<TaskKey>> {
+    ensure!(
+        binding(tx, scope)? == candidate.binding,
+        TaskPreparationCandidateStale("continuity binding")
+    );
+    read_preparation::qualified_task_recovery_selectors_tx(tx, scope, keys)
+}
+
+/// Failed dependency checks and load errors never open this initialization gate.
+pub(crate) fn task_preparation_initialization_required_tx(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+) -> Result<bool> {
+    let initialized: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM task_domain_current WHERE agent_id=?1)",
+        params![scope.agent_id],
+        |row| row.get(0),
+    )?;
+    Ok(!initialized)
+}
+
+/// Bootstrap initializes the domain before Ready publication. No inventory is
+/// created, repaired or inferred by a named preparation reader or its writer.
+pub(crate) fn prepare_task_candidate_tx(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    expected_state: &AgentState,
+    request: &TaskDomainLoadRequest,
+    budget: &InputEvidenceBudgetLedger,
+) -> Result<Option<TaskPreparationCandidate>> {
+    let mut read_stage = crate::diagnostics::attribution::TASK_CANDIDATE_READ.start();
+    if task_preparation_initialization_required_tx(tx, scope)? {
+        return Ok(None);
+    }
+    let facts = ContextDurableRead::new(tx, &scope.agent_id).scope_facts()?;
+    ensure!(
+        facts.state.as_deref() == Some(expected_state) && facts.control_revision.is_some(),
+        "Task preparation canonical State differs from published root"
+    );
+    let identity = facts
+        .identity
+        .as_ref()
+        .context("Task preparation identity missing")?;
+    ensure!(
+        identity.agent_id == scope.agent_id && identity.incarnation == scope.identity_incarnation,
+        "Task preparation incarnation differs"
+    );
+    let base_coverage_json = {
+        let mut statement =
+            tx.prepare_cached("SELECT coverage_json FROM task_domain_current WHERE agent_id=?1")?;
+        let mut rows = statement.query(params![scope.agent_id])?;
+        let row = rows
+            .next()?
+            .context("Task preparation current coverage missing")?;
+        repositories::borrowed_payload(row)?.to_owned()
+    };
+    let mut qualification = CandidateQualification::default();
+    let liveness = if identity.status == AgentRegistryStatus::Deleting {
+        crate::runtime::versioned_domain::ScopeLiveness::ActiveOrDeletingRecovery
+    } else {
+        crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly
+    };
+    let snapshot = loader::load_preparation_candidate_tx(
+        tx,
+        scope,
+        request,
+        liveness,
+        budget,
+        &mut qualification,
+    )?;
+    ensure!(
+        snapshot.facts.identity == facts.identity
+            && snapshot.facts.state == facts.state
+            && snapshot.facts.control_revision == facts.control_revision,
+        "Task preparation domains differ from the same read view"
+    );
+    let coverage_json = serde_json::to_string(snapshot.resident.coverage())?;
+    let base_revision = snapshot.resident.coverage().revision;
+    let binding = binding(tx, scope)?;
+    let mut invalid_targets = Vec::new();
+    let mut target_keys = BTreeSet::new();
+    for observation in snapshot.resident.coverage().result_dependencies.values() {
+        if let TaskResultDependencyRelation::Invalid { target, .. } = &observation.relation {
+            let task_id = match target {
+                TaskDependencyTarget::GlobalAbsent { task_id }
+                | TaskDependencyTarget::Pruned { task_id }
+                | TaskDependencyTarget::FixedUnavailable { task_id }
+                | TaskDependencyTarget::CanonicalObserved { task_id, .. } => task_id,
+            };
+            if target_keys.insert(task_id.as_str()) {
+                invalid_targets.push(result_target_dependency_tx(
+                    tx,
+                    scope,
+                    TaskKey::new(TaskFamily::Task, task_id),
+                )?);
+            }
+        }
+    }
+    read_stage.rows(qualification.records.len());
+    Ok(Some(TaskPreparationCandidate {
+        snapshot,
+        qualification,
+        coverage_json,
+        base_revision,
+        base_coverage_json,
+        binding,
+        invalid_targets,
+    }))
+}
+
+/// The original writer re-observes the semantic dependencies of the candidate
+/// before saving qualification. It never re-runs a loader or recovery selector,
+/// never decodes a Task body and never rebuilds Resident. Every check is an
+/// exact-key lookup: scope facts, lane revision, continuity binding, selected
+/// canonical revisions/lifecycle metadata with alias/eligibility digests, the
+/// exact previous coverage bytes, selected child delegation heads, and indexed
+/// negative observations. A changed dependency is
+/// reported as stale so the named caller
+/// re-reads on the preparation pool instead of failing the operation.
+pub(crate) fn commit_task_candidate_tx(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    candidate: TaskPreparationCandidate,
+) -> Result<ResidentTaskDomain> {
+    commit_task_candidate_snapshot_tx(tx, scope, candidate).map(|snapshot| snapshot.resident)
+}
+
+#[path = "recovery_candidate.rs"]
+mod recovery;
+pub(in crate::runtime_db) use recovery::{
+    commit_recovery_task_candidate_tx, prepare_recovery_task_qualification_tx,
+    TaskRecoveryQualification,
+};
+
+fn commit_task_candidate_snapshot_tx(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    candidate: TaskPreparationCandidate,
+) -> Result<TaskCurrentSnapshot> {
+    let mut validate_stage = crate::diagnostics::attribution::TASK_CANDIDATE_VALIDATE.start();
+    ensure!(
+        candidate.snapshot.resident.scope() == scope,
+        "Task preparation candidate scope differs"
+    );
+    let facts = ContextDurableRead::new(tx, &scope.agent_id).scope_facts()?;
+    let expected = &candidate.snapshot.facts;
+    ensure!(
+        facts.control_revision.is_some()
+            && facts.identity == expected.identity
+            && facts.state == expected.state
+            && facts.control_revision == expected.control_revision,
+        TaskPreparationCandidateStale("scope facts")
+    );
+    ensure!(
+        loader::current_revision(tx, scope)? == Some(candidate.base_revision),
+        TaskPreparationCandidateStale("base revision")
+    );
+    let same_coverage: bool = tx.query_row(
+        "SELECT coverage_json=?2 FROM task_domain_current WHERE agent_id=?1",
+        params![scope.agent_id, candidate.base_coverage_json],
+        |row| row.get(0),
+    )?;
+    ensure!(
+        same_coverage,
+        TaskPreparationCandidateStale("base coverage")
+    );
+    let seed = binding(tx, scope)?;
+    ensure!(
+        seed == candidate.binding,
+        TaskPreparationCandidateStale("continuity binding")
+    );
+    for dependency in &candidate.qualification.present {
+        ensure!(
+            publication(tx, scope, &dependency.key)?
+                == Some(TaskPublication {
+                    revision: dependency.revision,
+                    availability: TaskAvailability::Present,
+                })
+                && canonical_observation_matches_on(
+                    tx,
+                    &dependency.key,
+                    &dependency.canonical_observation
+                )?,
+            TaskPreparationCandidateStale("selected canonical row")
+        );
+    }
+    for dependency in &candidate.qualification.absent {
+        ensure!(
+            publication(tx, scope, &dependency.key)? == dependency.publication
+                && (dependency.publication.is_some() || !known_anywhere(tx, &dependency.key)?),
+            TaskPreparationCandidateStale("negative canonical row")
+        );
+    }
+    for dependency in &candidate.invalid_targets {
+        ensure!(
+            result_target_dependency_tx(tx, scope, dependency.key.clone())? == *dependency,
+            TaskPreparationCandidateStale("Result target predicate")
+        );
+    }
+    ensure!(
+        status_observation::delegation_heads_match_tx(
+            tx,
+            &candidate.qualification.records,
+            &candidate.snapshot.resident.coverage().status,
+        )?,
+        TaskPreparationCandidateStale("TaskStatus delegation head")
+    );
+    validate_stage.rows(candidate.qualification.records.len());
+    drop(validate_stage);
+    let mut apply_stage = crate::diagnostics::attribution::TASK_CANDIDATE_APPLY.start();
+    apply_stage.rows(candidate.qualification.records.len());
+    sync_child_observers_tx(tx, scope, &candidate.qualification.records)?;
+    let coverage = candidate.snapshot.resident.coverage();
+    tx.execute(
+        "INSERT INTO task_domain_current(agent_id,revision,coverage_json) VALUES(?1,?2,?3) ON CONFLICT(agent_id) DO UPDATE SET revision=excluded.revision,coverage_json=excluded.coverage_json",
+        params![scope.agent_id, coverage.revision, candidate.coverage_json],
+    )?;
+    Ok(candidate.snapshot)
+}

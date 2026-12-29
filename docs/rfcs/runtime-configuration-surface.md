@@ -20,8 +20,8 @@ The runtime should use three distinct layers:
 
 The core contract is:
 
-- startup settings are provided only through environment variables and CLI
-  flags
+- startup settings are supplied through environment variables and CLI flags;
+  daemon serve intent may be inherited from its lifecycle-owned profile
 - `config.json` stores only runtime-mutable configuration
 - agent-specific overrides and behavior state belong to agent state, not to
   `config.json`
@@ -55,7 +55,8 @@ Startup settings are not part of Holon's runtime mutation surface.
 
 ### Contract
 
-- startup settings are supplied through environment variables and CLI flags
+- startup settings are supplied through environment variables and CLI flags;
+  daemon serve intent persists separately from runtime-mutable configuration
 - startup settings are read during process startup
 - Holon does not provide a config-mutation command surface for them
 - changing startup settings requires restarting the affected process
@@ -131,7 +132,7 @@ This keeps the file's meaning stable:
 
 Holon should keep mutation surfaces aligned with lifecycle class:
 
-- startup settings: env vars and CLI flags only
+- startup settings: env vars and CLI flags, with daemon-owned serve inheritance
 - runtime-mutable config: runtime control API and matching CLI surface
 - agent state: agent control API and matching CLI surface
 
@@ -148,8 +149,19 @@ Supported live-mutable updates return `accepted_reload_scheduled`: the durable
 `config.json` write has completed and the host has accepted a reload
 generation, but the request does not wait for every loaded runtime to rebuild
 its provider state. Startup-only changes return `accepted_requires_restart`.
+Removing an already absent persisted provider returns `accepted_no_change`
+without scheduling a reload. `changed` reflects the accepted write effects, not
+a persisted-value diff: setting an identical provider definition or unsetting
+an absent header on an existing provider can still schedule a reload.
 Unsupported keys are rejected with structured reasons instead of silently
 editing files.
+
+The persisted `runtime.db_readers` limits are a runtime resource setting whose
+effect requires the next Host construction. They remain writable through this
+API and the CLI, but report `accepted_requires_restart`. Reload preserves the
+running limits and reader pools; it must not install a second set of pools for
+new Agents while existing Agents retain the old ones. See
+[reader limits](runtime-db-reader-reuse.md#configurable-reader-limits).
 
 Runtime config and credential mutations share one host-owned reload
 coordinator. The coordinator serializes reload rounds, coalesces bursts, and
@@ -171,6 +183,41 @@ runtime convergence. Future turns converge asynchronously. An in-flight
 provider turn continues with the snapshot it already owns. A failed generation
 remains observable, and a later successful mutation schedules another attempt.
 
+### First-run setup projection
+
+Both runtime config responses also include `setup`:
+
+```json
+{
+  "status": "blocked",
+  "default_model": "openai@default/gpt-5.4",
+  "provider": "openai",
+  "actions": ["configure_model_credential"]
+}
+```
+
+`status` is `ready` or `blocked`; model and provider are nullable strings, and
+`actions` is an array of stable action IDs. This projection uses only the
+host's effective configuration, not a submitted or persisted candidate.
+It reuses onboarding's model-provider repair actions and the bootstrap
+provider-chain construction gate, including configured fallback policy.
+Deferred generic OAuth profiles are parsed locally before declaring readiness.
+Supported `auth.source=none` providers and existing usable OAuth profiles do
+not require an API key. Optional search, vision, image generation, unrelated
+credentials, and onboarding's aggregate status do not block first-run setup.
+
+`ready` means local runtime prerequisites are satisfied, not that credentials,
+network connectivity, billing, or a model response have been verified remotely.
+An applying, failed, or outstanding reload always yields `blocked` with no
+configuration repair actions; clients explain that lifecycle using `reload`,
+and must not interpret an empty action list as readiness.
+For model blockers, only `configure_model_provider` and
+`configure_model_credential` are exposed. An unknown blocker falls back to
+`configure_model_provider`; raw errors, onboarding details, commands, paths,
+credential material, and credential profile names are never copied into setup.
+The default model/provider identify the configured primary even when a valid
+fallback makes the provider chain ready.
+
 ## Status And Inspectability
 
 Holon should make the active source of truth inspectable:
@@ -189,15 +236,44 @@ For model-aware runtime configuration, inspectability should include:
 - whether the resolved policy came from a built-in catalog entry, a config
   override, or an explicit unknown-model fallback
 
+## Prompt Attachment Limits
+
+`api.prompt.attachment_max_bytes` is runtime-mutable configuration shared by
+image and file attachments on the operator prompt endpoint. It defaults to
+64 MiB (67,108,864 bytes) per decoded attachment. The value must be positive
+and no greater than half the host's maximum `usize`, so the derived request
+limit fits in the HTTP body's size type.
+
+The total JSON request limit is `max(32 MiB, 2 * attachment_max_bytes)`,
+including prompt text, Base64 data, and attachment metadata. Its default is
+128 MiB. Multiple attachments must still fit within this total request budget;
+the per-attachment limit does not guarantee that an arbitrary number of
+maximum-sized attachments can be sent together.
+
+Configure the limit with, for example:
+
+```sh
+holon config set api.prompt.attachment_max_bytes 67108864
+```
+
+The existing runtime configuration PATCH API also accepts this key and
+schedules a live reload. Once applied, the next prompt request snapshots the
+effective setting for both HTTP body extraction and decoded attachment
+validation. In-flight requests keep their original snapshot. The handshake
+reports the effective image, file, and total body limits from the same setting.
+This does not change the separate `ViewImage` tool's input limit.
+
 ## Non-Goals
 
 - do not define every startup flag in this RFC
 - do not define the final CLI syntax for runtime-config mutation
 - do not redesign agent profile or instruction-loading behavior here
-- do not require startup settings to be persisted in a second config file
+- do not define general startup persistence here; daemon serve intent has the
+  focused lifecycle contract in `daemon-serve-profile-persistence.md`
 
 ## Related RFCs
 
+- `daemon-serve-profile-persistence.md`
 - `agent-control-plane-model.md`
 - `agent-profile-model.md`
 - `instruction-loading.md`

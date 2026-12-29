@@ -22,12 +22,37 @@ agent_home/
   notes/
   work/
   skills/
+  tmp/
   .holon/
     state/
     ledger/
-    indexes/
     cache/
 ```
+
+Host-scoped shared memory projections live beside the host runtime state rather
+than under an agent home:
+
+```text
+holon_home/
+  state/
+  diagnostics.sqlite
+  indexes/
+    memory.v2.sqlite3
+  agents/
+    <agent-id>/
+      .holon/
+        state/
+        ledger/
+        cache/
+```
+
+`holon_home/indexes/` is the canonical shared index directory. It is distinct
+from each agent's `.holon/indexes/` directory and must not be derived by
+appending the per-storage-root `.holon` runtime segment to `holon_home`.
+Opening global storage at `holon_home/host` must not create, scan, or migrate
+`holon_home/host/.holon/indexes`; that path is legacy and is not part of the
+runtime layout. Shared index creation and lookup use only
+`holon_home/indexes/`.
 
 Visible top-level files and directories are the agent-maintained workspace
 surface. `.holon/` is runtime-owned state and must not be treated as ordinary
@@ -82,12 +107,12 @@ The visible top-level zone is agent-authored:
 - `notes/`
 - `work/`
 - `skills/`
+- `tmp/`
 
 The hidden `.holon/` zone is runtime-owned:
 
 - `.holon/state/`
 - `.holon/ledger/`
-- `.holon/indexes/`
 - `.holon/cache/`
 
 An agent may read runtime-owned state through approved tools or debug
@@ -219,6 +244,65 @@ the skill discovery implementation. The important contract is that these
 skills are scoped to the agent identity rather than user-global or
 workspace-wide.
 
+### `tmp/`
+
+`agent_home/tmp/` is the agent-private default temporary directory for child
+processes launched on behalf of that agent (`#5515`):
+
+- **Execution surfaces:** `ExecCommand` (including PTY), every item of
+  `ExecCommandBatch`, and every new or rebuilt ACP harness process receive the
+  runtime-determined absolute path of `<agent_home>/tmp` as their default
+  temporary directory (`TMPDIR` on Unix; `TMPDIR`, `TMP`, and `TEMP` matched
+  per-key and case-insensitively on Windows). The value always comes from the
+  current agent's runtime `agent_home` (never from the workspace path or
+  child-provided variables), and only the child launch environment is modified
+  (never the host process).
+- **Pre-launch safety preparation:** Before spawning a process that will use
+  the default directory, the runtime ensures `<agent_home>/tmp` exists as a
+  real directory and tightens its mode to `0700` on Unix. Symlinks, Windows
+  reparse points (including directory junctions), and non-directories are
+  rejected without touching any external link target. If the directory cannot
+  be safely prepared, the runtime returns a diagnosable error, does not start
+  the process, and never falls back to the host system temp directory.
+- **Explicit overrides:** Inline shell assignments (for example
+  `TMPDIR=/tmp/my-short-tmp <cmd>`) and explicit `runtime.acp.profiles.<name>.env`
+  entries take precedence per key. The runtime does not create, change
+  permissions on, or clean up explicitly configured external temp directories.
+- **Long paths (`SUN_LEN`):** Valid long `<agent_home>/tmp` paths are injected
+  verbatim with no path-length warning and no automatic short-path fallback.
+  Tools that create deep Unix Domain Sockets inside `$TMPDIR` and hit the OS
+  `sun_path` limit (104 bytes on macOS / 108 bytes on Linux) must override
+  `TMPDIR` explicitly to a caller-managed short private directory:
+
+  ```sh
+  # Single shell command override
+  TMPDIR=/tmp/holon-short ssh-agent -s
+  ```
+
+  ```json
+  {
+    "runtime": {
+      "acp": {
+        "profiles": {
+          "antigravity": {
+            "env": {
+              "TMPDIR": "/tmp/holon-short"
+            }
+          }
+        }
+      }
+    }
+  }
+  ```
+
+- **Retention and long-lived agent disk risk:** Deleting an agent removes
+  `<agent_home>/tmp` with `agent_home`, and deletion archives exclude `tmp/`.
+  For long-lived agents, however, child tools or external ACP harnesses that
+  leak temporary files can still accumulate disk usage inside `<agent_home>/tmp`
+  until periodic lifecycle-aware cleanup is implemented (tracked in `#2838`).
+  This contract also does not guarantee that every third-party tool honors
+  `TMPDIR`/`TMP`/`TEMP`.
+
 ### `.holon/state/`
 
 `.holon/state/` stores current runtime state that is not append-only evidence.
@@ -258,6 +342,15 @@ Indexes must be rebuildable from stronger sources such as ledgers, memory
 files, workspace profiles, and instruction files. They should not be treated
 as the source of truth.
 
+The host-level shared projection follows the same rebuildable-index contract,
+but is stored at `holon_home/indexes/` and is shared by agent storages on that
+host. Older releases could create a mistaken nested path such as
+`holon_home/host/.holon/indexes` (or another nested `.holon/indexes` path).
+Current releases do not inspect, migrate, or recreate those legacy paths.
+Because indexes are rebuildable projections rather than canonical state,
+operators should stop Holon, back up any legacy index directory that contains
+data, and rebuild the canonical index before removing the obsolete path.
+
 ### `.holon/cache/`
 
 `.holon/cache/` stores disposable runtime cache.
@@ -265,6 +358,66 @@ as the source of truth.
 Cache content may speed up execution, provider calls, discovery, or search,
 but Holon should be able to delete and rebuild it without losing durable
 memory or evidence.
+
+## Permission Policy
+
+Directory layout alone does not protect the contents. Ownership decides the
+permission mode, not the path position, because the same runtime may place a
+private directory inside a shared workspace.
+
+Three classes:
+
+- **A. Runtime-private.** `tool-artifacts/`, `task-output/`, `.holon/state/`,
+  `.holon/ledger/`, `.holon/indexes/`, `.holon/cache/`, `diagnostics.sqlite*`,
+  `indexes/memory.v2.sqlite3*`, `state/runtime.sqlite*`, `logs/`, and `daemon/`
+  hold tool transcripts, diagnostics spans, and runtime state. Directories are
+  `0700` and files are `0600`.
+- **B. Agent-private.** The agent home root, `memory/`, `notes/`, `work/`,
+  `work-items/`, `skills/`, and `tmp/` belong to one agent. Directories are
+  `0700` and files are `0600`.
+- **C. Explicitly shared.** The agent's project workspaces and artifacts that
+  are deliberately served to other users or processes, such as static assets
+  behind a separate web server, stay under the process umask. Helpers must not
+  rewrite them.
+
+Classes A and B resolve to the same numeric modes. The classification records
+ownership, not a second permission scheme.
+
+Implementation rules:
+
+- New paths use the shared primitives in `holon_domain::private_fs`:
+  `create_private_dir_all` for `0700` directories, `write_private_file` for
+  `0600` files written atomically, `open_private_file` for streaming writers,
+  and `restrict_sqlite_database` for a database plus its existing `-wal` /
+  `-shm` sidecars.
+- `create_private_dir_all` corrects only the leaf directory when it already
+  exists. It never rewrites parents, so a private directory created inside a
+  class C workspace leaves that workspace's mode unchanged.
+- Permission correction is best-effort. If an existing private directory,
+  file, or database cannot be narrowed because it lives on a read-only mount
+  or is owned by another uid, the runtime keeps the existing mode and logs a
+  warning instead of failing startup. Creating a missing private path is still
+  an error, so an unwritable location is reported rather than silently
+  ignored.
+- The runtime does not set a global `umask(0077)`. A process-wide umask is
+  inherited by child processes and would also narrow project workspaces,
+  generated assets, and Git metadata.
+- SQLite sidecars that appear after the database is opened are covered by the
+  private parent directory: without traversal permission other users cannot
+  reach them even if SQLite creates them with the process umask.
+
+Platform behavior: the policy is implemented for Unix targets. Other platforms
+keep umask-derived modes; Holon documents that capability gap instead of
+simulating Unix permission bits.
+
+Scope corrections for the environment report that motivated this policy:
+
+- `state/runtime.sqlite` being `0600` on that host came from the deployment
+  environment, not from the code. No runtime database open path set a mode
+  before this policy, so that observation is not an existing contract to match.
+- Existing files and directories are not bulk-rewritten. Holon does not add a
+  repair command or a startup sweep, because narrowing another agent's
+  `agent_home` is an operator decision.
 
 ## Creation Rules
 

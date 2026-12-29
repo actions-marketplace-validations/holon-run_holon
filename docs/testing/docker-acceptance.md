@@ -17,6 +17,10 @@ Docker container -> holon serve -> public CLI/HTTP contracts
 
 Tests must not construct `RuntimeHost` directly.
 
+For credential-free network fault injection and bounded fallback evidence, see
+[Isolated fallback-storm acceptance](fallback-storm-acceptance.md). That opt-in
+suite is separate from the real-provider release gate below.
+
 ## Environment model
 
 - Run `holon serve` in the foreground as the container's main process.
@@ -37,6 +41,47 @@ The base image contains Holon plus basic shell, Git, SSH, CA, archive, and HTTP
 utilities. Project-specific acceptance fixtures may derive from it to install
 additional language toolchains.
 
+## Required deterministic daemon lifecycle gate
+
+`runtime-lifecycle-required` uses a scripted provider and the real candidate
+daemon, not a process-local runtime fixture. Pull-request CI and Release E2E run
+all three cases with strict tool assertions:
+
+- `runtime-agent-lifecycle`: public creation, restart, operator deletion and
+  durable tombstone.
+- `runtime-shared-credential-delete`: actual supervised child creation and
+  tool deletion under a shared credential profile, deletion convergence,
+  same-ID recreation and stale-incarnation rejection, with the parent and a
+  retained sibling still able to complete Results after restart.
+- `runtime-upgrade-v030`: five previous-release turns, unchanged migration and
+  backfill assertions, at least three public conversation pages with no missing
+  or duplicated old turn/input/Result identities, then a cold restart and old
+  Result reads **before** a new candidate prompt completes a durable Result.
+
+```bash
+python3 scripts/prepare-previous-release-image.py --ref v0.30.0 \
+  --expected-sha256 20d5b7c544c9d55977188e69e03fc90825748c5d26dd47e9d5b32c9146c4e32c
+python3 scripts/docker-e2e.py --image holon:candidate --skip-build \
+  --previous-image holon-e2e-previous:0.30.0 \
+  --profile runtime-lifecycle-required \
+  --evidence-dir target/docker-e2e/runtime-lifecycle-required
+```
+
+The previous image is mandatory; missing or invalid fixtures fail rather than
+skip. CI builds v0.30.0 from its pinned, checksum-verified release archive;
+there is no published v0.30.0 container tag. Release E2E uses its explicitly
+selected, validated previous-release image or the same asset builder.
+Both workflows reject missing or failed
+required cases. The release attestation binds the lifecycle summary and its
+hash to the candidate revision and image digest.
+
+`make docker-e2e-validate` validates manifests and Python/mock oracles only.
+It is not daemon execution evidence. Five synthetic old turns establish a
+pagination boundary, not production-scale or long-running node coverage; a
+shared offline credential profile does not establish real-provider safety or
+performance. Keep real-model results, old-node operational evidence, and
+same-condition performance baselines separate.
+
 ## Release real-LLM suite
 
 `make docker-e2e` runs the core production-image suite against a real model.
@@ -46,8 +91,9 @@ The default route is:
 deepseek/deepseek-v4-flash
 ```
 
-The suite requires network access and provider quota, so ordinary pull-request
-CI only validates its manifest and Python runner. Each release candidate runs
+The real-model suite requires network access and provider quota; ordinary
+pull-request CI instead runs deterministic scheduler and lifecycle daemon
+gates in addition to manifest and Python-oracle checks. Each release candidate runs
 the core cases plus all scheduler-tagged cases through the protected
 `Release E2E` workflow. Scheduler cases run once with the canonical scheduler.
 The runner retains `scheduler_engine="canonical"` in attestation evidence for
@@ -119,6 +165,28 @@ python3 scripts/docker-e2e.py --list
 python3 scripts/docker-e2e.py --suite core --tag restart ...
 ```
 
+For an opt-in real-provider check of output observation and bounded input
+consumption, run:
+
+```bash
+python3 scripts/docker-e2e.py \
+  --image holon:release-candidate --skip-build \
+  --profile output-input-live-acceptance \
+  --model deepseek/deepseek-flash \
+  --env-file /path/to/provider.env --config-file /path/to/config.json \
+  --timeout 480
+```
+
+The command case observes a promoted command's large output and running EOF,
+then verifies exact-wait model reentry with the original task creation fence.
+Before releasing the command, it requires a persisted nonempty waiting Result
+brief from `WaitFor(delivery=final)` and the active exact-task wait.
+The input case verifies four original messages, their independently routed
+replies, and agent-tail snapshot, cursor-follow, and `/dev/null` output. The
+profile observes tool variation, but canonical owner, identity, attachment,
+settlement, and output assertions remain mandatory. It does not replace the
+deterministic shared-reply overflow and recovery tests.
+
 Evidence is written below `target/docker-e2e/<timestamp>/`. Every run produces
 `run.json`, `summary.json`, `junit.xml`, `secret-scan.json`, per-case results,
 prompts, state snapshots, WorkItem read models, event pages, transcripts,
@@ -133,7 +201,7 @@ When a candidate image is already published, use an immutable reference:
 ```bash
 python3 scripts/docker-e2e.py \
   --image-digest ghcr.io/holon-run/holon@sha256:... \
-  --previous-image ghcr.io/holon-run/holon:v0.30.0 \
+  --previous-image holon-e2e-previous:0.30.0 \
   --skip-build \
   --suite core
 ```
@@ -145,6 +213,45 @@ writes `scheduler-acceptance-report.json`, which binds the result to the Git
 SHA, immutable image digest, runtime schema revision, fixture corpus revision,
 manifest hash, the canonical scheduler label, and per-case evidence identities.
 
+### Browser-first setup and first task (opt-in)
+
+`runtime-bootstrap-first-task` covers the browser-first onboarding path that
+core release cases do not exercise: a brand-new node has no provider
+credential and no default model, so `holon serve` starts in bootstrap mode and
+serves only the `/settings` shell while redirecting `/` to `/settings`. The
+case then completes the same setup the settings page performs through the
+public HTTP contracts (`PUT /api/control/runtime/credentials/<profile>` and
+`PATCH /api/control/runtime/config`), verifies the node leaves bootstrap mode
+and serves the normal GUI at `/`, and finishes with a first real-model task
+through the normal agent prompt path.
+
+The case requires a real provider credential and is not selected by the
+default `--suite core` run. The credential must not reach the container
+environment, because any ready provider would disable bootstrap mode, so the
+runner delivers it through the public set-credential API instead
+(`credential_delivery: "api"` in the manifest). Supply the credential through
+`HOLON_E2E_CREDENTIAL_ENVS` (for example `DEEPSEEK_API_KEY`) or through
+`--env-file`; a single-entry env file is accepted.
+
+```bash
+DEEPSEEK_API_KEY='...' \
+HOLON_E2E_CREDENTIAL_ENVS=DEEPSEEK_API_KEY \
+make docker-e2e-bootstrap
+```
+
+```bash
+DEEPSEEK_API_KEY='...' \
+HOLON_E2E_CREDENTIAL_ENVS=DEEPSEEK_API_KEY \
+python3 scripts/docker-e2e.py \
+  --image holon:release-candidate \
+  --skip-build \
+  --case runtime-bootstrap-first-task
+```
+
+It runs against the same release image and through the same runner and
+evidence layout as the rest of the release Docker acceptance suite, so it can
+be added to a release run without a separate harness.
+
 ### Checked-in cases
 
 #### `runtime-auth-model-delivery`
@@ -153,9 +260,13 @@ manifest hash, the canonical scheduler label, and per-case evidence identities.
    token.
 2. Assert the configured model route is exact and provider fallback is
    disabled.
-3. Ask the real model to use `GetAgent`, `ListModelProviders`, and
-   `ListProviderModels`.
-4. Assert one provider attempt, positive token usage, the exact winning model,
+3. Ask the real model to run `holon agent get`, `holon work-item list`, and
+   `holon task list` through `ExecCommand` or `ExecCommandBatch`; the
+   equivalent agent and WorkItem/Task read tools are hidden in the shell
+   profile.
+4. Assert the CLI calls exit successfully with the active agent and JSON
+   listings, plus one provider attempt, positive token usage, the exact
+   winning model,
    successful tool events, a correlated assistant round, and one canonical
    marker brief.
 
@@ -176,12 +287,13 @@ manifest hash, the canonical scheduler label, and per-case evidence identities.
 2. Attach a mounted Git repository through the authenticated HTTP control
    plane.
 3. Ask the real model to inspect workspace state, switch to the repository,
-   and create a managed worktree through canonical tools.
+   and create a managed worktree through the `holon workspace` CLI.
 4. Restart the real container while retaining the home volume and workspace.
 5. Ask the model to recover the registered execution root, switch into it,
    return to the canonical root, and remove it.
-6. Assert successful workspace tool events, persisted attachment state, a
-   clean canonical repository, and exactly one remaining Git worktree.
+6. Assert successful `holon workspace` CLI calls in both `ExecCommand` and
+   `ExecCommandBatch` receipts (no raw `git worktree`), persisted attachment
+   state, a clean canonical repository, and exactly one remaining Git worktree.
 
 #### `workitem-wait-restart-complete`
 
@@ -191,10 +303,26 @@ manifest hash, the canonical scheduler label, and per-case evidence identities.
    open, `needs_input`, and `waiting_for_operator`.
 3. Restart the container with the same home volume and assert focus, wait
    state, and plan artifact survived.
-4. Ask the model to rediscover the current item through `ListWorkItems` and
-   `GetWorkItem`, update its todos, and complete the exact same WorkItem.
-5. Assert the required tools succeeded and the durable completion result
-   contains the generated completion marker.
+4. Ask the model to rediscover the current item through the `holon work-item
+   list` and `holon work-item get` CLI (the `ListWorkItems` and `GetWorkItem`
+   tools are hidden in the shell profile), update its todos, and complete the
+   exact same WorkItem.
+5. Assert the CLI reads returned the same WorkItem, `UpdateWorkItem` and
+   `CompleteWorkItem` succeeded, and the durable completion result contains
+   the generated completion marker.
+
+#### `runtime-bootstrap-first-task`
+
+1. Start a fresh node with `HOLON_BOOTSTRAP=1`, no provider credential, and no
+   default model, and assert `/` redirects to `/settings`.
+2. Store the real provider credential through
+   `PUT /api/control/runtime/credentials/<profile>` and persist the provider
+   credential profile plus `model.default` through
+   `PATCH /api/control/runtime/config`.
+3. Assert the node leaves bootstrap mode, serves the normal GUI shell at `/`,
+   and reports the configured model route as ready.
+4. Run the first real-model task through the normal agent prompt path, require
+   the expected tool, and assert the result brief contains the generated marker.
 
 #### Scheduler release acceptance cases
 

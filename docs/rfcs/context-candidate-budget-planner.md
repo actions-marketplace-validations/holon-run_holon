@@ -38,6 +38,13 @@ record why a considered section was kept, compacted, truncated, or omitted.
 - Record typed budget decisions for every considered candidate.
 - Preserve the existing total context hard cap and provider wire protocol.
 
+Image attachments added after section selection have a separate request-time
+boundary: known historical-section originals are optional enhancements, while
+the selected text and references remain intact. An Anthropic-compatible
+context-overflow preflight can omit those originals and rebuild/recheck once,
+without dropping current-input images or claiming missing observations. See
+[optional historical attachments](./visual-observation-and-image-view.md#optional-historical-attachments-at-request-preflight).
+
 ## 3. Non-Goals
 
 - Do not replace all context domain payloads with one large enum.
@@ -142,6 +149,48 @@ stabilize the draft JSON debug envelope.
 
 ## 8. Over-Budget Failure
 
+### New input admission
+
+New sources must fit the same pinned-minimum contract before their existing
+source claim/admission transaction commits. Admission reserves runtime time,
+section headers and the other pinned truth first. Batch item/byte ceilings
+remain independent limits, not substitutes for the context token budget.
+The aggregate uses the planner's Unicode-character estimator and section
+rounding, including at the exact minimum. Pinned owner state comes from the
+planned canonical execution binding, not the independently focused WorkItem.
+The source representation preserves immutable ingress provenance; legacy
+cross-agent caller bindings remain isolated from dispatch and execution ownership.
+
+Admitted `current_input` uses `Current input batch` with per-item JSON provenance.
+Message creation time remains in that provenance's `created_at` field, distinct
+from the runtime execution-time sample; the legacy `message_created_at=` text
+annotation is not part of the admitted representation's contract.
+
+For evidence that permits a bounded preview, admission may select a compact
+representation before claiming it. The representation retains the source id,
+origin and authority, owner, complete reply route/selector, content version,
+projection version and an authorized `message:` reference to the persisted
+original. A preview is explicitly marked; it is not an instruction summary or
+a claim that the original was read. Missing originals and metadata that cannot
+fit fail closed. References do not grant additional retrieval authority.
+Operator instructions and necessary runtime instructions are not shortened to
+force admission: leave them unclaimed and require splitting or an explicit
+budget change when their full representation cannot fit. Validated runtime
+reply obligations are part of this non-reducible, budgeted representation.
+
+The selected representation is part of the existing durable input snapshot.
+Initial, live, terminal-result and recovery admission must check the complete
+proposed snapshot, including already admitted evidence, before their own
+existing transaction boundary. Recovery validates and charges the entire frozen
+idle batch, including ordinary followers, before rebinding companion results.
+Selection does not merge these transactions or
+grant an owner/source bypass. Once admitted, an item's representation is not
+reselected or truncated during context assembly. Old snapshots remain byte for
+byte unchanged and retain the actionable over-budget failure below. Provider
+payload preflight still checks the complete system/tools/context/image/wire
+request; context admission does not override the model window or request a
+paid summarization.
+
 If the sum of pinned compact representations exceeds the total context budget,
 planning fails closed with `pinned_minimum_over_budget`.
 
@@ -151,8 +200,39 @@ The diagnostic includes:
 - required pinned minimum
 
 The planner must not silently omit a pinned candidate or exceed the hard cap.
-This is the narrow Context build error boundary; it does not introduce a global
-runtime error taxonomy.
+The typed planning error must survive prompt assembly and runtime settlement.
+Runtime diagnostics classify this local failure as `validation`,
+`context_pinned_minimum_over_budget`, `retryable=false`, with
+`phase=context_build` and `recovery_disposition=stop_until_input_change`.
+They include the effective budget, pinned minimum and deficit. Prompt assembly
+also supplies the configured budget and runtime-time reservation. Diagnostics
+must not copy input text or arbitrary outer error contexts.
+
+A local planning failure is not evidence of provider unavailability. It must not
+enqueue a provider fallback or update quota/transport incidents, including when
+it occurs while rebuilding a previously admitted provider recovery. That attempt
+settles through the existing aborted queue/turn boundary. Repeated scheduler
+wakes do not make the failed source eligible again; unchanged WorkItem focus is
+not a new source. Relevant input or budget changes may be validated again, but
+an operator "continue" cannot make the same minimum fit.
+
+For a WorkItem-owned failed turn, its typed runtime failure is persisted in the
+Turn record in the same transaction as the aborted queue entry and a canonical
+`WorkItemOutcome::Failed` settlement. Its policy records the source revision,
+source turn and configured budget. This leaves the WorkItem canonically paused,
+not runnable with an interrupted replay anchor. The scheduler may change that
+specific pause to runnable only after the budget or source revision changes,
+using a typed `RecheckContextBudgetStop` command in the existing canonical
+recovery transaction. It validates unchanged source identity and independent
+wait/blocker eligibility in that transaction without mutating the source
+revision just to change readiness. Independent waits, blockers,
+non-ready plans and terminal WorkItems remain ineligible. Conversation/lifecycle
+failures retain their existing aborted settlement and do not claim a WorkItem
+merely because it is focused.
+
+This diagnostic/stop contract does not itself introduce input compaction or
+budget-aware admission. Those require a truthful, recoverable minimum before
+new inputs are claimed; existing admitted inputs must not be silently truncated.
 
 ## 9. Recent-Turn Boundary
 

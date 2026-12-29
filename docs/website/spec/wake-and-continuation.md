@@ -9,11 +9,11 @@ order: 40
 This page defines the current contract for how Holon agents wake from sleep,
 receive external events, and resolve continuation decisions.
 
-> **Last verified:** 2026-05-23 against `src/types.rs`
+> **Last verified:** 2026-09-13 against `crates/holon-runtime/src/types.rs`
 > `ContinuationTriggerKind`, `ContinuationClass`, `ContinuationResolution`,
 > `PendingWakeHint`, `ExternalTriggerScope`, `CallbackDeliveryMode`,
 > `ExternalTriggerSummary`, `ExternalTriggerCapability`,
-> `WaitingIntentRecord`, and `src/runtime/waiting.rs`.
+> `WaitConditionRecord`, and `crates/holon-runtime/src/runtime/waiting.rs`.
 
 ## Source RFCs
 
@@ -50,6 +50,7 @@ promoted `CompleteWorkItem` report ends the current turn.
 | `ResumeExpectedWait` | The trigger matched the prior waiting reason exactly |
 | `ResumeOverride` | The trigger overrides the prior wait (e.g., operator interrupt) |
 | `LocalContinuation` | The agent continued without sleeping (same-turn follow-up) |
+| `TaskResultReentry` | A terminal task result re-entered the same WorkItem while the prior turn was not waiting |
 | `LivenessOnly` | Wake hint — does not carry model-visible content |
 
 ## Wake hints vs contentful events
@@ -70,10 +71,11 @@ preserved.
 
 ## External trigger capabilities
 
-Holon provisions a **default external ingress capability** for each agent at
-initialization. This is a capability URL with a secret token:
+Holon provisions the agent's **default external ingress capability** on
+demand. `holon agent trigger url` retrieves or creates it and prints the URL,
+which contains a secret token.
 
-- The URL is exposed in the agent's context as `default_external_ingress`.
+- The URL is not included in the agent's context.
 - External systems POST to this URL to deliver wake hints or events.
 - The capability is agent-scoped; it can be reused across WorkItems.
 - Capability revocation is an administrative action, not a per-cycle model
@@ -90,8 +92,9 @@ initialization. This is a capability URL with a secret token:
 | `scope` | `Agent` |
 | `status` | `Active` or `Revoked` |
 
-External triggers are provisioned at agent initialization. Agents do not create
-or cancel triggers at runtime.
+Use `holon agent trigger status` to inspect redacted status, `holon agent
+trigger rotate` to replace the default capability, or `holon agent trigger
+revoke` to disable it.
 
 ## Continuation resolution
 
@@ -119,10 +122,10 @@ occurred:
 
 ## Known gaps
 
-- `WaitingIntentRecord` retains an internal `scope` field for scheduler
-  accounting of agent-level versus WorkItem-bound waiting state. External
-  trigger capabilities themselves are agent-scoped and partitioned only by
-  delivery mode.
+- Waiting state is scoped by `WaitConditionRecord.work_item_id`: a value marks
+  WorkItem-bound waiting, `None` marks agent-level waiting. External trigger
+  capabilities themselves are agent-scoped and partitioned only by delivery
+  mode.
 - `WakeHint` idempotency is implemented via `PendingWakeHint` deduplication
   but the contract for when duplicate hints are silently dropped vs surfaced
   as diagnostics is not yet a stable API.

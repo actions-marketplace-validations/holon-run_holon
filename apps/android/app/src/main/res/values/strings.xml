@@ -1,0 +1,29 @@
+<resources>
+    <string name="connection_restoring">Restoring Holon…</string>
+    <string name="connection_title">Connect to Holon</string>
+    <string name="connection_address">Holon address</string>
+    <string name="connection_token">Access token</string>
+    <string name="connection_session_policy">Only a revocable session is saved after sign-in, not the original token</string>
+    <string name="session_expired">Session expired. Sign in again.</string>
+    <string name="connection_offline_cache">Offline · showing previously synced content</string>
+    <string name="outbox_sending">Sending</string>
+    <string name="outbox_received">Received</string>
+    <string name="outbox_unknown">Result unknown</string>
+    <string name="outbox_failed">Failed to send</string>
+    <string name="navigation_exit_again">Press Back again to exit</string>
+    <string name="pending_background">Background messages</string>
+    <string name="pending_details_hint">Tap a message for details</string>
+    <string name="pending_no_preview">No message preview</string>
+    <string name="pending_details">Message details</string>
+    <string name="pending_queued">Queued</string>
+    <string name="pending_expanded">Expanded</string>
+    <string name="pending_collapsed">Collapsed</string>
+    <string name="pending_expand">Expand messages</string>
+    <string name="pending_collapse">Collapse messages</string>
+    <string name="network_delete">Delete network</string>
+    <string name="network_delete_title">Delete this network?</string>
+    <string name="network_delete_warning">This network’s saved settings, sign-in credentials, caches, drafts, unsent messages and attachments, and diagnostic logs will be removed from this device. The remote host and work already sent are not affected.</string>
+    <string name="network_delete_current_warning">This is the current network. Deleting it will disconnect and return to sign-in without connecting to another network automatically.</string>
+    <string name="network_deleting">Deleting network…</string>
+    <string name="network_deleted">Network deleted</string>
+</resources>

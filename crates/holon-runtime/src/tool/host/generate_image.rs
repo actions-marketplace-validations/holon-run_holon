@@ -1,0 +1,205 @@
+use super::serialize_success;
+use crate::provider::image_delivery::deliver_image;
+use crate::provider::image_delivery::source_format;
+use crate::provider::ProviderGenerateImageRequest;
+use crate::runtime::RuntimeHandle;
+use crate::tool::helpers::parse_tool_args;
+use crate::tool::helpers::validate_non_empty;
+use crate::tool::ToolError;
+use crate::tool::ToolResult;
+use crate::types::agent_home_workspace_id;
+use crate::types::AuthorityClass;
+use crate::types::GenerateImageParameters;
+use crate::types::GenerateImageResult;
+use crate::types::GenerateImageSize;
+use crate::types::GeneratedImageReference;
+use crate::types::GeneratedImageSourceReference;
+use anyhow::anyhow;
+use anyhow::Result;
+use chrono::Utc;
+use serde_json::json;
+use serde_json::Value;
+use sha2::Digest;
+use sha2::Sha256;
+use std::fs;
+use std::path::PathBuf;
+
+pub(crate) use holon_tools::builtins::generate_image::*;
+
+pub(crate) async fn execute(
+    runtime: &RuntimeHandle,
+    agent_id: &str,
+    _authority_class: &AuthorityClass,
+    input: &Value,
+) -> Result<crate::tool::ToolResult> {
+    let args: GenerateImageArgs = parse_tool_args(NAME, input)?;
+    let prompt = validate_non_empty(args.prompt, NAME, "prompt")?;
+    let size = args.size;
+    let background = optional_enum(args.background, "background", VALID_BACKGROUNDS)?;
+    let output_format = optional_enum(args.output_format, "output_format", VALID_OUTPUT_FORMATS)?;
+    let name = args
+        .name
+        .map(|value| validate_filename_stem(&value))
+        .transpose()?;
+
+    let request = ProviderGenerateImageRequest {
+        prompt: prompt.clone(),
+        size: size.clone(),
+        aspect_ratio: args.aspect_ratio.clone(),
+        resolution: args.resolution.clone(),
+        background: background.clone(),
+        output_format: output_format.clone(),
+    };
+    let execution = runtime
+        .generate_image(args.model.as_deref(), request)
+        .await
+        .map_err(generate_image_failed)?;
+    let generated_dir = runtime.agent_home().join("media").join("generated");
+    fs::create_dir_all(&generated_dir).map_err(|error| {
+        ToolError::new(
+            "generated_media_write_failed",
+            format!("generation succeeded but media directory creation failed: {error}"),
+        )
+        .with_details(json!({"generation_succeeded": true, "selection": execution.selection}))
+        .with_recovery_hint(
+            "repair local storage; do not regenerate to fix a local delivery failure",
+        )
+    })?;
+    let workspace_id = agent_home_workspace_id(agent_id);
+    let mut images = Vec::new();
+    let mut conversions = Vec::new();
+    let mut sources = Vec::new();
+    for image in execution.response.images {
+        let source_sha256 = format!("{:x}", Sha256::digest(&image.bytes));
+        let source_format = source_format(&image.bytes);
+        let stem = name.clone().unwrap_or_else(|| "generated".into());
+        let token = uuid::Uuid::new_v4().simple().to_string();
+        let source_path = generated_dir.join(format!(
+            "{stem}-{token}.source.{}",
+            source_format.unwrap_or("bin")
+        ));
+        write_generated_file(&source_path, &image.bytes).map_err(|error| {
+            ToolError::new(
+                "generated_media_write_failed",
+                format!("image generation succeeded; original image could not be saved: {error}"),
+            )
+            .with_details(json!({"generation_succeeded": true, "selection": execution.selection}))
+            .with_recovery_hint(
+                "repair local storage; do not regenerate to fix a local write failure",
+            )
+        })?;
+        let mut source = GeneratedImageSourceReference {
+            uri: source_path.to_string_lossy().into_owned(),
+            sha256: source_sha256,
+            byte_count: image.bytes.len() as u64,
+            format: source_format.map(str::to_owned),
+            provider_reported_mime: image.mime,
+            mime: None,
+            width: None,
+            height: None,
+        };
+        let target = execution.parameters.delivery_format.clone();
+        let delivered = tokio::task::spawn_blocking(move || deliver_image(&image.bytes, &target))
+            .await
+            .map_err(|error| ToolError::new("image_conversion_failed", format!("local delivery worker failed: {error}"))
+                .with_details(json!({"generation_succeeded": true, "source": source, "selection": execution.selection}))
+                .with_recovery_hint("recover the saved original locally; do not regenerate"))?;
+        let delivered = delivered
+            .map_err(|error| ToolError::new(error.code, format!("image generation succeeded; local delivery failed: {error}"))
+                .with_details(json!({"generation_succeeded": true, "source": source, "selection": execution.selection,
+                    "requested_parameters": execution.parameters.requested, "delivery_format": execution.parameters.delivery_format,
+                    "conversion": {"status": "failed", "code": error.code, "message": error.message}}))
+                .with_recovery_hint("use the saved original or convert it locally with safe settings; do not regenerate"))?;
+        let path = if delivered.conversion.converted {
+            let path = generated_dir.join(format!("{stem}-{token}.{}", delivered.extension));
+            write_generated_file(&path, &delivered.bytes).map_err(|error| {
+                ToolError::new(
+                    "generated_media_write_failed",
+                    format!("image generation succeeded; final file write failed: {error}"),
+                )
+                .with_details(json!({"generation_succeeded": true, "source": source}))
+                .with_recovery_hint("recover the saved original locally; do not regenerate")
+            })?;
+            path
+        } else {
+            source_path
+        };
+        let sha256 = format!("{:x}", Sha256::digest(&delivered.bytes));
+        let relative_path = PathBuf::from("media").join("generated").join(
+            path.file_name()
+                .ok_or_else(|| anyhow!("generated image path has no filename"))?,
+        );
+        images.push(GeneratedImageReference {
+            kind: "generated_image".into(),
+            id: format!("img_{}", &sha256[..16]),
+            workspace_id: workspace_id.clone(),
+            path: relative_path,
+            uri: path.to_string_lossy().into_owned(),
+            sha256,
+            mime: delivered.mime.into(),
+            byte_count: delivered.bytes.len() as u64,
+            size: GenerateImageSize {
+                width: Some(delivered.conversion.width),
+                height: Some(delivered.conversion.height),
+            },
+            created_at: Utc::now(),
+        });
+        source.mime = Some(delivered.conversion.source_mime.clone());
+        source.width = Some(delivered.conversion.source_width);
+        source.height = Some(delivered.conversion.source_height);
+        conversions.push(delivered.conversion);
+        sources.push(source);
+    }
+    let payload = GenerateImageResult {
+        images,
+        provider: execution.response.provider,
+        model: execution.response.model,
+        prompt,
+        parameters: GenerateImageParameters {
+            size,
+            aspect_ratio: args.aspect_ratio,
+            resolution: args.resolution,
+            background,
+            output_format,
+            name,
+        },
+        selection: Some(execution.selection),
+        generation_succeeded: Some(true),
+        requested_parameters: Some(execution.parameters.requested),
+        provider_parameters: Some(execution.parameters.provider_parameters),
+        provider_effective_parameters: Some(execution.parameters.effective_parameters),
+        parameter_defaults: Some(execution.parameters.defaults),
+        parameter_mapping: (!execution.parameters.mapping.is_null())
+            .then_some(execution.parameters.mapping),
+        contract: Some(execution.contract),
+        source_images: sources,
+        conversion: conversions,
+        summary_text: Some("GenerateImage created one image; original retained".into()),
+    };
+    serialize_success(NAME, &payload)
+}
+
+pub(crate) fn render_for_model(result: &ToolResult) -> Result<String> {
+    holon_tools::builtins::generate_image::render_for_model(result)
+}
+
+fn generate_image_failed(error: anyhow::Error) -> anyhow::Error {
+    if error.downcast_ref::<ToolError>().is_some() {
+        return error;
+    }
+    ToolError::new(
+        "image_generation_failed",
+        format!("GenerateImage could not create an image: {error}"),
+    )
+    .with_details(json!({
+        "error": error.to_string(),
+    }))
+    .with_recovery_hint(
+        "configure an OpenAI image-generation model with valid credentials, or retry after provider failures are resolved",
+    )
+    .into()
+}
+
+#[cfg(holon_lib_test_shard = "c")]
+#[cfg(test)]
+mod tests;

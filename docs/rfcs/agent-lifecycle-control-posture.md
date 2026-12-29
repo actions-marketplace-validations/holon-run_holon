@@ -138,6 +138,15 @@ persist `Stopped` for non-runnable lifecycle control.
 `Stopped` is the only lifecycle-control gate. Other statuses are scheduler
 posture derived from runtime facts.
 
+`AwakeRunning` and `current_run_id` are also projections rather than execution
+ownership by themselves. While a runtime process is active, a matching
+`CurrentRunAbortHandle` is the live-run authority. A cancelled handle remains
+the authority and cancellation evidence until the owning execution exits and
+clears it. Wake and run-loop boundaries may repair a provably stale running
+projection to `AwakeIdle` only when the handle is absent; they must fail closed
+if a non-empty handle names a different run, and they must never repair
+`Stopped`.
+
 ## Action Semantics
 
 ### Start
@@ -187,6 +196,12 @@ It should:
 
 Stop is stronger than the old pause concept. It is the operator's way to say
 "this agent should not continue owning execution resources".
+
+Stop revokes active external ingress capabilities. Ensuring the default external
+ingress must serialize its lifecycle check, durable creation, and cache
+publication with the transition to `Stopped`. Context preparation admitted before
+Stop must not mint a new capability after revocation. A stopped, still-loaded
+instance rejects this operation; `Start` permits provisioning a fresh capability.
 
 ## Queue And Message Behavior
 
@@ -265,6 +280,10 @@ This RFC preserves the scheduler RFC boundary:
 `Stopped` is a hard scheduler gate. For stopped agents,
 `decide_next_action` should produce `Stop` or a liveness-only no-op decision and
 must not produce `StartModelTurn`, `ReduceMessageOnly`, or `EmitSystemTick`.
+
+Sleep commits must recheck this gate under the mutation owner. A completed turn's
+late cleanup must not overwrite `Stopped` with `Asleep`, append sleep-transition
+evidence, or register a session-owned sleep wakeup after Stop has committed.
 
 `Start` does not bypass the scheduler. It changes lifecycle posture to runnable
 and notifies the run loop. The next actual action must still come from

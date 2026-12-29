@@ -1,6 +1,14 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCopyText } from "../../components/ClipboardProvider";
+import { FileBrowserPopover } from "./FileBrowserPopover";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
 import {
   ArrowLeft,
+  Info,
+  Monitor,
+  Globe,
+  Maximize2,
+  MoreHorizontal,
+  ExternalLink,
   ArrowUp,
   Braces,
   File as FileIcon,
@@ -10,57 +18,70 @@ import {
   FileText,
   Folder,
   Link,
-  RefreshCw,
   Search,
   X,
   type LucideIcon,
 } from "lucide-react";
 import { createHighlighter, type Highlighter } from "shiki";
-import Markdown from "react-markdown";
-import type { Components } from "react-markdown";
-import remarkGfm from "remark-gfm";
 
-import type { WorkspaceDirectoryListing, WorkspaceFileEntry } from "../../runtime/types";
-import { useRuntimeStore } from "../../runtime/runtime-store";
+import type { WorkspaceDirectoryListing, WorkspaceFileEntry, WorkspaceFileLocation } from "../../runtime/types";
+import { getRuntimeConnectionConfig, useRuntimeStore } from "../../runtime/runtime-store";
+import { useVisibleAgentResourceRefresh } from "../../runtime/useVisibleAgentResourceRefresh";
 import { useTranslation } from "react-i18next";
-import { parseWorkspaceImageRef, resolveWorkspaceRelativePath, WorkspaceFileLink, WorkspaceImage } from "../../components/MarkdownContent";
-import { triggerHrefDownload } from "./download";
-import { buildPlainCodeHtml, normalizeShikiLineBreaks } from "./source-view";
-
-/** How a rendered markdown link should be opened. */
-export type MarkdownLinkTarget =
-  | { kind: "workspace-uri"; workspaceId: string; path: string }
-  | { kind: "workspace-relative"; path: string }
-  | { kind: "anchor" }
-  | { kind: "external" };
-
-/**
- * Classify a markdown link href for the file browser preview: page-internal
- * anchors stay anchors, `workspace://` URIs reuse the workspace link flow,
- * workspace-relative paths resolve against the directory of the rendered
- * file, and everything else (http(s), mailto, data, invalid workspace URIs)
- * stays an external link.
- */
-export function markdownLinkTarget(href: string | undefined, baseFilePath: string | undefined): MarkdownLinkTarget {
-  if (href?.startsWith("#")) return { kind: "anchor" };
-  const workspaceRef = href ? parseWorkspaceImageRef(href) : undefined;
-  if (workspaceRef) return { kind: "workspace-uri", workspaceId: workspaceRef.workspaceId, path: workspaceRef.path };
-  const relativePath = resolveWorkspaceRelativePath(baseFilePath ?? "", href);
-  if (relativePath) return { kind: "workspace-relative", path: relativePath };
-  return { kind: "external" };
-}
+import { MarkdownContent, WorkspaceImage } from "../../components/MarkdownContent";
+import { filePreviewUrl, type FileTarget } from "../../components/file-references/references";
+import { useFileIdentity } from "../../components/file-references/use-references";
+import { createRuntimeClient } from "../../runtime/client";
+import { connectionLocation } from "../../runtime/connection-location";
+import { triggerBlobDownload, triggerHrefDownload } from "./download";
+import { applyCodeLineHighlight, buildPlainCodeHtml, normalizeShikiLineBreaks } from "./source-view";
 
 interface FileBrowserPanelProps {
+  agentId?: string;
   workspaceId: string;
   executionRootId?: string;
   initialFilePath?: string;
   initialPath?: string;
+  initialFragment?: string;
+  onOpenFile?: (target: FileTarget) => void;
+  onOpenFloating?: () => void;
   workspaceLabel?: string;
+  workspaceControl?: ReactNode;
+  backActionRef?: RefObject<(() => void) | null>;
   onClose?: () => void;
+  snapshot?: FileBrowserSnapshot;
+  onSnapshot?: (snapshot: FileBrowserSnapshot) => void;
+  fileRevisions?: readonly FileRevision[];
 }
+
+export interface FileRevision extends WorkspaceFileLocation {
+  hash: string;
+  workItemId?: string;
+}
+
+export interface FileBrowserSnapshot {
+  identity: string;
+  fragment?: string;
+  currentPath: string;
+  listing: WorkspaceDirectoryListing | null;
+  selectedFile: SelectedFile | null;
+  showHidden: boolean;
+  showRendered: boolean;
+  viewMode: "files" | "preview";
+  filterText: string;
+  sortKey: "name" | "size" | "modified";
+  sortAsc: boolean;
+  directoryVisible: boolean;
+  scroll: Record<string, { top: number; left: number }>;
+  history: FileBrowserLocation[];
+}
+
+type FileBrowserLocation = Pick<FileBrowserSnapshot, "currentPath" | "listing" | "selectedFile" | "showRendered" | "viewMode" | "scroll" | "filterText" | "fragment">;
 
 interface SelectedFile {
   path: string;
+  absolutePath?: string;
+  rootKind?: string;
   content?: string;
   mimeType?: string;
   truncated?: boolean;
@@ -70,6 +91,25 @@ interface SelectedFile {
   size?: number;
   loading: boolean;
   error?: string;
+  revisionHash?: string;
+  refreshToken?: number;
+}
+
+export function markdownFileReference(
+  workspaceId: string,
+  path: string,
+  executionRootId?: string,
+): string {
+  const encodeComponent = (value: string) =>
+    encodeURIComponent(value).replace(
+      /[!'()*]/g,
+      (character) => `%${character.charCodeAt(0).toString(16).toUpperCase()}`,
+    );
+  const encodedPath = path.split("/").map(encodeComponent).join("/");
+  const root = executionRootId ? `?root=${encodeComponent(executionRootId)}` : "";
+  const uri = `workspace://${workspaceId}/${encodedPath}${root}`;
+  const label = path.split("/").pop() || path;
+  return `[${label}](${uri})`;
 }
 
 function fileIcon(entry: WorkspaceFileEntry): LucideIcon {
@@ -205,6 +245,9 @@ function getHighlighter(): Promise<Highlighter> {
     highlighterPromise = createHighlighter({
       themes: ["github-light"],
       langs: SUPPORTED_LANGS,
+    }).catch((error) => {
+      highlighterPromise = null;
+      throw error;
     });
   }
   return highlighterPromise;
@@ -235,12 +278,10 @@ function useShikiHighlight(content: string | undefined, filePath: string | undef
     let cancelled = false;
     void getHighlighter().then((hl) => {
       if (cancelled) return;
-      try {
-        const html = normalizeShikiLineBreaks(hl.codeToHtml(content, { lang, theme: "github-light" }));
-        setState({ content, path: filePath, html });
-      } catch {
-        setState(null);
-      }
+      const html = normalizeShikiLineBreaks(hl.codeToHtml(content, { lang, theme: "github-light" }));
+      setState({ content, path: filePath, html });
+    }).catch(() => {
+      if (!cancelled) setState(null);
     });
     return () => { cancelled = true; };
   }, [content, filePath]);
@@ -249,8 +290,60 @@ function useShikiHighlight(content: string | undefined, filePath: string | undef
   return state.html;
 }
 
-export function FileBrowserPanel({ workspaceId, executionRootId, initialPath, initialFilePath, workspaceLabel, onClose }: FileBrowserPanelProps) {
+export function FileBrowserPanel(props: FileBrowserPanelProps) {
+  const sourceIdentity = useFileIdentity();
+  const identity = JSON.stringify([sourceIdentity, props.workspaceId, props.executionRootId ?? null, props.initialPath ?? null, props.initialFilePath ?? null]);
+  return <FileBrowserPanelView key={identity} {...props} identity={identity}
+    snapshot={props.snapshot?.identity === identity ? props.snapshot : undefined} />;
+}
+
+function FileBrowserPanelView({ identity, agentId, workspaceId, executionRootId, initialPath, initialFilePath, initialFragment, onOpenFile, onOpenFloating, workspaceLabel, workspaceControl, backActionRef, onClose, snapshot, onSnapshot, fileRevisions }: FileBrowserPanelProps & { identity: string }) {
+  const copyText = useCopyText();
+  const client = useMemo(() => createRuntimeClient(getRuntimeConnectionConfig()), [identity]);
+  const connection = connectionLocation(getRuntimeConnectionConfig(), window.location.origin);
+  const browserIsLocal = connectionLocation({ mode: "local" }, window.location.origin).loopback;
+  const [canReveal, setCanReveal] = useState(false);
+  const [revealing, setRevealing] = useState(false);
+  const [actionError, setActionError] = useState<string>();
+  const [showInfo, setShowInfo] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [ancestorsOpen, setAncestorsOpen] = useState(false);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const ancestorsRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    let cancelled = false;
+    setCanReveal(false);
+    if (browserIsLocal) {
+      void client.desktopCapabilities().then((caps) => {
+        if (!cancelled) setCanReveal(caps.reveal_in_finder === true);
+      }).catch(() => { /* Older servers and disabled integrations have no desktop actions. */ });
+    }
+    return () => { cancelled = true; };
+  }, [client, browserIsLocal]);
+  useEffect(() => {
+    if (!menuOpen && !ancestorsOpen) return;
+    const close = (event: MouseEvent) => {
+      if (!menuRef.current?.contains(event.target as Node)) setMenuOpen(false);
+      if (!ancestorsRef.current?.contains(event.target as Node)) setAncestorsOpen(false);
+    };
+    const escape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.stopImmediatePropagation();
+      event.preventDefault();
+      (menuOpen ? menuRef : ancestorsRef).current?.querySelector<HTMLButtonElement>("button")?.focus();
+      setMenuOpen(false); setAncestorsOpen(false);
+    };
+    document.addEventListener("click", close);
+    document.addEventListener("keydown", escape, true);
+    return () => { document.removeEventListener("click", close); document.removeEventListener("keydown", escape, true); };
+  }, [menuOpen, ancestorsOpen]);
   const { t } = useTranslation();
+  // A snapshot can carry a selection whose content read never finished, for
+  // example when the browser closed mid-read. The restore target is that
+  // path; the interrupted read cannot settle in a new instance, so the file
+  // is read again instead of reviving a pending read.
+  const pendingRestorePath = snapshot?.selectedFile?.loading ? snapshot.selectedFile.path : undefined;
+  const [fragment, setFragment] = useState(snapshot?.fragment ?? initialFragment);
   const browseWorkspaceDir = useRuntimeStore((s) => s.browseWorkspaceDir);
   const readWorkspaceFile = useRuntimeStore((s) => s.readWorkspaceFile);
   const fetchWorkspacePath = useRuntimeStore((s) => s.fetchWorkspacePath);
@@ -258,32 +351,126 @@ export function FileBrowserPanel({ workspaceId, executionRootId, initialPath, in
 
   const effectiveInitialPath =
     initialPath ?? (initialFilePath ? initialFilePath.split("/").slice(0, -1).join("/") : "");
-  const [currentPath, setCurrentPath] = useState(effectiveInitialPath);
-  const [listing, setListing] = useState<WorkspaceDirectoryListing | null>(null);
+  const [currentPath, setCurrentPath] = useState(snapshot?.currentPath ?? effectiveInitialPath);
+  const [listing, setListing] = useState<WorkspaceDirectoryListing | null>(snapshot?.listing ?? null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string>();
-  const [selectedFile, setSelectedFile] = useState<SelectedFile | null>(null);
-  const [showHidden, setShowHidden] = useState(false);
-  const [linkCopied, setLinkCopied] = useState(false);
-  const autoOpenedRef = useRef(false);
+  const [selectedFile, setSelectedFile] = useState<SelectedFile | null>(pendingRestorePath ? null : (snapshot?.selectedFile ?? null));
+  const revisionsRef = useRef(fileRevisions);
+  revisionsRef.current = fileRevisions;
+  const revisionFor = useCallback((path: string) => revisionsRef.current?.find((revision) =>
+    revision.workspaceId === workspaceId &&
+    // Plan artifact revisions carry no executionRootId; they apply to the root
+    // currently browsed because the plan path is unique inside the workspace.
+    (revision.executionRootId ?? listing?.executionRootId ?? executionRootId) === (listing?.executionRootId ?? executionRootId) &&
+    revision.path === path,
+  ), [workspaceId, executionRootId, listing?.executionRootId]);
+  const selectedRevision = selectedFile ? revisionFor(selectedFile.path) : undefined;
+  const currentRevision = selectedRevision?.hash;
+  // A detail first loaded after the file establishes a baseline, not a change.
+  useEffect(() => {
+    if (!currentRevision || !selectedFile || selectedFile.loading || selectedFile.error || selectedFile.revisionHash) return;
+    setSelectedFile((file) => file ? { ...file, revisionHash: currentRevision } : file);
+  }, [currentRevision, selectedFile]);
+  const fileMayHaveChanged = Boolean(currentRevision && selectedFile?.revisionHash && currentRevision !== selectedFile.revisionHash);
+  const [showHidden, setShowHidden] = useState(snapshot?.showHidden ?? false);
+  const [copiedValue, setCopiedValue] = useState<"absolute" | "directory" | "markdown" | "web" | null>(null);
+  const autoOpenedRef = useRef(Boolean(snapshot?.selectedFile) && !pendingRestorePath);
   const contentScrollRef = useRef<HTMLDivElement>(null);
-  const [showRendered, setShowRendered] = useState(true);
-  const [viewMode, setViewMode] = useState<"files" | "preview">("files");
-  const [filterText, setFilterText] = useState("");
-  const [sortKey, setSortKey] = useState<"name" | "size" | "modified">("name");
-  const [sortAsc, setSortAsc] = useState(true);
+  const [showRendered, setShowRendered] = useState(snapshot?.showRendered ?? true);
+  const [viewMode, setViewMode] = useState<"files" | "preview">(snapshot?.viewMode ?? "files");
+  const [directoryVisible, setDirectoryVisible] = useState(snapshot?.directoryVisible ?? true);
+  const [wide, setWide] = useState(false);
+  const split = wide && directoryVisible && Boolean(selectedFile);
+  const previewVisible = Boolean(selectedFile) && (viewMode === "preview" || split);
+  const planWorkItemId = selectedRevision?.workItemId;
+  // Slim State has no plan descriptor; only the visible plan owns a detail read.
+  useVisibleAgentResourceRefresh(
+    agentId ?? "",
+    `planFile:${planWorkItemId ?? ""}`,
+    previewVisible && Boolean(agentId && planWorkItemId),
+    (id, options) => useRuntimeStore.getState().loadAgentWorkItemDetail(id, planWorkItemId, {
+      ...options, force: true, throwOnError: true,
+    }),
+  );
+  const [filterText, setFilterText] = useState(snapshot?.filterText ?? "");
+  const [sortKey, setSortKey] = useState<"name" | "size" | "modified">(snapshot?.sortKey ?? "name");
+  const [sortAsc, setSortAsc] = useState(snapshot?.sortAsc ?? true);
+  const browserRef = useRef<HTMLDivElement>(null);
+  const scroll = useRef(snapshot?.scroll ?? {});
+  const history = useRef<FileBrowserLocation[]>(snapshot?.history ?? []);
+  const requestGeneration = useRef(0);
+  // Reads that overlap inside one browser are ordered by this counter: every
+  // read takes the next number and drops its own response when a later read
+  // started meanwhile. The counter deliberately does not advance when the
+  // instance goes away: React ignores state updates on an unmounted
+  // component, and an effect remount (React StrictMode) reuses the same
+  // instance, so a bump there would drop the read the mount just started.
+  const latestSnapshot = useRef<FileBrowserSnapshot | null>(null);
+  useLayoutEffect(() => {
+    latestSnapshot.current = { identity, fragment, currentPath, listing, selectedFile, showHidden, showRendered, viewMode, filterText, sortKey, sortAsc, directoryVisible, scroll: scroll.current, history: history.current };
+    // The snapshot carries the current selection even while its content is
+    // still loading: a browser that closes mid-read must still restore the
+    // selected path, and the reader that reopens it starts a fresh read.
+    if (!loading && (!initialFilePath || autoOpenedRef.current)) onSnapshot?.(latestSnapshot.current);
+  });
+  useLayoutEffect(() => {
+    const node = browserRef.current;
+    if (!node) return;
+    const observer = new ResizeObserver(([entry]) => setWide(entry.contentRect.width >= 960));
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, []);
+  useLayoutEffect(() => {
+    browserRef.current?.querySelectorAll<HTMLElement>("[data-file-scroll]").forEach((node) => {
+      const saved = scroll.current[node.dataset.fileScroll!];
+      if (saved) { node.scrollTop = saved.top; node.scrollLeft = saved.left; }
+    });
+  }, [viewMode, wide, directoryVisible, selectedFile?.path, showRendered]);
+  const rememberLocation = () => {
+    const current = latestSnapshot.current;
+    if (!current?.selectedFile || current.selectedFile.loading) return;
+    const { currentPath, listing, selectedFile, showRendered, viewMode, filterText, fragment } = current;
+    history.current = [...history.current.slice(-3), { currentPath, listing, selectedFile, showRendered, viewMode, filterText, fragment, scroll: { ...scroll.current } }];
+  };
+  const goBack = () => {
+    const previous = history.current.pop();
+    if (!previous) { onClose?.(); return; }
+    requestGeneration.current++;
+    previousFile.current = previous.selectedFile?.path;
+    scroll.current = previous.scroll;
+    setCurrentPath(previous.currentPath);
+    setFragment(previous.fragment);
+    setListing(previous.listing);
+    setSelectedFile(previous.selectedFile);
+    setShowRendered(previous.showRendered);
+    setViewMode(previous.viewMode);
+    setFilterText(previous.filterText);
+    setLoading(false);
+    setError(undefined);
+  };
+  useLayoutEffect(() => {
+    if (!backActionRef) return;
+    backActionRef.current = goBack;
+    return () => { backActionRef.current = null; };
+  });
   const [imageDims, setImageDims] = useState<{ width: number; height: number }>();
 
   // Determine whether the selected file is markdown.
   const isMarkdownFile = selectedFile?.path?.toLowerCase().endsWith(".md") ?? false;
 
   // Reset scroll position and toggle state when a new file is opened.
+  const previousFile = useRef(snapshot?.selectedFile?.path);
   useEffect(() => {
+    if (previousFile.current === selectedFile?.path) return;
+    previousFile.current = selectedFile?.path;
     if (contentScrollRef.current) {
       contentScrollRef.current.scrollTop = 0;
     }
     setShowRendered(true);
     setImageDims(undefined);
+    setActionError(undefined);
+    setMenuOpen(false);
   }, [selectedFile?.path]);
 
   const highlightedHtml = useShikiHighlight(selectedFile?.content, selectedFile?.path);
@@ -294,28 +481,60 @@ export function FileBrowserPanel({ workspaceId, executionRootId, initialPath, in
     [selectedFile?.content],
   );
 
+  // Line fragments on code previews are best-effort: an inaccurate or
+  // out-of-range line still opens the file normally. The effect re-runs when
+  // async Shiki HTML replaces the plain fallback so highlights survive the swap.
+  useEffect(() => {
+    const container = contentScrollRef.current;
+    if (!container?.classList.contains("file-browser-code")) return;
+    applyCodeLineHighlight(container, fragment);
+  }, [fragment, selectedFile?.path, selectedFile?.content, highlightedHtml, plainCodeHtml, showRendered, isMarkdownFile]);
+
   const loadDir = useCallback(
     async (path: string) => {
+      const request = ++requestGeneration.current;
       setLoading(true);
       setError(undefined);
       setSelectedFile(null);
       setViewMode("files");
       setFilterText("");
       try {
-        const result = await browseWorkspaceDir(workspaceId, path || undefined, executionRootId);
+        const result = await browseWorkspaceDir({ workspaceId, path, executionRootId });
+        if (request !== requestGeneration.current) return;
         setListing(result);
         setCurrentPath(path);
       } catch (err) {
+        if (request !== requestGeneration.current) return;
         setError(err instanceof Error ? err.message : String(err));
       } finally {
-        setLoading(false);
+        if (request === requestGeneration.current) setLoading(false);
       }
     },
     [workspaceId, executionRootId, browseWorkspaceDir],
   );
 
+  const readFile = useCallback(async (path: string): Promise<SelectedFile> => {
+    const revisionHash = revisionFor(path)?.hash;
+    const content = await readWorkspaceFile({ workspaceId, path, executionRootId });
+    return {
+      path: content.path,
+      absolutePath: content.absolutePath,
+      rootKind: content.rootKind,
+      content: content.content,
+      mimeType: content.mimeType,
+      truncated: content.truncated,
+      totalSize: content.totalSize ?? content.size,
+      modified: content.modified,
+      lineCount: content.lineCount,
+      size: content.totalSize ?? content.size,
+      revisionHash,
+      loading: false,
+    };
+  }, [workspaceId, executionRootId, readWorkspaceFile, revisionFor]);
+
   const reloadFile = useCallback(async () => {
     if (!selectedFile?.path) return;
+    const request = ++requestGeneration.current;
     const filePath = selectedFile.path;
     if (
       isImageFile(selectedFile.mimeType) ||
@@ -323,47 +542,46 @@ export function FileBrowserPanel({ workspaceId, executionRootId, initialPath, in
       isAudioFile(selectedFile.mimeType, selectedFile.path) ||
       isPdfFile(selectedFile.mimeType, selectedFile.path)
     ) {
-      // URL-backed previews: force re-render by re-setting state.
-      setSelectedFile({ ...selectedFile, path: filePath, loading: false });
+      setSelectedFile({ ...selectedFile, revisionHash: revisionFor(filePath)?.hash, refreshToken: Math.max(Date.now(), (selectedFile.refreshToken ?? 0) + 1), loading: false });
       return;
     }
     setSelectedFile({ path: filePath, loading: true });
     try {
-      const content = await readWorkspaceFile(workspaceId, filePath, executionRootId);
-      setSelectedFile({
-        path: filePath,
-        content: content.content,
-        mimeType: content.mimeType,
-        truncated: content.truncated,
-        totalSize: content.totalSize ?? content.size,
-        modified: content.modified,
-        lineCount: content.lineCount,
-        size: content.totalSize ?? content.size,
-        loading: false,
-      });
+      const file = await readFile(filePath);
+      if (request !== requestGeneration.current) return;
+      setSelectedFile(file);
     } catch (err) {
+      if (request !== requestGeneration.current) return;
       setSelectedFile({
         path: filePath,
         loading: false,
         error: err instanceof Error ? err.message : String(err),
       });
     }
-  }, [selectedFile, workspaceId, executionRootId, readWorkspaceFile]);
+  }, [selectedFile, readFile, revisionFor]);
 
   useEffect(() => {
-    void loadDir(effectiveInitialPath);
+    if (!snapshot?.listing) void loadDir(effectiveInitialPath);
   }, [loadDir, effectiveInitialPath]);
 
-  // Auto-open the initial file after the directory listing loads.
+  // Auto-open the restore target after the directory listing loads. A pending
+  // selection wins over the panel's initial file: it is the last choice the
+  // browser made, even when that content never finished loading.
+  const restoreFilePath = pendingRestorePath ?? initialFilePath;
   useEffect(() => {
-    if (!listing || !initialFilePath || autoOpenedRef.current) return;
-    const fileName = initialFilePath.split("/").pop();
+    if (!listing || !restoreFilePath || autoOpenedRef.current) return;
+    const fileName = restoreFilePath.split("/").pop();
     const entry = listing.entries.find((e) => e.name === fileName);
-    if (!entry) return;
+    const entryPath = entry ? (currentPath ? `${currentPath}/${entry.name}` : entry.name) : undefined;
+    if (!entry || (pendingRestorePath && entryPath !== restoreFilePath)) {
+      autoOpenedRef.current = true;
+      void openWorkspacePath(restoreFilePath);
+      return;
+    }
     autoOpenedRef.current = true;
     setViewMode("preview");
-    void openEntry(entry);
-  }, [listing, initialFilePath]); // eslint-disable-line react-hooks/exhaustive-deps
+    void openEntry(entry, true);
+  }, [listing, restoreFilePath]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const breadcrumbParts = currentPath.split("/").filter(Boolean);
 
@@ -372,7 +590,8 @@ export function FileBrowserPanel({ workspaceId, executionRootId, initialPath, in
     void loadDir(target);
   };
 
-  const openEntry = async (entry: WorkspaceFileEntry) => {
+  const openEntry = async (entry: WorkspaceFileEntry, preserveFragment = false) => {
+    if (!preserveFragment) setFragment(undefined);
     if (entry.name === "..") {
       void loadDir(parentPath);
       return;
@@ -384,6 +603,8 @@ export function FileBrowserPanel({ workspaceId, executionRootId, initialPath, in
     }
 
     const filePath = currentPath ? `${currentPath}/${entry.name}` : entry.name;
+    if (filePath !== selectedFile?.path) rememberLocation();
+    const request = ++requestGeneration.current;
     setViewMode("preview");
 
     if (!isTextFile(entry.mimeType, entry.name)) {
@@ -391,6 +612,10 @@ export function FileBrowserPanel({ workspaceId, executionRootId, initialPath, in
       // files render from entry metadata without reading content.
       setSelectedFile({
         path: filePath,
+        absolutePath: listing
+          ? `${listing.absolutePath.replace(/\/$/, "")}/${entry.name}`
+          : undefined,
+        rootKind: listing?.rootKind,
         loading: false,
         mimeType: entry.mimeType,
         size: entry.size,
@@ -401,19 +626,11 @@ export function FileBrowserPanel({ workspaceId, executionRootId, initialPath, in
 
     setSelectedFile({ path: filePath, loading: true });
     try {
-      const content = await readWorkspaceFile(workspaceId, filePath, executionRootId);
-      setSelectedFile({
-        path: filePath,
-        content: content.content,
-        mimeType: content.mimeType,
-        truncated: content.truncated,
-        totalSize: content.totalSize ?? content.size,
-        modified: content.modified,
-        lineCount: content.lineCount,
-        size: content.totalSize ?? content.size,
-        loading: false,
-      });
+      const file = await readFile(filePath);
+      if (request !== requestGeneration.current) return;
+      setSelectedFile(file);
     } catch (err) {
+      if (request !== requestGeneration.current) return;
       setSelectedFile({
         path: filePath,
         loading: false,
@@ -429,11 +646,14 @@ export function FileBrowserPanel({ workspaceId, executionRootId, initialPath, in
    * entry exists for the target.
    */
   const openWorkspacePath = useCallback(async (filePath: string) => {
+    rememberLocation();
+    const request = ++requestGeneration.current;
     setViewMode("preview");
     setSelectedFile({ path: filePath, loading: true });
     setError(undefined);
     try {
-      const info = await fetchWorkspacePath(workspaceId, filePath, executionRootId);
+      const info = await fetchWorkspacePath({ workspaceId, path: filePath, executionRootId });
+      if (request !== requestGeneration.current) return;
       if (info.type === "directory") {
         setListing(info);
         setCurrentPath(info.path);
@@ -442,9 +662,16 @@ export function FileBrowserPanel({ workspaceId, executionRootId, initialPath, in
         setFilterText("");
         return;
       }
+      const parent = filePath.split("/").slice(0, -1).join("/");
+      const directory = await browseWorkspaceDir({ workspaceId, path: parent, executionRootId });
+      if (request !== requestGeneration.current) return;
+      setListing(directory);
+      setCurrentPath(parent);
       if (!isTextFile(info.mimeType, filePath)) {
         setSelectedFile({
           path: info.path,
+          absolutePath: info.absolutePath,
+          rootKind: info.rootKind,
           loading: false,
           mimeType: info.mimeType,
           size: info.totalSize ?? info.size,
@@ -452,119 +679,82 @@ export function FileBrowserPanel({ workspaceId, executionRootId, initialPath, in
         });
         return;
       }
-      const content = await readWorkspaceFile(workspaceId, filePath, executionRootId);
-      setSelectedFile({
-        path: content.path,
-        content: content.content,
-        mimeType: content.mimeType,
-        truncated: content.truncated,
-        totalSize: content.totalSize ?? content.size,
-        modified: content.modified,
-        lineCount: content.lineCount,
-        size: content.totalSize ?? content.size,
-        loading: false,
-      });
+      const file = await readFile(filePath);
+      if (request !== requestGeneration.current) return;
+      setSelectedFile(file);
     } catch (err) {
+      if (request !== requestGeneration.current) return;
       setSelectedFile({
         path: filePath,
         loading: false,
         error: err instanceof Error ? err.message : String(err),
       });
     }
-  }, [workspaceId, executionRootId, fetchWorkspacePath, readWorkspaceFile]);
+  }, [workspaceId, executionRootId, fetchWorkspacePath, readFile, browseWorkspaceDir]);
 
-  const downloadSelectedFile = () => {
+  const effectiveRootId = listing?.executionRootId ?? executionRootId;
+  const downloadSelectedFile = async () => {
     if (!selectedFile?.path) return;
-    // Browser-native navigation: the raw byte endpoint responds with
-    // `Content-Disposition: attachment`, so the file streams straight to disk
-    // instead of buffering the whole body in JavaScript memory.
-    triggerHrefDownload(
-      workspaceFileUrl(workspaceId, selectedFile.path, executionRootId, { download: true }),
-    );
+    // Cookie-authenticated downloads can stream directly; Bearer sessions need fetch.
+    if (!getRuntimeConnectionConfig().token) {
+      triggerHrefDownload(workspaceFileUrl({ workspaceId, path: selectedFile.path, executionRootId: effectiveRootId }, { download: true }));
+      return;
+    }
+    const request = requestGeneration.current;
+    try {
+      const blob = await useRuntimeStore.getState().fetchWorkspaceFileBlob({ workspaceId, path: selectedFile.path, executionRootId: effectiveRootId }, { download: true });
+      if (request !== requestGeneration.current) return;
+      triggerBlobDownload(blob, selectedFile.path.split("/").pop() || "download");
+    } catch (cause) {
+      if (request === requestGeneration.current) setError(cause instanceof Error ? cause.message : "Download failed");
+    }
   };
 
   const openSelectedFileInNewTab = () => {
-    if (!selectedFile?.path) return;
+    if (!selectedFile?.path || !effectiveRootId) return;
     window.open(
-      workspaceFileUrl(workspaceId, selectedFile.path, executionRootId),
+      filePreviewUrl({ workspaceId, path: selectedFile.path, executionRootId: effectiveRootId }, fragment),
       "_blank",
       "noopener,noreferrer",
     );
   };
 
-  const copySelectedFileLink = async () => {
-    if (!selectedFile?.path) return;
-    const relative = workspaceFileUrl(workspaceId, selectedFile.path, executionRootId);
-    const absolute = new URL(relative, window.location.origin).href;
+  const copyBrowserValue = async (
+    kind: NonNullable<typeof copiedValue>,
+    value: string | undefined,
+  ) => {
+    if (!value) return;
     try {
-      await navigator.clipboard.writeText(absolute);
-      setLinkCopied(true);
-      window.setTimeout(() => setLinkCopied(false), 2000);
+      if (!await copyText(value)) return;
+      setCopiedValue(kind);
+      window.setTimeout(() => setCopiedValue(null), 2000);
     } catch {
       // Clipboard access can be denied; leave the button label unchanged.
     }
   };
 
+  const selectedWebUrl = selectedFile?.path && effectiveRootId
+    ? new URL(
+        filePreviewUrl({ workspaceId, path: selectedFile.path, executionRootId: effectiveRootId }, fragment),
+        window.location.origin,
+      ).href
+    : undefined;
+  const selectedMarkdownReference = selectedFile?.path
+    ? markdownFileReference(workspaceId, selectedFile.path, executionRootId)
+    : undefined;
+
   const parentPath = currentPath.split("/").filter(Boolean).slice(0, -1).join("/");
   const atRoot = !currentPath;
 
-  const markdownComponents: Components = {
-    a: ({ href, children }) => {
-      const target = markdownLinkTarget(href, selectedFile?.path);
-      if (href && target.kind === "workspace-uri") {
-        return <WorkspaceFileLink href={href}>{children}</WorkspaceFileLink>;
-      }
-      if (target.kind === "anchor") {
-        return <a href={href}>{children}</a>;
-      }
-      if (target.kind === "workspace-relative") {
-        return (
-          <a
-            href={workspaceFileUrl(workspaceId, target.path, executionRootId)}
-            onClick={(e) => {
-              // Plain left clicks open the file inside the browser; modified
-              // and middle clicks keep browser semantics via the direct-link
-              // href, which is servable standalone.
-              if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
-              e.preventDefault();
-              void openWorkspacePath(target.path);
-            }}
-            rel="noreferrer"
-            target="_blank"
-          >
-            {children}
-          </a>
-        );
-      }
-      return <a href={href} target="_blank" rel="noreferrer">{children}</a>;
-    },
-    img: ({ src, alt, ...props }) => {
-      const workspaceRef = parseWorkspaceImageRef(src);
-      if (workspaceRef) {
-        return (
-          <WorkspaceImage
-            {...props}
-            workspaceId={workspaceRef.workspaceId}
-            path={workspaceRef.path}
-            alt={alt ?? workspaceRef.path}
-          />
-        );
-      }
-
-      const relativePath = resolveWorkspaceRelativePath(selectedFile?.path ?? "", src);
-      if (!relativePath) {
-        return <img {...props} src={src} alt={alt ?? ""} />;
-      }
-      return (
-        <WorkspaceImage
-          {...props}
-          workspaceId={workspaceId}
-          path={relativePath}
-          executionRootId={executionRootId}
-          alt={alt ?? relativePath}
-        />
-      );
-    },
+  const openMarkdownFile = (target: FileTarget) => {
+    if (onOpenFile) { onOpenFile(target); return; }
+    if (target.workspaceId === workspaceId && target.executionRootId === effectiveRootId) {
+      setFragment(target.fragment);
+      void openWorkspacePath(target.path);
+    } else {
+      const store = useRuntimeStore.getState();
+      store.openResolvedFile(store.selectedAgentId, target);
+    }
   };
 
   const entries = listing?.entries ?? [];
@@ -586,9 +776,12 @@ export function FileBrowserPanel({ workspaceId, executionRootId, initialPath, in
     ? sortedEntries.filter((e) => e.name.toLowerCase().includes(filterText.toLowerCase()))
     : sortedEntries;
 
-  const selectedFileUrl = selectedFile
-    ? workspaceFileUrl(workspaceId, selectedFile.path, executionRootId)
+  const originalFileUrl = selectedFile
+    ? workspaceFileUrl({ workspaceId, path: selectedFile.path, executionRootId })
     : undefined;
+  const selectedFileUrl = originalFileUrl && selectedFile?.refreshToken
+    ? `${originalFileUrl}${originalFileUrl.includes("?") ? "&" : "?"}refresh=${selectedFile.refreshToken}`
+    : originalFileUrl;
   const selectedFileTotalBytes =
     selectedFile?.totalSize ?? selectedFile?.size;
   const largePreviewHint =
@@ -597,88 +790,82 @@ export function FileBrowserPanel({ workspaceId, executionRootId, initialPath, in
       : undefined;
 
   return (
-    <div className="file-browser">
+    <div className="file-browser" ref={browserRef} data-split={split} onScrollCapture={(event) => {
+      const node = event.target as HTMLElement;
+      if (node.dataset.fileScroll) {
+        scroll.current[node.dataset.fileScroll] = { top: node.scrollTop, left: node.scrollLeft };
+        if (latestSnapshot.current) onSnapshot?.({ ...latestSnapshot.current, scroll: scroll.current });
+      }
+    }}>
+      {!backActionRef && selectedFile ? <div className="file-browser-standalone-title">
+        <strong title={selectedFile.path}>{selectedFile.path.split("/").pop()}</strong>
+      </div> : null}
       <div className="file-browser-toolbar">
-        <button type="button" className="file-browser-back-btn" onClick={() => onClose?.()}>
-          <ArrowLeft size={14} />
-          {t("fileBrowser.overview")}
-        </button>
-        {workspaceLabel ? (
-          <span className="file-browser-ws-label">{workspaceLabel}</span>
-        ) : null}
+        {!backActionRef && (onClose || history.current.length > 0) ? <button type="button" aria-label={t("rightPanel.backToSource")} onClick={goBack}><ArrowLeft size={14} /></button> : null}
+        <span className="file-browser-location" role="img" aria-label={`${connection.loopback ? t("connection.localAddress") : connection.host} · ${connection.origin}`} title={`${connection.loopback ? t("connection.localAddress") : connection.host} · ${connection.origin}`}>{connection.loopback ? <Monitor size={14} aria-hidden="true" /> : <Globe size={14} aria-hidden="true" />}<span className="file-browser-location-label">{connection.loopback ? t("connection.localAddress") : connection.host}</span></span>
+        {workspaceControl ?? <span className="file-browser-workspace" title={workspaceLabel ?? workspaceId}>{workspaceLabel ?? workspaceId}</span>}
+        {listing?.rootKind === "git_worktree_root" ? <span className="file-browser-root-kind">{t("fileBrowser.worktree")}</span> : null}
         <nav className="file-browser-breadcrumb" aria-label={t("fileBrowser.pathBreadcrumb")}>
-          <button
-            type="button"
-            className="file-browser-crumb"
-            onClick={() => void loadDir("")}
-          >
-            {t("fileBrowser.root")}
-          </button>
-          {breadcrumbParts.map((part, i) => (
-            <span key={i} className="file-browser-crumb-group">
-              <span className="file-browser-sep">/</span>
-              <button
-                type="button"
-                className="file-browser-crumb"
-                onClick={() => navigateToBreadcrumb(i)}
-              >
-                {part}
-              </button>
-            </span>
-          ))}
+          <button type="button" className="file-browser-crumb" onClick={() => void loadDir("")}>{t("fileBrowser.root")}</button>
+          {breadcrumbParts.length > 1 ? <div className="file-browser-popover" ref={ancestorsRef}>
+            <button type="button" aria-label={t("fileBrowser.parentFolders")} aria-expanded={ancestorsOpen} onClick={() => setAncestorsOpen(!ancestorsOpen)}>…</button>
+            {ancestorsOpen ? <FileBrowserPopover anchorRef={ancestorsRef} className="file-browser-ancestors">
+              {breadcrumbParts.slice(0, -1).map((part, i) => <button type="button" key={i} title={breadcrumbParts.slice(0, i + 1).join("/")} onClick={() => { setAncestorsOpen(false); navigateToBreadcrumb(i); }}>{part}</button>)}
+            </FileBrowserPopover> : null}
+          </div> : null}
+          {breadcrumbParts.length > 0 ? <><span className="file-browser-sep">/</span><button type="button" className="file-browser-crumb file-browser-current-folder" title={currentPath} onClick={() => navigateToBreadcrumb(breadcrumbParts.length - 1)}>{breadcrumbParts.at(-1)}</button></> : null}
         </nav>
-        <button
-          type="button"
-          className="file-browser-up-btn"
-          disabled={atRoot}
-          aria-label={t("fileBrowser.upDir")}
-          onClick={() => void loadDir(parentPath)}
-        >
-          <ArrowUp size={14} />
-        </button>
-        {viewMode === "files" ? (
-        <label className="file-browser-hidden-toggle">
-          <input
-            type="checkbox"
-            checked={showHidden}
-            onChange={(e) => setShowHidden(e.target.checked)}
-          />
-          <small>{t("fileBrowser.hidden")}</small>
-        </label>
-        ) : null}
-        <button
-          type="button"
-          className="file-browser-refresh"
-          aria-label={viewMode === "preview" && selectedFile ? t("fileBrowser.refreshFile") : t("fileBrowser.refreshDir")}
-          onClick={() => void (viewMode === "preview" && selectedFile ? reloadFile() : loadDir(currentPath))}
-        >
-          <RefreshCw size={14} />
-        </button>
+        <button type="button" aria-label={t("fileBrowser.fileInfo")} aria-expanded={showInfo} onClick={() => setShowInfo(!showInfo)}><Info size={16} /></button>
       </div>
 
-      <div className="file-browser-tabs" role="tablist">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={viewMode === "files"}
-          className={viewMode === "files" ? "active" : ""}
-          onClick={() => setViewMode("files")}
-        >
-          {t("fileBrowser.files")}
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={viewMode === "preview"}
-          className={viewMode === "preview" ? "active" : ""}
-          disabled={!selectedFile}
-          onClick={() => setViewMode("preview")}
-        >
-          {t("fileBrowser.preview")}
-        </button>
+      <div className="file-browser-controls">
+        {(viewMode === "preview" || split) && selectedFile ? <button type="button" className="file-browser-browse" aria-label={t("fileBrowser.browseDirectory")} title={t("fileBrowser.browseDirectory")} aria-pressed={split} onClick={() => {
+          if (wide) { setViewMode("preview"); setDirectoryVisible(!directoryVisible); } else setViewMode("files");
+        }}><Folder size={14} /><span>{t("fileBrowser.browseDirectory")}</span></button> : <>
+          <button type="button" disabled={atRoot} aria-label={t("fileBrowser.upDir")} onClick={() => void loadDir(parentPath)}><ArrowUp size={14} /></button>
+          <label className="file-browser-hidden-toggle"><input type="checkbox" checked={showHidden} onChange={(e) => setShowHidden(e.target.checked)} /><small>{t("fileBrowser.hidden")}</small></label>
+          {selectedFile ? <button type="button" onClick={() => setViewMode("preview")}>{t("fileBrowser.returnToFile")}</button> : null}
+        </>}
+        {(viewMode === "preview" || split) && selectedFile && isMarkdownFile ? <div className="file-browser-md-toggle" role="group" aria-label={t("fileBrowser.markdownView")}>
+          <button type="button" className={showRendered ? "active" : ""} onClick={() => setShowRendered(true)}>{t("fileBrowser.rendered")}</button>
+          <button type="button" className={!showRendered ? "active" : ""} onClick={() => setShowRendered(false)}>{t("fileBrowser.source")}</button>
+        </div> : null}
+        <div className="file-browser-controls-end">
+          {onOpenFloating ? <button type="button" aria-label={t("fileBrowser.openInFloatingWindow")} title={t("fileBrowser.openInFloatingWindow")} onClick={onOpenFloating}><Maximize2 size={16} /></button> : null}
+          {selectedFile && (viewMode === "preview" || split) ? <button type="button" aria-label={t("fileBrowser.openInNewTab")} title={t("fileBrowser.openInNewTab")} disabled={!selectedWebUrl} onClick={openSelectedFileInNewTab}><ExternalLink size={16} /></button> : null}
+          <div className="file-browser-popover" ref={menuRef}>
+            <button type="button" aria-label={t(split ? "fileBrowser.browserActions" : previewVisible ? "fileBrowser.fileActions" : "fileBrowser.directoryActions")} aria-expanded={menuOpen} onClick={() => setMenuOpen(!menuOpen)}><MoreHorizontal size={18} /></button>
+            {menuOpen ? <FileBrowserPopover anchorRef={menuRef}>
+              {selectedFile && (viewMode === "preview" || split) ? <>
+                {browserIsLocal && canReveal ? <button type="button" disabled={revealing || selectedFile.loading || Boolean(selectedFile.error) || !effectiveRootId} onClick={() => {
+                  setActionError(undefined); setRevealing(true);
+                  void client.revealFileInFinder({ workspaceId, executionRootId: effectiveRootId!, path: selectedFile.path })
+                    .then(() => setMenuOpen(false)).catch((cause: unknown) => setActionError(cause instanceof Error ? cause.message : t("fileBrowser.revealFailed")))
+                    .finally(() => setRevealing(false));
+                }}>{t("fileBrowser.revealInFinder")}</button> : null}
+                <button type="button" disabled={!selectedFile.absolutePath} onClick={() => void copyBrowserValue("absolute", selectedFile.absolutePath)}>{copiedValue === "absolute" ? t("fileBrowser.pathCopied") : t("fileBrowser.copyAbsolutePath")}</button>
+                <button type="button" onClick={() => void copyBrowserValue("markdown", selectedMarkdownReference)}>{copiedValue === "markdown" ? t("fileBrowser.markdownCopied") : t("fileBrowser.copyMarkdownReference")}</button>
+                <button type="button" disabled={!selectedWebUrl} onClick={() => void copyBrowserValue("web", selectedWebUrl)}>{copiedValue === "web" ? t("fileBrowser.linkCopied") : t("fileBrowser.copyWebLink")}</button>
+                <button type="button" onClick={() => { setMenuOpen(false); void downloadSelectedFile(); }}>{t("fileBrowser.download")}</button>
+              </> : null}
+              {(!previewVisible || split) ? <button type="button" disabled={loading || !listing?.absolutePath} onClick={() => void copyBrowserValue("directory", listing?.absolutePath)}>{copiedValue === "directory" ? t("fileBrowser.pathCopied") : t("fileBrowser.copyDirectoryAbsolutePath")}</button> : null}
+              <button type="button" onClick={() => { setMenuOpen(false); void (viewMode === "preview" && selectedFile ? reloadFile() : loadDir(currentPath)); }}>{viewMode === "preview" && selectedFile ? t("fileBrowser.refreshFile") : t("fileBrowser.refreshDir")}</button>
+            </FileBrowserPopover> : null}
+          </div>
+        </div>
       </div>
+      {showInfo ? <div className="file-browser-info" role="region" aria-label={t("fileBrowser.fileInfo")}>
+        <dl>
+          <dt>{t("connection.currentServer")}</dt><dd>{connection.origin}</dd>
+          <dt>{t("fileBrowser.fullPath")}</dt><dd>{(previewVisible ? selectedFile?.absolutePath : listing?.absolutePath) ?? currentPath}</dd>
+          <dt>{t("fileBrowser.executionRoot")}</dt><dd>{effectiveRootId}</dd>
+          {previewVisible && selectedFile ? <><dt>{t("fileBrowser.fileInfo")}</dt><dd>{[selectedFile.mimeType, selectedFileTotalBytes == null ? undefined : formatSize(selectedFileTotalBytes), selectedFile.modified == null ? undefined : t("fileBrowser.modifiedAt", { time: formatDateTime(selectedFile.modified) }), selectedFile.lineCount == null ? undefined : t("fileBrowser.lineCount", { count: selectedFile.lineCount }), imageDims ? t("fileBrowser.imageDimensions", imageDims) : undefined].filter(Boolean).join(" · ")}</dd></> : null}
+        </dl>
+      </div> : null}
+      {actionError ? <p className="inspector-error" role="alert">{actionError}</p> : null}
+      {error ? <p className="inspector-error">{error}</p> : null}
 
-      {viewMode === "files" ? (
+      {viewMode === "files" || split ? (
         <div className="file-browser-filter">
           <Search size={14} className="file-browser-filter-icon" />
           <input
@@ -707,7 +894,14 @@ export function FileBrowserPanel({ workspaceId, executionRootId, initialPath, in
 
       {error ? <p className="inspector-error">{error}</p> : null}
 
-      {viewMode === "files" ? (
+      {fileMayHaveChanged ? <p className="inspector-muted file-browser-update-hint" role="status">
+        {t("fileBrowser.mayHaveChanged", { defaultValue: "File may have changed." })}{" "}
+        <button type="button" disabled={selectedFile?.loading} onClick={() => void reloadFile()}>
+          {t("fileBrowser.reload", { defaultValue: "Reload" })}
+        </button>
+      </p> : null}
+      <div className="file-browser-panes">
+      {viewMode === "files" || split ? (
         <>
           {loading && !listing ? (
         <p className="inspector-muted">{t("common.loading")}</p>
@@ -716,7 +910,7 @@ export function FileBrowserPanel({ workspaceId, executionRootId, initialPath, in
               {filterText ? t("fileBrowser.noMatch") : t("fileBrowser.emptyDir")}
             </p>
       ) : (
-        <div className="file-browser-listing">
+        <div className="file-browser-listing" data-file-scroll="directory">
           <div className="file-browser-columns">
             <button
               type="button"
@@ -766,80 +960,16 @@ export function FileBrowserPanel({ workspaceId, executionRootId, initialPath, in
       )}
 
         </>
-      ) : selectedFile ? (
+      ) : null}
+      {(viewMode === "preview" || split) && selectedFile ? (
         <div className="file-browser-viewer">
-          <div className="file-browser-viewer-head">
-            <strong title={selectedFile.path}>{selectedFile.path}</strong>
-            <div className="file-browser-viewer-actions">
-              {isMarkdownFile ? (
-                <div className="file-browser-md-toggle" role="group" aria-label={t("fileBrowser.markdownView")}>
-                  <button
-                    type="button"
-                    className={showRendered ? "active" : ""}
-                    onClick={() => setShowRendered(true)}
-                  >
-                    {t("fileBrowser.rendered")}
-                  </button>
-                  <button
-                    type="button"
-                    className={!showRendered ? "active" : ""}
-                    onClick={() => setShowRendered(false)}
-                  >
-                    {t("fileBrowser.source")}
-                  </button>
-                </div>
-              ) : null}
-              <button
-                type="button"
-                className="file-browser-link-btn"
-                onClick={openSelectedFileInNewTab}
-              >
-                {t("fileBrowser.openInNewTab")}
-              </button>
-              <button
-                type="button"
-                className="file-browser-link-btn"
-                onClick={() => void copySelectedFileLink()}
-              >
-                {linkCopied ? t("fileBrowser.linkCopied") : t("fileBrowser.copyLink")}
-              </button>
-              <button
-                type="button"
-                className="file-browser-download-btn"
-                onClick={downloadSelectedFile}
-              >
-                {t("fileBrowser.download")}
-              </button>
-              <button type="button" className="file-browser-close-btn" aria-label={t("fileBrowser.closeFile")} onClick={() => { setSelectedFile(null); setViewMode("files"); }}>{t("fileBrowser.closeFile")}</button>
-            </div>
-          </div>
-          <div className="file-browser-meta-bar">
-            {selectedFile.mimeType ? <span className="file-browser-meta-item">{selectedFile.mimeType}</span> : null}
-            {selectedFileTotalBytes != null ? (
-              <span className="file-browser-meta-item">{formatSize(selectedFileTotalBytes)}</span>
-            ) : null}
-            {selectedFile.modified ? (
-              <span className="file-browser-meta-item">
-                {t("fileBrowser.modifiedAt", { time: formatDateTime(selectedFile.modified) })}
-              </span>
-            ) : null}
-            {selectedFile.lineCount != null ? (
-              <span className="file-browser-meta-item">
-                {t("fileBrowser.lineCount", { count: selectedFile.lineCount })}
-              </span>
-            ) : null}
-            {imageDims ? (
-              <span className="file-browser-meta-item">
-                {t("fileBrowser.imageDimensions", { width: imageDims.width, height: imageDims.height })}
-              </span>
-            ) : null}
-          </div>
           {selectedFile.loading ? (
             <p className="inspector-muted">{t("fileBrowser.loadingFile")}</p>
           ) : selectedFile.error ? (
             <p className="inspector-error">{selectedFile.error}</p>
           ) : isImageFile(selectedFile.mimeType) ? (
             <WorkspaceImage
+              key={selectedFile.refreshToken ?? 0}
               className="file-browser-image"
               workspaceId={workspaceId}
               path={selectedFile.path}
@@ -875,7 +1005,7 @@ export function FileBrowserPanel({ workspaceId, executionRootId, initialPath, in
                     ? t("fileBrowser.fileTruncated", { size: formatSize(selectedFile.totalSize) })
                     : t("fileBrowser.fileTruncatedNoSize")}
                   {" "}
-                  <button type="button" className="file-browser-truncated-action" onClick={openSelectedFileInNewTab}>
+                  <button type="button" className="file-browser-truncated-action" disabled={!selectedWebUrl} onClick={openSelectedFileInNewTab}>
                     {t("fileBrowser.openInNewTab")}
                   </button>
                   <button type="button" className="file-browser-truncated-action" onClick={downloadSelectedFile}>
@@ -884,14 +1014,17 @@ export function FileBrowserPanel({ workspaceId, executionRootId, initialPath, in
                 </p>
               ) : null}
               {isMarkdownFile && showRendered ? (
-                <div className="file-browser-markdown markdown-content" ref={contentScrollRef}>
-                  <Markdown remarkPlugins={[remarkGfm]} components={markdownComponents}>
-                    {selectedFile.content}
-                  </Markdown>
+                <div className="file-browser-markdown markdown-content" ref={contentScrollRef} data-file-scroll={`rendered:${selectedFile.path}`}>
+                  <MarkdownContent text={selectedFile.content} fragment={fragment} onFragmentChange={setFragment} onOpenFile={openMarkdownFile}
+                    baseFile={effectiveRootId && selectedFile.absolutePath ? {
+                      workspaceId, executionRootId: effectiveRootId, path: selectedFile.path,
+                      absolutePath: selectedFile.absolutePath, rootKind: selectedFile.rootKind ?? listing?.rootKind ?? "", kind: "file",
+                    } : undefined} />
                 </div>
               ) : (
                 <div
                   className="file-browser-code"
+                  data-file-scroll={`source:${selectedFile.path}`}
                   ref={contentScrollRef}
                   dangerouslySetInnerHTML={{ __html: highlightedHtml ?? plainCodeHtml }}
                 />
@@ -907,9 +1040,10 @@ export function FileBrowserPanel({ workspaceId, executionRootId, initialPath, in
             </div>
           )}
         </div>
-      ) : (
+      ) : viewMode === "preview" ? (
         <p className="inspector-muted">{t("fileBrowser.noFileSelected")}</p>
-      )}
+      ) : null}
+      </div>
     </div>
   );
 }

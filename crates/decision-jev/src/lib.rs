@@ -1,0 +1,379 @@
+//! Adapter for Jev's typed decision HTTP endpoint.
+//!
+//! The wire format is intentionally kept at this boundary. Jev-specific
+//! `choice`, `score`, and `noul` fields are converted into core outcomes.
+
+use async_trait::async_trait;
+use decision_core::{
+    DecisionContext, DecisionError, DecisionOutcome, DecisionProvider, DecisionRequest,
+    DecisionResponse, Evidence, Provenance,
+};
+use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::collections::BTreeMap;
+use std::fmt;
+use std::time::{Duration, Instant};
+
+#[derive(Clone)]
+pub struct JevConfig {
+    pub endpoint: String,
+    pub model: String,
+    pub api_key: Option<String>,
+    pub timeout: Duration,
+    pub max_request_bytes: usize,
+    pub max_response_bytes: usize,
+}
+
+impl fmt::Debug for JevConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("JevConfig")
+            .field("endpoint", &self.endpoint)
+            .field("model", &self.model)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field("timeout", &self.timeout)
+            .field("max_request_bytes", &self.max_request_bytes)
+            .field("max_response_bytes", &self.max_response_bytes)
+            .finish()
+    }
+}
+
+impl JevConfig {
+    pub fn new(endpoint: impl Into<String>) -> Self {
+        Self {
+            endpoint: endpoint.into(),
+            model: "typesafe-ai/jev".into(),
+            api_key: None,
+            timeout: Duration::from_secs(30),
+            max_request_bytes: 256 * 1024,
+            max_response_bytes: 512 * 1024,
+        }
+    }
+
+    pub fn vercel_gateway(api_key: impl Into<String>) -> Self {
+        Self::new("https://ai-gateway.vercel.sh/v4/ai/evaluation-model")
+            .with_model("typesafe-ai/jev")
+            .with_api_key(api_key)
+    }
+
+    pub fn with_model(mut self, model: impl Into<String>) -> Self {
+        self.model = model.into();
+        self
+    }
+
+    pub fn with_api_key(mut self, api_key: impl Into<String>) -> Self {
+        self.api_key = Some(api_key.into());
+        self
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    pub fn with_max_request_bytes(mut self, max_request_bytes: usize) -> Self {
+        self.max_request_bytes = max_request_bytes;
+        self
+    }
+
+    pub fn with_max_response_bytes(mut self, max_response_bytes: usize) -> Self {
+        self.max_response_bytes = max_response_bytes;
+        self
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct JevProvider {
+    client: reqwest::Client,
+    config: JevConfig,
+}
+
+impl JevProvider {
+    pub fn new(config: JevConfig) -> Result<Self, DecisionError> {
+        let client = reqwest::Client::builder()
+            .build()
+            .map_err(|error| DecisionError::Transport(error.to_string()))?;
+        Ok(Self { client, config })
+    }
+
+    pub fn config(&self) -> &JevConfig {
+        &self.config
+    }
+}
+
+#[async_trait]
+impl DecisionProvider<Value, Value> for JevProvider {
+    type Output = Value;
+
+    async fn decide(
+        &self,
+        request: DecisionRequest<Value, Value>,
+        context: DecisionContext,
+    ) -> Result<DecisionResponse<Self::Output>, DecisionError> {
+        request.validate()?;
+        context.check()?;
+        let started = Instant::now();
+
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        headers.insert(
+            "ai-gateway-protocol-version",
+            HeaderValue::from_static("0.0.1"),
+        );
+        headers.insert(
+            "ai-evaluation-model-specification-version",
+            HeaderValue::from_static("4"),
+        );
+        let model = HeaderValue::from_str(&self.config.model)
+            .map_err(|_| DecisionError::InvalidRequest("invalid Jev model".into()))?;
+        headers.insert("ai-model-id", model);
+        if let Some(api_key) = &self.config.api_key {
+            let value = format!("Bearer {api_key}")
+                .parse()
+                .map_err(|_| DecisionError::InvalidRequest("invalid api key".into()))?;
+            headers.insert(AUTHORIZATION, value);
+        }
+
+        let wire_request = JevRequest::from_request(&request, &self.config.model)?;
+        let body = serde_json::to_vec(&wire_request)
+            .map_err(|error| DecisionError::Serialization(error.to_string()))?;
+        if body.len() > self.config.max_request_bytes {
+            return Err(DecisionError::ResourceExhausted(format!(
+                "request body exceeds {} bytes",
+                self.config.max_request_bytes
+            )));
+        }
+        let response = send_with_context(
+            self.client
+                .post(&self.config.endpoint)
+                .headers(headers)
+                .timeout(
+                    context
+                        .remaining()
+                        .map(|remaining| remaining.min(self.config.timeout))
+                        .unwrap_or(self.config.timeout),
+                )
+                .body(body),
+            &context,
+        )
+        .await?;
+        context.check()?;
+        let status = response.status();
+        let body = read_bounded(response, &context, self.config.max_response_bytes).await?;
+        // Buffered chunks can complete the read without the polling timer
+        // firing, so re-check the context before treating this as a success.
+        context.check()?;
+        if !status.is_success() {
+            return Err(DecisionError::Provider(format!(
+                "jev endpoint returned {status}: {}",
+                body.chars().take(512).collect::<String>()
+            )));
+        }
+
+        let wire: JevResponse = serde_json::from_str(&body)
+            .map_err(|error| DecisionError::Serialization(error.to_string()))?;
+        let decision = map_response(wire, &request, started.elapsed())?;
+        decision.validate(&request.schema_version)?;
+        Ok(decision)
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct JevResponse {
+    pub answers: BTreeMap<String, JevAnswer>,
+    #[serde(default, rename = "providerMetadata")]
+    pub provider_metadata: Option<Value>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "type")]
+pub enum JevAnswer {
+    #[serde(rename = "choice")]
+    Choice {
+        choice: String,
+        #[serde(default)]
+        probabilities: BTreeMap<String, f32>,
+    },
+    #[serde(rename = "score")]
+    Score { score: f32 },
+    #[serde(rename = "boolean")]
+    Boolean { probability: f32 },
+}
+
+#[derive(Debug, Serialize)]
+struct JevRequest<'a> {
+    model: &'a str,
+    state: &'a Value,
+    questions: BTreeMap<String, JevQuestion>,
+}
+
+#[derive(Debug, Serialize)]
+struct JevQuestion {
+    #[serde(rename = "type")]
+    question_type: &'static str,
+    instructions: String,
+    criteria: Map<String, Value>,
+}
+
+impl<'a> JevRequest<'a> {
+    fn from_request(
+        request: &'a DecisionRequest<Value, Value>,
+        model: &'a str,
+    ) -> Result<Self, DecisionError> {
+        let mut criteria = Map::new();
+        for (index, candidate) in request.candidates.iter().enumerate() {
+            criteria.insert(
+                format!("candidate_{index}"),
+                Value::String(candidate.to_string()),
+            );
+        }
+
+        let mut questions = BTreeMap::new();
+        questions.insert(
+            "decision".into(),
+            JevQuestion {
+                question_type: "choice",
+                instructions: request.schema.clone(),
+                criteria,
+            },
+        );
+        Ok(Self {
+            model,
+            state: &request.input,
+            questions,
+        })
+    }
+}
+
+pub fn map_response<I, C: Serialize>(
+    response: JevResponse,
+    request: &DecisionRequest<I, C>,
+    elapsed: Duration,
+) -> Result<DecisionResponse<Value>, DecisionError> {
+    let answer = response.answers.get("decision").ok_or_else(|| {
+        DecisionError::InvalidResponse("jev response has no decision answer".into())
+    })?;
+    let (outcome, confidence) = match answer {
+        JevAnswer::Choice {
+            choice,
+            probabilities,
+        } => {
+            let index = choice
+                .strip_prefix("candidate_")
+                .and_then(|value| value.parse::<usize>().ok())
+                .ok_or_else(|| {
+                    DecisionError::InvalidResponse(format!("jev returned unknown choice {choice}"))
+                })?;
+            let value = serde_json::to_value(request.candidates.get(index).ok_or_else(|| {
+                DecisionError::InvalidResponse(format!("jev returned out-of-range choice {choice}"))
+            })?)
+            .map_err(|error| DecisionError::Serialization(error.to_string()))?;
+            (
+                DecisionOutcome::Select { value },
+                probabilities.get(choice).copied(),
+            )
+        }
+        JevAnswer::Score { score } => (
+            DecisionOutcome::Abstain {
+                reason: format!("jev returned score {score} for a choice request"),
+            },
+            None,
+        ),
+        JevAnswer::Boolean { probability } => (
+            DecisionOutcome::Abstain {
+                reason: format!(
+                    "jev returned boolean probability {probability} for a choice request"
+                ),
+            },
+            Some(*probability),
+        ),
+    };
+
+    Ok(DecisionResponse {
+        schema_version: request.schema_version.clone(),
+        outcome,
+        confidence,
+        evidence: vec![Evidence::new("provider", "Jev evaluation response")],
+        provenance: Provenance {
+            provider: "jev".into(),
+            model: None,
+            policy: None,
+            request_id: Some(request.request_id.clone()),
+        },
+        elapsed_ms: Some(elapsed.as_millis() as u64),
+    })
+}
+
+async fn send_with_context(
+    request: reqwest::RequestBuilder,
+    context: &DecisionContext,
+) -> Result<reqwest::Response, DecisionError> {
+    let send = request.send();
+    tokio::pin!(send);
+    loop {
+        tokio::select! {
+            result = &mut send => {
+                return result.map_err(|error| {
+                    if error.is_timeout() {
+                        DecisionError::DeadlineExceeded
+                    } else if context.is_cancelled() {
+                        DecisionError::Cancelled
+                    } else {
+                        DecisionError::Transport(error.to_string())
+                    }
+                });
+            }
+            _ = tokio::time::sleep(Duration::from_millis(10)) => context.check()?,
+        }
+    }
+}
+
+fn map_request_error(error: reqwest::Error, context: &DecisionContext) -> DecisionError {
+    if error.is_timeout() {
+        DecisionError::DeadlineExceeded
+    } else if context.is_cancelled() {
+        DecisionError::Cancelled
+    } else {
+        DecisionError::Transport(error.to_string())
+    }
+}
+
+async fn read_bounded(
+    mut response: reqwest::Response,
+    context: &DecisionContext,
+    max_bytes: usize,
+) -> Result<String, DecisionError> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > max_bytes as u64)
+    {
+        return Err(DecisionError::ResourceExhausted(format!(
+            "response body exceeds {max_bytes} bytes"
+        )));
+    }
+    let mut body = Vec::new();
+    loop {
+        let chunk = response.chunk();
+        tokio::pin!(chunk);
+        let chunk = tokio::select! {
+            result = &mut chunk => result,
+            _ = tokio::time::sleep(Duration::from_millis(10)) => {
+                context.check()?;
+                continue;
+            }
+        }
+        .map_err(|error| map_request_error(error, context))?;
+        let Some(chunk) = chunk else { break };
+        if body.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(DecisionError::ResourceExhausted(format!(
+                "response body exceeds {max_bytes} bytes"
+            )));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    String::from_utf8(body).map_err(|error| DecisionError::Serialization(error.to_string()))
+}
+
+#[cfg(test)]
+mod tests;

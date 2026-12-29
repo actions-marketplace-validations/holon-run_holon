@@ -10,12 +10,12 @@ This page defines the current contract for agent state, lifecycle, and
 runtime projection in Holon. It is verified against implementation and tests
 as of the last review date noted below.
 
-> **Last verified:** 2026-07-24 against `src/types.rs` `AgentState`,
+> **Last verified:** 2026-07-24 against `crates/holon-runtime/src/types.rs` `AgentState`,
 > `AgentStatus`, `AgentIdentityView`, `AgentSchedulingPosture`,
 > `AgentPostureProjection`, `ClosureDecision`, `ContinuationResolution`,
-> `RuntimePosture`, and `AgentSummary`; `src/storage/mod.rs`
-> `agent_posture_projection`; `src/runtime/lifecycle.rs` `agent_summary`;
-> `src/runtime/closure.rs` closure derivation; and `src/tool/tools/get_agent.rs`.
+> `RuntimePosture`, and `AgentSummary`; `crates/holon-runtime/src/storage/mod.rs`
+> `agent_posture_projection`; `crates/holon-runtime/src/runtime/lifecycle.rs` `agent_summary`;
+> `crates/holon-runtime/src/runtime/closure.rs` closure derivation; and `crates/holon-runtime/src/tool/host/get_agent.rs`.
 
 ## Source RFCs
 
@@ -39,7 +39,7 @@ single opaque status field. The key distinction is:
 | **Scheduling posture** | `AgentSchedulingPosture` — derived from queue, WorkItems, tasks, wait state | Scheduler `derive_posture` projection |
 | **Runtime posture** | `RuntimePosture` — Awake or Sleeping | Closure decision at turn end |
 | **Continuation** | `ContinuationResolution` — how the agent was reactivated | Ingress/dispatch at turn start |
-| **User-facing summary** | `AgentSummary` — stable projection for API/UI/model display | `GetAgent` tool + HTTP `/agents` |
+| **User-facing summary** | Compact status / `AgentSummary` | `GetAgent` and default HTTP status / deprecated HTTP `detail=full` (#5336) |
 
 `AgentSummary` is a **display projection**, not the source of truth for
 scheduling decisions. The scheduler must derive posture from queue, WorkItem,
@@ -50,11 +50,11 @@ Current implementation anchors:
 - `RuntimeHandle::agent_summary` assembles `AgentSummary` on read from the
   current `AgentState`, identity view, model state, execution snapshot, active
   waits, children, external triggers, and `AppStorage::agent_posture_projection`.
-- `GetAgent` returns that assembled `AgentSummary` directly; it does not write
+- `GetAgent` returns one compact status and does not write
   lifecycle, scheduling, or wait state.
-- `/agents` and `/agents/{id}` use the same runtime summary/list projection
-  path. `AgentListEntry` is a compact list projection and is not a scheduler
-  input.
+- `/agents/list` and `/agents/{agent_id}` use the same runtime summary/list
+  projection path. `AgentListEntry` is a compact list projection and is not a
+  scheduler input.
 - `AppStorage::agent_posture_projection` derives the exposed
   `AgentSchedulingPosture` from persisted/runtime records. No scheduler-sensitive
   path should read `AgentSummary.scheduling_posture` back as authority.
@@ -100,6 +100,10 @@ Current implementation anchors:
 
 **Key contract:**
 
+- When created without an explicit initial message, an agent runs a default
+  bootstrap initialization turn (`bootstrap_default=true`) before going idle.
+  One-shot command runs (`run_once`) bypass this turn.
+
 - `Asleep` is a runtime posture reached only when the scheduler accepts rest
   after turn closure. It is not an authoritative "idle" declaration.
 - `WaitFor` records explicit wait state before yielding; it is the preferred
@@ -134,7 +138,7 @@ uses this precedence:
 | `WaitingForTask` | A WorkItem has an active task wait condition |
 | `WaitingForExternal` | A WorkItem has an active external waiting intent |
 | `WaitingForOperator` | WorkItem `plan_status=needs_input` or active operator wait |
-| `Blocked` | WorkItem has `blocked_by` set or an active timer/system/non-operator wait |
+| `Blocked` | WorkItem has an active timer, system, or non-operator wait |
 | `Idle` | No queued input, no runnable work, no blocking conditions |
 | `Unknown` | Default before first projection; not part of the stable contract |
 
@@ -171,7 +175,7 @@ When a waiting agent is reactivated, `ContinuationResolution` records:
 | Field | Meaning |
 |-------|---------|
 | `trigger_kind` | OperatorInput, TaskResult, ExternalEvent, TimerFire, InternalFollowup, SystemTick |
-| `class` | ResumeExpectedWait, ResumeOverride, LocalContinuation, LivenessOnly |
+| `class` | ResumeExpectedWait, ResumeOverride, LocalContinuation, TaskResultReentry, LivenessOnly |
 | `model_reentry` | Whether the model should be re-entered with context |
 | `matched_waiting_reason` | Whether the trigger matched the prior waiting reason |
 
@@ -188,18 +192,21 @@ projection facts and current turn facts to choose a `ClosureOutcome`,
 
 ## User-facing projection (`AgentSummary`)
 
-`AgentSummary` is the stable projection returned by `GetAgent` and
-`GET /api/agents`. It includes:
+`AgentSummary` is returned by explicit HTTP `detail=full` queries, which are
+deprecated (#5336) and served unchanged during the deprecation window; see
+[Full status deprecation](../reference/full-status-deprecation.md). The
+default HTTP status and `GetAgent` return a compact status for one agent. It includes:
 
 - `identity` — agent identity badge and profile
 - `agent` — core `AgentState` including status, pending count, turn index
 - `scheduling_posture` — derived posture snapshot
 - `lifecycle` — lifecycle hint (not authoritative)
-- `model` — current model selection and token usage
+- `model` — current model selection
+- `token_usage` — token usage summary
 - `closure` — last closure decision
 - `execution` — execution snapshot (run id, cwd, workspace)
 - `active_children` — visible child agent summaries
-- `active_waiting_intents` / `active_wait_conditions` — current wait state
+- `active_wait_conditions` — current wait state
 - `active_external_triggers` — provisioned external ingress capabilities
 
 **Key contract:**
@@ -207,7 +214,7 @@ projection facts and current turn facts to choose a `ClosureOutcome`,
 - `AgentSummary` is assembled on read from authoritative records.
 - Fields are added conservatively; do not use `AgentSummary` as a dumping
   ground for internal state.
-- The model receives `AgentSummary` (via `GetAgent`) as display information,
+- The model receives compact status via `GetAgent` as display information,
   not as a scheduling instruction.
 - API consumers must not depend on summary field ordering or presence of
   default/empty fields.
@@ -243,7 +250,7 @@ issue #1367.
 | Projection as scheduler input | The user-facing `AgentSummary.scheduling_posture` is derived from storage/runtime facts. Scheduler-sensitive closure and run-loop paths derive from queue, WorkItems, waits, tasks, and turn state rather than reading the summary back. | Contract matches implementation | Covered by storage and runtime tests. |
 | Lifecycle labels | Current implementation preserves `Booting`, `AwakeIdle`, `AwakeRunning`, `AwaitingTask`, `Asleep`, and `Stopped`; `Paused` only deserializes as legacy alias for `Stopped`. | Contract matches implementation with transitional label | Documented as current contract and known migration gap. |
 | Agent-level timer/system waits | WorkItem scheduling keeps `WaitingTimer` and `WaitingSystem` distinct, while reduced `AgentSchedulingPosture` reports them as `Blocked`. | Intentional reduced projection | Documented; tests cover the projection. |
-| `Archived` posture | `AgentSchedulingPosture::Archived` is used for stopped agents. | Stale prior spec wording | Corrected in this page. |
+| `Stopped` posture | `AgentSchedulingPosture::Stopped` covers stopped agents; `archived` remains only a serde alias. | Stale prior spec wording | Corrected in this page. |
 | Durable state vs runtime projection | `AgentState`, queue entries, WorkItems, tasks, wait conditions/intents, external triggers, and audit/transcript records remain authoritative; `AgentSummary` remains display/API projection. | Contract matches implementation | Documented as layer table and anchors. |
 
 ## Known gaps
@@ -262,5 +269,6 @@ issue #1367.
 - `AgentStatus::AwaitingTask` remains a transitional status in code even though
   it is not in the long-term target status set
   (`agent-lifecycle-control-posture.md`).
-- `AgentSchedulingPosture::Archived` is used (for `Stopped` agents) contrary
-  to the previous spec claim of "Not currently used".
+- `AgentSchedulingPosture::Stopped` covers stopped agents; `archived` survives
+  only as a serde alias, contrary to the previous spec claim of "Not currently
+  used".

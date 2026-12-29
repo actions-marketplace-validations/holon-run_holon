@@ -262,12 +262,25 @@ Completed WorkItems do not participate in scheduling.
 
 ## Agent-facing `WaitFor`
 
-`WaitFor` records explicit waiting state and yields the turn.
+`WaitFor` classifies the requested wait before deciding whether to yield.
+Successful receipts expose `result.continuation`:
+
+| Outcome | Continuation | Effect |
+| --- | --- | --- |
+| Registered wait | `yield_and_wait` | Yield until the wake arrives. |
+| Exact terminal task result queued | `yield_and_reenter` | Yield, then reenter the model through the existing exact-result admission. |
+| Task result already consumed or claimed by another waiter | `continue_turn` | Continue useful work in the same turn; no new wait, duplicate result admission, or waiting report. |
+
+These fields describe the existing lifecycle outcome, not a new scheduling
+authority. Internal `should_sleep` and `terminal_transition` still control the
+tool loop. Errors retain the error envelope rather than claiming a successful
+continuation.
 
 ```text
 WaitFor {
-  reason: String
-  wake: operator_input | task_result | external
+  reason: Option<String>
+  wake: Option<operator_input | task_result | external | timer | system>
+  delivery: final | silent
   work_item_id: Option<String>
   resource: Option<String>
   recheck_after_ms: Option<u64>
@@ -276,14 +289,38 @@ WaitFor {
 
 Rules:
 
-- `reason` is required and must be non-empty.
-- `reason` is scheduling metadata, not operator-facing assistant text. A
-  tool-only `WaitFor` turn does not promote it into a result brief; waiting
-  state remains authoritative in the wait condition and WorkItem projection.
-- `wake=task_result` requires `resource=<task_id>`.
-- `wake=external` may include `resource=<stable external object>`, such as a
-  URL or `github:holon-run/holon#1435`; omitting `resource` means any external
-  ingress can wake the wait.
+- `delivery` is required. Only yielding outcomes request a report for `final`.
+  Immediate `continue_turn` outcomes bypass the report protocol for both
+  delivery modes. For yielding outcomes, `final` defers registration until the model produces
+  one non-empty operator-facing assistant final. This is a soft finishing
+  prompt: the follow-up retains ordinary authorized cleanup and verification
+  tools, without a report-specific tool-round cap or read-only allowlist.
+  Tool-bearing responses do not commit the wait or supply its final report.
+  Runtime-private compaction checkpoints, including empty or reasoning-only
+  responses, preserve the pending intent and resume execution; only an
+  operator-facing `AgentResponse` can supply the final report.
+  `WaitFor`, `CompleteWorkItem`, `PickWorkItem` and legacy `Sleep` remain
+  listed in the provider request for tool-prefix byte stability, but are
+  intercepted and not accepted while that terminal intent is pending. Empty
+  final text or a
+  conflicting terminal tool call receives at most one corrective retry.
+  General loop budgets, cancellation and normal capability checks still apply.
+  `silent` performs no follow-up model round and publishes no new Brief. It
+  records typed no-brief settlement only when the Turn has no earlier Brief.
+- `reason` is scheduling metadata, not operator-facing assistant text. If
+  omitted or blank, the runtime generates it from the resolved wake and resource.
+  `delivery=silent` never promotes it into a result brief; waiting state remains
+  authoritative in the wait condition and WorkItem projection.
+- Explicit `wake` wins. `wake=task_result` requires `resource=<task_id>`;
+  `wake=timer` requires `resource=<timer_id>`.
+- With no `wake`, an exact match to an owned task, timer, or external trigger
+  determines the wake. An unmatched `task_`, `timer_`, or `trigger_` ID is
+  rejected. An ordinary external locator (such as `github:holon-run/holon#1435`)
+  or no `resource` selects `external`. Subscriptions, not WaitFor parameters,
+  filter external events.
+- Successful receipts disclose `wake_resolution` (`explicit`,
+  `inferred_from_resource`, or `default_external`) and `reason_resolution`
+  (`explicit` or `generated`).
 - `wake=operator_input` may omit `resource`.
 - `recheck_after_ms` is optional. When present, it records a fallback recheck
   deadline at `now + recheck_after_ms`; when omitted, the wait has no fallback
@@ -292,6 +329,55 @@ Rules:
 - otherwise the current activation's authoritative WorkItem binding wins,
   followed by current turn binding and durable focus;
 - if none exists, the wait is owned by `AgentLifecycle(agent_id)`.
+
+The tool request prepares rather than commits the wait. The canonical queue
+terminal transaction revalidates task state, execution binding, WorkItem
+revision, timer/wake claims, and delivery state, then commits the result brief
+or typed no-brief reason, wait records, WorkItem changes, successful tool
+evidence, execution protocol, Turn terminal, and queue terminal together. If a
+wake, task completion, interjection, cancellation, or provider failure
+invalidates that preparation, the runtime must not publish an obsolete
+"still waiting" brief or leave a partially registered wait.
+
+For `final` without an available report, the tool first performs a side-effect-free
+prepare/classification. Only a yielding preparation returns the deferred
+`awaiting_final_report` directive, which has no successful `continuation` yet.
+The report continuation prepares again against current state; the resulting
+preparation remains subject to the atomic terminal validation above. If the
+result was consumed or claimed during report generation, the continuation
+records the updated receipt, clears the pending terminal intent, and continues the
+same turn without publishing an obsolete waiting brief. Preparation never
+registers a wait merely to obtain a final report.
+
+Durable tool execution envelopes retain the same continuation as model-facing
+receipts. `wait_condition_registered` and `late_task_result_queued` audit payloads
+also record the yielding continuation. Immediate no-op outcomes create no wait
+event; their successful tool evidence records `continue_turn`.
+
+For `delivery=final`, that same transaction binds the result brief to the
+canonical Turn and source assistant round, commits exactly one new deterministic
+`brief_created` event, and stores the event sequence on the brief. The Turn may
+already contain an earlier Brief, such as a detached WorkItem completion report;
+validation preserves that prefix and requires the new publication suffix to be
+exactly the prepared final-wait Brief. Conversation read models must therefore
+observe the terminal Turn and its available results together. `delivery=silent`
+commits neither a new Brief nor a `brief_created` event and preserves any earlier
+Turn Briefs.
+
+If terminal materialization or commit fails, the runtime first reads back the
+queue, Turn, and exact execution attempt. A durably committed transition wins
+even if post-commit projection work reported a warning. A confirmed-uncommitted
+completed transition is replaced by one fenced `Aborted` settlement that closes
+the same queue claim and execution attempt without publishing the prepared wait
+or completion artifacts. Ambiguous readback is not overwritten; it is left for
+explicit recovery rather than risking a conflicting second terminal outcome.
+
+Historical final-wait briefs that predate this invariant are repaired only by
+the explicit, default-read-only
+`holon debug runtime-db wait-final-brief-publication` maintenance command. The
+command requires `--apply` before writing, creates a verified backup unless
+`--no-backup` is explicitly supplied, and repairs only briefs whose canonical
+Turn ownership is uniquely proven by durable Turn evidence.
 
 WorkItem-scoped `WaitFor` replaces active waits on that WorkItem, writes
 `blocked_by=reason` for display, writes `recheck_at` only when
@@ -710,6 +796,29 @@ atomic transition, materializes the wait directly as
 like a normal registration. The wake promise of `WaitFor` must be durable even
 when the result already exists; otherwise the queued message can be resolved
 as `liveness_only` and the agent sleeps forever.
+
+An effective explicit wait authorizes its exact model continuation independently
+of the WorkItem's business blocker. Normal and late task-wait registration
+preserve independent blockers, their provenance, and recheck deadlines. The
+claim must match the canonical execution's current wait identity; it must not
+reduce an otherwise valid exact result to liveness-only because a business
+blocker remains. Settlement clears only a blocker owned by the resumed wait.
+Resuming the model does not satisfy an external dependency or make unrelated
+WorkItem work runnable.
+
+This is not a general task-result bypass. A result without a current matching
+wait remains subject to ordinary admission. Stop, owner completion, wait
+replacement/cancellation, consumed-result fences, and provenance validation
+still prevent reentry. Recovered triggered/resolved waits use the same exact
+identity and consumption fences; historical blocker text grants no authority.
+
+After a resumed turn ends without another wait, a remaining business blocker
+settles the WorkItem as `Pause`, not `Continue`/`Runnable`. Interrupted consuming
+claims are recovered to `Waiting` on their exact resolved task wait rather than
+making ordinary WorkItem work runnable. Startup and bootstrap recovery validate
+the original attempt, open owner, source revision, task/rejoin, result provenance,
+and resolved wait inside the recovery transaction; a business blocker alone is
+not a recovery veto.
 
 For agent-scope (WorkItem-unbound) terminal task results, the continuation
 resolver treats an exact matching wait (`kind = task`,

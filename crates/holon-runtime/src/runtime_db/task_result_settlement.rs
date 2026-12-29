@@ -1,0 +1,2981 @@
+use std::{cell::RefCell, collections::BTreeMap, rc::Rc, sync::Arc};
+
+use anyhow::{bail, ensure, Context, Result};
+use chrono::{DateTime, Duration, Utc};
+use rusqlite::{params, OptionalExtension, Transaction};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::{
+    domain::execution_protocol::StoredExecutionBinding,
+    runtime::{
+        resident_input_evidence::{
+            CapturedInputEvidence, InputEvidenceFamily, InputEvidenceScope, PreparedInputEvidence,
+            QualifiedInputEvidence,
+        },
+        resident_task::{CanonicalTaskFact, CapturedTasks, QualifiedTaskFact, TaskFamily},
+    },
+    runtime_db::{migrations::timestamp, RuntimeDb},
+    types::{IdleInputBatchItem, MessageEnvelope, TaskRecord, TurnRecord},
+};
+
+pub(crate) const TASK_RESULT_SETTLEMENT_ADMISSION_LIMIT: usize = 8;
+
+// Shared by the read-only projection gate and startup repair. The parent
+// that spawned a task is not necessarily the activation consuming its result.
+// Neither a closed parent nor a missing recheck overrides a live consumer.
+pub(crate) const ADMISSION_EVIDENCE_SQL: &str = r#"
+    SELECT s.agent_id, s.activation_id, s.message_id, s.task_id, s.parent_turn_id,
+           s.next_recheck_at, s.recovery_paused_at,
+           a.payload_json AS attempt_payload, a.source_identity_json AS attempt_source,
+           CASE WHEN a.lifecycle_state IN ('settled', 'interrupted')
+                  AND (s.parent_turn_id IS NULL OR t.terminal_kind IN
+                       ('completed', 'aborted', 'baseline_over_budget', 'interrupted',
+                        'deferred_to_fallback', 'provider_failed_needs_recovery'))
+                  AND (s.identity_incarnation IS NULL OR a.identity_incarnation IS NULL
+                       OR s.identity_incarnation = a.identity_incarnation)
+                  AND (s.identity_incarnation IS NULL OR t.identity_incarnation IS NULL
+                       OR s.identity_incarnation = t.identity_incarnation)
+                THEN 1 ELSE 0 END AS historical
+    FROM task_result_settlements s
+    LEFT JOIN execution_protocol_attempts a
+      ON a.agent_id = s.agent_id AND a.attempt_id = s.activation_id
+    LEFT JOIN turn_records t
+      ON t.agent_id = s.agent_id AND t.turn_id = s.parent_turn_id
+    WHERE s.state = 'caller_admitted'
+"#;
+
+// live_turn is shared beyond this repository: the scheduler downcasts its
+// InterruptedReplaySourceInvalid for queue-head containment, and startup
+// repair reuses its strict attached-turn matcher.
+mod dropped_reply;
+mod exact_waiter;
+mod local_dispatch;
+pub(crate) use local_dispatch::pause_local_dispatch_rejected_tx;
+pub(crate) use local_dispatch::{
+    final_cleanup_reconcilable_tx, final_cleanup_reconcile_row_tx,
+    is_paused_provider_dispatch_rejected_by_identity_tx, is_paused_provider_dispatch_rejected_tx,
+    reconcile_provider_dispatch_rejected_tx, repair_provider_dispatch_rejected_tx,
+    ProviderDispatchRepairReport,
+};
+pub(crate) mod live_turn;
+mod obligation;
+pub(crate) use obligation::{
+    classify_obligation_tx, classify_obligation_with_waits_tx, exact_waiter_recovery_wait_tx,
+    TaskResultObligation,
+};
+pub(in crate::runtime_db) use obligation::{settled_recovery_source_tx, suppressed_trigger};
+mod provider_handoff;
+pub(in crate::runtime_db) mod provider_release;
+pub(crate) use provider_handoff::transfer_provider_admitted_tx;
+pub(crate) mod recovery_budget;
+mod recovery_observation;
+pub(crate) use live_turn::{
+    admit_live_task_results_tx, canonical_live_turn_id_tx, interrupted_admitted_result_anchor_tx,
+    recover_live_task_results_tx, recovery_turn_for_activation_tx,
+};
+pub(crate) use recovery_budget::{charge_recovery_admission_tx, TASK_RESULT_RECOVERY_LIMIT};
+pub(in crate::runtime_db) use recovery_observation::observe_recovery_source_tx;
+pub(in crate::runtime_db) use recovery_observation::paused_replay_root_is_charged_tx;
+
+mod writes;
+pub(crate) use writes::*;
+#[cfg(any(holon_lib_test_shard = "e", holon_lib_test_shard = "core-a"))]
+#[cfg(test)]
+mod tests;
+#[cfg(any(holon_lib_test_shard = "e", holon_lib_test_shard = "core-a"))]
+#[cfg(test)]
+mod writes_tests;
+
+pub(crate) use holon_domain::task_result_settlement::{
+    TaskResultActivationSettlement, TaskResultSettlementDisposition, TaskResultSettlementRecord,
+    TaskResultSettlementState,
+};
+pub(crate) use holon_storage::task_result_settlement::context_admitted_settlements_on;
+use holon_storage::task_result_settlement::{
+    admitted_for_activation_tx, defer_update_tx, diagnostic_for_agent_message_on,
+    insert_pending_tx, latest_for_message_on as latest_for_message_tx, update_tx,
+};
+
+pub(crate) struct TaskResultSettlementRepository<'a> {
+    pub(crate) db: &'a RuntimeDb,
+}
+
+impl RuntimeDb {
+    pub(crate) fn task_result_settlements(&self) -> TaskResultSettlementRepository<'_> {
+        TaskResultSettlementRepository { db: self }
+    }
+}
+
+impl TaskResultSettlementRepository<'_> {
+    #[cfg(test)]
+    pub(crate) fn ensure_pending(
+        &self,
+        task: &TaskRecord,
+        message: &MessageEnvelope,
+        now: DateTime<Utc>,
+    ) -> Result<Option<TaskResultSettlementRecord>> {
+        self.db.transaction(|tx| {
+            prepare_ensure_pending_tx(tx, &task.id, message, now, TaskResultWriteLimits::default())?
+                .execute()?
+                .into_record()
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn admit_unsettled(
+        &self,
+        agent_id: &str,
+        work_item_id: Option<&str>,
+        activation_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<TaskResultSettlementRecord>> {
+        self.admit_unsettled_for_input(agent_id, work_item_id, activation_id, None, now)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn admit_unsettled_for_input(
+        &self,
+        agent_id: &str,
+        work_item_id: Option<&str>,
+        activation_id: &str,
+        anchor_message_id: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<TaskResultSettlementRecord>> {
+        self.admit_unsettled_snapshot(
+            agent_id,
+            work_item_id,
+            activation_id,
+            anchor_message_id,
+            None,
+            now,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn admit_unsettled_snapshot(
+        &self,
+        agent_id: &str,
+        work_item_id: Option<&str>,
+        activation_id: &str,
+        anchor_message_id: Option<&str>,
+        selected: Option<&std::collections::BTreeSet<String>>,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<TaskResultSettlementRecord>> {
+        self.admit_unsettled_snapshot_with_projections(
+            agent_id,
+            work_item_id,
+            activation_id,
+            anchor_message_id,
+            selected,
+            None,
+            now,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn admit_unsettled_snapshot_with_projections(
+        &self,
+        agent_id: &str,
+        work_item_id: Option<&str>,
+        activation_id: &str,
+        anchor_message_id: Option<&str>,
+        selected: Option<&std::collections::BTreeSet<String>>,
+        projections: Option<&BTreeMap<String, IdleInputBatchItem>>,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<TaskResultSettlementRecord>> {
+        self.db.transaction(|tx| {
+            let already_admitted = admitted_for_activation_tx(tx, agent_id, activation_id)?;
+            let recovering_anchor = if let Some(anchor) = anchor_message_id {
+                match latest_for_message_tx(tx, anchor)? {
+                    Some(record)
+                        if record.agent_id == agent_id
+                            && record.work_item_id.as_deref() == work_item_id
+                            && record.state == TaskResultSettlementState::CallerAdmitted
+                            && selected.is_none_or(|ids| ids.contains(&record.result_identity)) =>
+                    {
+                        interrupted_predecessor_owns_record_tx(tx, &record, activation_id, anchor)?
+                    }
+                    _ => false,
+                }
+            } else {
+                false
+            };
+            let anchor_reserved = usize::from(anchor_message_id.is_some_and(|anchor| {
+                !recovering_anchor
+                    && !already_admitted
+                        .iter()
+                        .any(|record| record.message_id == anchor)
+            }));
+            let mut remaining = TASK_RESULT_SETTLEMENT_ADMISSION_LIMIT
+                .saturating_sub(already_admitted.len() + anchor_reserved);
+            let mut records = unsettled_for_owner_tx(tx, agent_id, work_item_id, selected, 64)?;
+            if let Some(record) =
+                exact_waiter::candidate_tx(tx, agent_id, work_item_id, activation_id)?
+            {
+                let payload: String = tx.query_row(
+                    "SELECT payload_json FROM messages WHERE message_id = ?1",
+                    [&record.message_id],
+                    |row| row.get(0),
+                )?;
+                let message: MessageEnvelope = serde_json::from_str(&payload)?;
+                if crate::wake_contract::agent_message_reply_reference(&message).is_none()
+                    && !records
+                        .iter()
+                        .any(|prior| prior.result_identity == record.result_identity)
+                {
+                    records.insert(0, record);
+                }
+            }
+            let mut admitted = Vec::with_capacity(records.len());
+            for mut record in records.drain(..) {
+                if record.created_at > now
+                    || (record.state == TaskResultSettlementState::CallerAdmitted
+                        && record.activation_id.as_deref() == Some(activation_id))
+                {
+                    continue;
+                }
+                if !record_matches_durable_task_tx(tx, &record)? {
+                    settle_invalid_or_stale_tx(tx, &mut record, now)?;
+                    continue;
+                }
+                // The source reducer admits the anchor independently. Reserve
+                // its slot unless reclaiming that same interrupted admission.
+                if anchor_message_id == Some(record.message_id.as_str()) && !recovering_anchor {
+                    continue;
+                }
+                if selected.is_some_and(|ids| !ids.contains(&record.result_identity)) {
+                    continue;
+                }
+                if remaining == 0 {
+                    break;
+                }
+                if !charge_selected_recovery_tx(tx, &mut record, activation_id, now)? {
+                    continue;
+                }
+                set_admission_projections_tx(tx, &mut record, projections)?;
+                record.state = TaskResultSettlementState::CallerAdmitted;
+                record.activation_id = Some(activation_id.to_owned());
+                record.admitted_at.get_or_insert(now);
+                record.updated_at = now;
+                record.deferred_reason = None;
+                record.deferred_at = None;
+                update_tx(tx, &record)?;
+                admitted.push(record);
+                remaining -= 1;
+            }
+            Ok(admitted)
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn admit_reply_message(
+        &self,
+        agent_id: &str,
+        work_item_id: Option<&str>,
+        message_id: &str,
+        activation_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        let selected = self
+            .reply_message_candidates(agent_id, work_item_id, message_id, now, 64)?
+            .into_iter()
+            .take(TASK_RESULT_SETTLEMENT_ADMISSION_LIMIT)
+            .map(|record| record.result_identity)
+            .collect();
+        self.admit_reply_message_snapshot(
+            agent_id,
+            work_item_id,
+            message_id,
+            activation_id,
+            &selected,
+            now,
+        )?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reply_message_candidates(
+        &self,
+        agent_id: &str,
+        work_item_id: Option<&str>,
+        message_id: &str,
+        cutoff: DateTime<Utc>,
+        limit: usize,
+    ) -> Result<Vec<TaskResultSettlementRecord>> {
+        self.db.transaction(|tx| {
+            let records =
+                reply_message_candidates_tx(tx, agent_id, work_item_id, message_id, limit)?;
+            let mut eligible = Vec::new();
+            for mut record in records {
+                if record.created_at > cutoff {
+                    continue;
+                }
+                if !record_matches_durable_task_tx(tx, &record)? {
+                    settle_invalid_or_stale_tx(tx, &mut record, cutoff)?;
+                    continue;
+                }
+                eligible.push(record);
+            }
+            Ok(eligible)
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reply_source_is_recoverable(
+        &self,
+        record: &TaskResultSettlementRecord,
+    ) -> Result<bool> {
+        if record.state == TaskResultSettlementState::Settled {
+            return Ok(false);
+        }
+        if self.db.transaction(|tx| {
+            Ok(live_turn::closed_admitted_reply_owner_tx(tx, record)?.is_some())
+        })? {
+            return Ok(true);
+        }
+        self.reply_source_is_consumed_for_owner(record)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn non_reply_source_matches_owner(
+        &self,
+        record: &TaskResultSettlementRecord,
+    ) -> Result<bool> {
+        self.db
+            .transaction(|tx| non_reply_source_matches_owner_tx(tx, record))
+    }
+
+    /// An owner wake may outlive its selector, but never its consumption grant.
+    #[cfg(test)]
+    pub(crate) fn reply_source_is_consumed_for_owner(
+        &self,
+        record: &TaskResultSettlementRecord,
+    ) -> Result<bool> {
+        self.reply_source_consumption_matches(record, true)
+    }
+
+    /// Consumption evidence is not itself a grant to admit another waiter.
+    pub(crate) fn reply_source_is_consumed(
+        &self,
+        record: &TaskResultSettlementRecord,
+    ) -> Result<bool> {
+        self.reply_source_consumption_matches(record, false)
+    }
+
+    fn reply_source_consumption_matches(
+        &self,
+        record: &TaskResultSettlementRecord,
+        require_owner_grant: bool,
+    ) -> Result<bool> {
+        self.db.read_for_preparation(|tx| {
+            reply_source_consumption_matches_tx(tx, record, require_owner_grant)
+        })
+    }
+
+    /// The caller reserves rendered bytes and every waiter identity before this
+    /// source-specific transaction independently rechecks their eligibility.
+    #[cfg(test)]
+    pub(crate) fn admit_reply_message_snapshot(
+        &self,
+        agent_id: &str,
+        work_item_id: Option<&str>,
+        message_id: &str,
+        activation_id: &str,
+        selected: &std::collections::BTreeSet<String>,
+        cutoff: DateTime<Utc>,
+    ) -> Result<Vec<TaskResultSettlementRecord>> {
+        self.admit_reply_message_snapshot_with_projections(
+            agent_id,
+            work_item_id,
+            message_id,
+            activation_id,
+            selected,
+            None,
+            cutoff,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn admit_reply_message_snapshot_with_projections(
+        &self,
+        agent_id: &str,
+        work_item_id: Option<&str>,
+        message_id: &str,
+        activation_id: &str,
+        selected: &std::collections::BTreeSet<String>,
+        projections: Option<&BTreeMap<String, IdleInputBatchItem>>,
+        cutoff: DateTime<Utc>,
+    ) -> Result<Vec<TaskResultSettlementRecord>> {
+        self.db.transaction(|tx| {
+            let already = admitted_for_activation_tx(tx, agent_id, activation_id)?;
+            let current = reply_admission_attempt_tx(tx, agent_id, activation_id)?;
+            let anchor_reserved = if let Some(attempt) = current.as_ref() {
+                use crate::domain::execution_protocol::ExecutionAttemptState;
+                let owner_matches = attempt.has_scheduler_attribution()
+                    && attempt.binding.work_item_id() == work_item_id;
+                let Some(source_id) = attempt.source_message_id.as_deref() else {
+                    return Ok(Vec::new());
+                };
+                if attempt.agent_id != agent_id
+                    || attempt.state != ExecutionAttemptState::Open
+                    || !owner_matches
+                    || !tx.query_row(
+                        "SELECT EXISTS(
+                           SELECT 1 FROM turn_records
+                           WHERE agent_id = ?1 AND trigger_message_id = ?2
+                             AND current_work_item_id IS ?3 AND terminal_kind IS NULL
+                             AND EXISTS(
+                               SELECT 1 FROM json_each(turn_records.payload_json, '$.input_message_ids') input
+                               WHERE input.value = ?2
+                             )
+                         )",
+                        params![agent_id, source_id, work_item_id],
+                        |row| row.get::<_, bool>(0),
+                    )?
+                {
+                    return Ok(Vec::new());
+                }
+                let payload: String = tx.query_row(
+                    "SELECT payload_json FROM messages WHERE message_id = ?1",
+                    [source_id],
+                    |row| row.get(0),
+                )?;
+                let source: MessageEnvelope = serde_json::from_str(&payload)?;
+                crate::wake_contract::is_agent_message(&source)
+            } else {
+                false
+            };
+            let mut remaining = TASK_RESULT_SETTLEMENT_ADMISSION_LIMIT
+                .saturating_sub(already.len() + usize::from(anchor_reserved));
+            let mut records =
+                reply_message_candidates_tx(tx, agent_id, work_item_id, message_id, 64)?;
+            if let Some(record) = exact_waiter::candidate_tx(
+                tx, agent_id, work_item_id, activation_id,
+            )? {
+                let payload: String = tx.query_row(
+                    "SELECT payload_json FROM messages WHERE message_id = ?1",
+                    [&record.message_id], |row| row.get(0),
+                )?;
+                let message: MessageEnvelope = serde_json::from_str(&payload)?;
+                if crate::wake_contract::agent_message_reply_reference(&message) == Some(message_id)
+                    && !records.iter().any(|prior| prior.result_identity == record.result_identity)
+                {
+                    records.insert(0, record);
+                }
+            }
+            let mut admitted = Vec::new();
+            for mut record in records {
+                if remaining == 0 {
+                    break;
+                }
+                if record.created_at > cutoff
+                    || !selected.contains(&record.result_identity)
+                    || already
+                        .iter()
+                        .any(|prior| prior.result_identity == record.result_identity)
+                {
+                    continue;
+                }
+                if !record_matches_durable_task_tx(tx, &record)? {
+                    continue;
+                }
+                if record.state == TaskResultSettlementState::CallerAdmitted
+                    && record.activation_id.as_deref() != Some(activation_id)
+                {
+                    let Some(current) = current.as_ref() else {
+                        continue;
+                    };
+                    let Some(prior_id) = record.activation_id.as_deref() else {
+                        continue;
+                    };
+                    let prior = reply_admission_attempt_tx(tx, agent_id, prior_id)?;
+                    let interrupted_replay = prior.as_ref().is_some_and(|prior| {
+                        current.recovery_of_attempt_id.as_deref() == Some(prior_id)
+                            && prior.state
+                                == crate::domain::execution_protocol::ExecutionAttemptState::Interrupted
+                            && prior.agent_id == current.agent_id
+                            && prior.source_message_id == current.source_message_id
+                            && prior.binding == current.binding
+                    });
+                    // A closed attempt alone is not a grant. A runtime recovery
+                    // wake must independently revalidate this exact obligation.
+                    if !interrupted_replay
+                        && !obligation::recovery_wake_admits_tx(
+                            tx, &record, current, work_item_id,
+                        )?
+                    {
+                        continue;
+                    }
+                }
+                if !dropped_reply::terminal_source_admits_tx(tx, &record, message_id)? {
+                    continue;
+                }
+                if !charge_selected_recovery_tx(tx, &mut record, activation_id, cutoff)? {
+                    continue;
+                }
+                set_admission_projections_tx(tx, &mut record, projections)?;
+                record.state = TaskResultSettlementState::CallerAdmitted;
+                record.activation_id = Some(activation_id.to_owned());
+                record.admitted_at = Some(cutoff);
+                record.updated_at = cutoff;
+                record.deferred_reason = None;
+                record.deferred_at = None;
+                update_tx(tx, &record)?;
+                admitted.push(record);
+                remaining -= 1;
+            }
+            Ok(admitted)
+        })
+    }
+
+    pub(crate) fn admitted_for_activation(
+        &self,
+        agent_id: &str,
+        activation_id: &str,
+    ) -> Result<Vec<TaskResultSettlementRecord>> {
+        self.db.with_read(|connection| {
+            context_admitted_settlements_on(connection, agent_id, activation_id)
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn admit_message(
+        &self,
+        agent_id: &str,
+        message_id: &str,
+        activation_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<TaskResultSettlementRecord>> {
+        self.admit_message_with_projection(agent_id, message_id, activation_id, None, now)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn admit_message_with_projection(
+        &self,
+        agent_id: &str,
+        message_id: &str,
+        activation_id: &str,
+        projection: Option<&IdleInputBatchItem>,
+        now: DateTime<Utc>,
+    ) -> Result<Option<TaskResultSettlementRecord>> {
+        self.db.transaction(|tx| {
+            let Some(mut record) = latest_for_message_tx(tx, message_id)? else {
+                return Ok(None);
+            };
+            if record.agent_id != agent_id {
+                bail!("task result settlement agent mismatch for message {message_id}");
+            }
+            if !record_matches_durable_task_tx(tx, &record)? {
+                settle_invalid_or_stale_tx(tx, &mut record, now)?;
+                return Ok(None);
+            }
+            match record.state {
+                TaskResultSettlementState::PersistedPending => {
+                    if let Some(projection) = projection {
+                        validate_projection_tx(tx, message_id, agent_id, projection)?;
+                        record.source_projection = Some(projection.clone());
+                    }
+                    record.state = TaskResultSettlementState::CallerAdmitted;
+                    record.activation_id = Some(activation_id.to_owned());
+                    record.admitted_at = Some(now);
+                    record.updated_at = now;
+                    record.deferred_reason = None;
+                    record.deferred_at = None;
+                    update_tx(tx, &record)?;
+                    Ok(Some(record))
+                }
+                TaskResultSettlementState::CallerAdmitted
+                    if record.activation_id.as_deref() == Some(activation_id) =>
+                {
+                    Ok(Some(record))
+                }
+                TaskResultSettlementState::CallerAdmitted
+                    if interrupted_predecessor_owns_record_tx(
+                        tx,
+                        &record,
+                        activation_id,
+                        message_id,
+                    )? =>
+                {
+                    // Reclaim the original admission; this is not a second result.
+                    record.activation_id = Some(activation_id.to_owned());
+                    record.updated_at = now;
+                    record.deferred_reason = None;
+                    record.deferred_at = None;
+                    update_tx(tx, &record)?;
+                    Ok(Some(record))
+                }
+                TaskResultSettlementState::CallerAdmitted | TaskResultSettlementState::Settled => {
+                    Ok(None)
+                }
+            }
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn settle_activation(
+        &self,
+        agent_id: &str,
+        activation_id: &str,
+        disposition: TaskResultSettlementDisposition,
+        now: DateTime<Utc>,
+    ) -> Result<usize> {
+        self.db
+            .transaction(|tx| settle_activation_tx(tx, agent_id, activation_id, disposition, now))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn settle_owner_unavailable(
+        &self,
+        message_id: &str,
+        disposition: TaskResultSettlementDisposition,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        self.db.transaction(|tx| {
+            prepare_settle_owner_unavailable_tx(
+                tx,
+                message_id,
+                disposition,
+                now,
+                TaskResultWriteLimits::default(),
+            )?
+            .execute()?
+            .into_changed()
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_deferred(
+        &self,
+        message_id: &str,
+        reason: &str,
+        now: DateTime<Utc>,
+        next_recheck_at: DateTime<Utc>,
+    ) -> Result<Option<TaskResultSettlementRecord>> {
+        self.db.transaction(|tx| {
+            let Some(mut record) = latest_for_message_tx(tx, message_id)? else {
+                return Ok(None);
+            };
+            if record.state != TaskResultSettlementState::Settled {
+                if record.recovery_paused_at.is_some() {
+                    return Ok(Some(record));
+                }
+                record.deferred_reason = Some(reason.to_owned());
+                record.deferred_at = Some(now);
+                record.next_recheck_at =
+                    Some(record.next_recheck_at.map_or(next_recheck_at, |existing| {
+                        if record.recovery_attempts > 0 {
+                            existing.max(next_recheck_at)
+                        } else {
+                            next_recheck_at
+                        }
+                    }));
+                record.updated_at = now;
+                defer_update_tx(tx, &record)?;
+            }
+            Ok(Some(record))
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wake_deferred_for_owner(
+        &self,
+        agent_id: &str,
+        work_item_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<usize> {
+        self.db.transaction(|tx| {
+            let mut statement = tx.prepare(
+                "SELECT payload_json
+                 FROM task_result_settlements
+                 WHERE agent_id = ?1
+                   AND work_item_id = ?2
+                   AND state != 'settled'
+                   AND recovery_paused_at IS NULL
+                   AND recovery_epoch = 0
+                   AND recovery_attempts = 0
+                   AND next_recheck_at IS NOT NULL",
+            )?;
+            let records = statement
+                .query_map(params![agent_id, work_item_id], |row| {
+                    row.get::<_, String>(0)
+                })?
+                .map(|row| {
+                    serde_json::from_str::<TaskResultSettlementRecord>(&row?).map_err(|error| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            0,
+                            rusqlite::types::Type::Text,
+                            Box::new(error),
+                        )
+                    })
+                })
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let mut woken = 0;
+            for mut record in records {
+                record.next_recheck_at = Some(now);
+                record.updated_at = now;
+                defer_update_tx(tx, &record)?;
+                woken += 1;
+            }
+            Ok(woken)
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn due_deferred(
+        &self,
+        agent_id: &str,
+        now: DateTime<Utc>,
+        limit: usize,
+    ) -> Result<Vec<TaskResultSettlementRecord>> {
+        self.db.with_read(|connection| {
+            let mut statement = connection.prepare(
+                "SELECT payload_json
+             FROM task_result_settlements
+             WHERE agent_id = ?1
+               AND recovery_paused_at IS NULL
+               AND next_recheck_at IS NOT NULL
+               AND next_recheck_at <= ?2
+               AND (
+                 state = 'persisted_pending'
+                 OR (
+                   state = 'caller_admitted'
+                   AND NOT EXISTS (
+                     SELECT 1
+                     FROM execution_protocol_attempts attempts
+                     WHERE attempts.agent_id = task_result_settlements.agent_id
+                       AND attempts.attempt_id = task_result_settlements.activation_id
+                       AND attempts.lifecycle_state = 'open'
+                   )
+                 )
+               )
+             ORDER BY next_recheck_at ASC, created_at ASC, result_identity ASC
+             LIMIT ?3",
+            )?;
+            let rows = statement
+                .query_map(params![agent_id, timestamp(now), limit as i64], |row| {
+                    row.get::<_, String>(0)
+                })?;
+            rows.map(|row| {
+                serde_json::from_str(&row?).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        0,
+                        rusqlite::types::Type::Text,
+                        Box::new(error),
+                    )
+                })
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+        })
+    }
+
+    pub(crate) fn unsettled_for_agent(
+        &self,
+        agent_id: &str,
+        limit: usize,
+    ) -> Result<Vec<TaskResultSettlementRecord>> {
+        self.db.with_read(|connection| {
+            let mut statement = connection.prepare(
+                "SELECT payload_json
+             FROM task_result_settlements
+             WHERE agent_id = ?1
+               AND (
+                 state = 'persisted_pending'
+                 OR (
+                   state = 'caller_admitted'
+                   AND NOT EXISTS (
+                     SELECT 1
+                     FROM execution_protocol_attempts attempts
+                     WHERE attempts.agent_id = task_result_settlements.agent_id
+                       AND attempts.attempt_id = task_result_settlements.activation_id
+                       AND attempts.lifecycle_state = 'open'
+                   )
+                 )
+               )
+             ORDER BY created_at ASC, result_identity ASC
+             LIMIT ?2",
+            )?;
+            let rows = statement.query_map(params![agent_id, limit as i64], |row| {
+                row.get::<_, String>(0)
+            })?;
+            rows.map(|row| {
+                serde_json::from_str(&row?).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        0,
+                        rusqlite::types::Type::Text,
+                        Box::new(error),
+                    )
+                })
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unsettled_for_owner(
+        &self,
+        agent_id: &str,
+        work_item_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<TaskResultSettlementRecord>> {
+        self.db.with_read(|connection| {
+            let mut statement = connection.prepare(
+                "SELECT payload_json
+             FROM task_result_settlements
+             WHERE agent_id = ?1
+               AND work_item_id IS ?2
+               AND (
+                 state = 'persisted_pending'
+                 OR (
+                   state = 'caller_admitted'
+                   AND NOT EXISTS (
+                     SELECT 1
+                     FROM execution_protocol_attempts attempts
+                     WHERE attempts.agent_id = task_result_settlements.agent_id
+                       AND attempts.attempt_id = task_result_settlements.activation_id
+                       AND attempts.lifecycle_state = 'open'
+                   )
+                 )
+               )
+             ORDER BY (recovery_paused_at IS NOT NULL), created_at ASC, result_identity ASC
+             LIMIT ?3",
+            )?;
+            let rows = statement
+                .query_map(params![agent_id, work_item_id, limit as i64], |row| {
+                    row.get::<_, String>(0)
+                })?;
+            rows.map(|row| {
+                serde_json::from_str(&row?).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        0,
+                        rusqlite::types::Type::Text,
+                        Box::new(error),
+                    )
+                })
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn next_recheck_at(&self, agent_id: &str) -> Result<Option<DateTime<Utc>>> {
+        self.db.with_read(|connection| {
+            let value = connection.query_row(
+                "SELECT MIN(next_recheck_at)
+             FROM task_result_settlements
+             WHERE agent_id = ?1
+               AND recovery_paused_at IS NULL
+               AND next_recheck_at IS NOT NULL
+               AND (
+                 state = 'persisted_pending'
+                 OR (
+                   state = 'caller_admitted'
+                   AND NOT EXISTS (
+                     SELECT 1
+                     FROM execution_protocol_attempts attempts
+                     WHERE attempts.agent_id = task_result_settlements.agent_id
+                       AND attempts.attempt_id = task_result_settlements.activation_id
+                       AND attempts.lifecycle_state = 'open'
+                   )
+                 )
+               )",
+                params![agent_id],
+                |row| row.get::<_, Option<String>>(0),
+            )?;
+            value
+                .map(|value| {
+                    DateTime::parse_from_rfc3339(&value).map(|value| value.with_timezone(&Utc))
+                })
+                .transpose()
+                .map_err(Into::into)
+        })
+    }
+
+    /// Canonical inspection for an unloaded agent, not a loaded Task read.
+    pub(crate) fn diagnostic_for_agent_message(
+        &self,
+        agent_id: &str,
+        message_id: &str,
+    ) -> Result<Option<TaskResultSettlementRecord>> {
+        self.db.with_read(|connection| {
+            diagnostic_for_agent_message_on(connection, agent_id, message_id)
+        })
+    }
+
+    #[cfg(any(test, feature = "recovery-acceptance"))]
+    pub(crate) fn latest_for_message(
+        &self,
+        message_id: &str,
+    ) -> Result<Option<TaskResultSettlementRecord>> {
+        self.db
+            .with_read(|connection| latest_for_message_tx(connection, message_id))
+    }
+}
+
+pub(crate) fn upsert_pending_tx(
+    tx: &Transaction<'_>,
+    record: &TaskResultSettlementRecord,
+) -> Result<bool> {
+    if let Some(existing) = latest_for_message_tx(tx, &record.message_id)? {
+        if existing.result_identity != record.result_identity
+            || existing.agent_id != record.agent_id
+            || existing.task_id != record.task_id
+            || existing.work_item_id != record.work_item_id
+            || existing.rejoin_generation != record.rejoin_generation
+            || existing.source != record.source
+        {
+            bail!(
+                "task result settlement identity conflict for message {}",
+                record.message_id
+            );
+        }
+        return Ok(false);
+    }
+    super::reclamation::ensure_work_admission_tx(tx, &record.agent_id)?;
+    insert_pending_tx(tx, record)
+}
+/// The original cleanup capability grants qualification, not business admission.
+fn upsert_pending_original_cleanup_tx(
+    tx: &Transaction<'_>,
+    record: &TaskResultSettlementRecord,
+    proof: &super::task_snapshot::OriginalTaskResultCleanupProof<'_, '_, '_>,
+) -> Result<bool> {
+    proof.validate_pending_insert_tx(tx, record)?;
+    upsert_pending_tx(tx, record)
+}
+
+fn validate_projection_tx(
+    tx: &Transaction<'_>,
+    message_id: &str,
+    agent_id: &str,
+    projection: &IdleInputBatchItem,
+) -> Result<MessageEnvelope> {
+    if projection.message_id != message_id
+        || projection.source_ref != format!("message:{message_id}")
+    {
+        bail!("task result projection source mismatch for message {message_id}");
+    }
+    let payload: Option<String> = tx
+        .query_row(
+            "SELECT payload_json FROM messages WHERE message_id = ?1 AND agent_id = ?2",
+            params![message_id, agent_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(payload) = payload else {
+        bail!("task result projection original message missing: {message_id}");
+    };
+    let message: MessageEnvelope = serde_json::from_str(&payload)?;
+    if message.id != message_id || message.agent_id != agent_id {
+        bail!("task result projection original message mismatch: {message_id}");
+    }
+    crate::runtime::input_consumption::projection::validate_projection(&message, projection)?;
+    Ok(message)
+}
+
+fn set_admission_projections_tx(
+    tx: &Transaction<'_>,
+    record: &mut TaskResultSettlementRecord,
+    projections: Option<&BTreeMap<String, IdleInputBatchItem>>,
+) -> Result<()> {
+    // Recovery rebinds admission ownership, never the already admitted representation.
+    if record.state != TaskResultSettlementState::PersistedPending {
+        return Ok(());
+    }
+    let Some(projections) = projections else {
+        return Ok(());
+    };
+    let Some(projection) = projections.get(&record.message_id) else {
+        bail!(
+            "task result projection missing for message {}",
+            record.message_id
+        );
+    };
+    let message = validate_projection_tx(tx, &record.message_id, &record.agent_id, projection)?;
+    let reply_projection =
+        if let Some(reply_id) = crate::wake_contract::agent_message_reply_reference(&message) {
+            let Some(reply_projection) = projections.get(reply_id) else {
+                bail!("task result reply projection missing for message {reply_id}");
+            };
+            validate_projection_tx(tx, reply_id, &record.agent_id, reply_projection)?;
+            Some(reply_projection.clone())
+        } else {
+            None
+        };
+    record.source_projection = Some(projection.clone());
+    record.reply_projection = reply_projection;
+    Ok(())
+}
+
+fn record_matches_durable_task_tx(
+    tx: &Transaction<'_>,
+    record: &TaskResultSettlementRecord,
+) -> Result<bool> {
+    record_matches_durable_task_read(&TaskResultSourceRead::new(tx, &record.agent_id), record)
+}
+
+fn record_matches_durable_task_read(
+    read: &TaskResultSourceRead<'_, '_>,
+    record: &TaskResultSettlementRecord,
+) -> Result<bool> {
+    Ok(matching_durable_task_read(read, record)?.is_some())
+}
+
+fn matching_durable_task_read(
+    read: &TaskResultSourceRead<'_, '_>,
+    record: &TaskResultSettlementRecord,
+) -> Result<Option<SourceTask>> {
+    read.validate_cut(read.tx, &record.agent_id)?;
+    let tx = read.tx;
+    if !super::command_task_creation::current_source_exists_tx(
+        tx,
+        &record.agent_id,
+        &record.task_id,
+        record.rejoin_generation,
+        &record.source,
+        record.work_item_id.as_deref(),
+    )? {
+        return Ok(None);
+    }
+    let Some(task) = read.task(&record.task_id)? else {
+        return Ok(None);
+    };
+    let Ok(fence) = task.rejoin_fence() else {
+        return Ok(None);
+    };
+    let matches = task.id == record.task_id
+        && task.agent_id == record.agent_id
+        && task.work_item_id == record.work_item_id
+        && task
+            .parent_message_id
+            .as_deref()
+            .is_none_or(|parent_message_id| parent_message_id == record.message_id)
+        && matches!(
+            task.status,
+            crate::types::TaskStatus::Completed
+                | crate::types::TaskStatus::Failed
+                | crate::types::TaskStatus::Cancelled
+                | crate::types::TaskStatus::Interrupted
+        )
+        && fence.generation == record.rejoin_generation
+        && fence.source == record.source;
+    Ok(matches.then_some(task))
+}
+
+impl TaskResultSettlementRepository<'_> {
+    #[cfg(all(test, holon_lib_test_shard = "a"))]
+    pub(crate) fn exact_source_is_available_for_test(
+        &self,
+        record: &TaskResultSettlementRecord,
+    ) -> Result<bool> {
+        self.db
+            .read_for_preparation(|tx| dropped_reply::exact_source_is_available_tx(tx, record))
+    }
+
+    pub(crate) fn recovery_can_converge(
+        &self,
+        expected: &TaskResultSettlementRecord,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        self.db.read_for_preparation(|tx| {
+            let Some(current) = recovery_budget::by_identity_tx(tx, &expected.result_identity)?
+            else {
+                return Ok(false);
+            };
+            Ok(
+                &current == expected
+                    && recovery_convergence_tx(tx, &current, now, false)?.is_some(),
+            )
+        })
+    }
+}
+
+enum RecoveryConvergence {
+    Settle(TaskResultSettlementDisposition),
+    Pause,
+}
+
+fn recovery_convergence_tx(
+    tx: &Transaction<'_>,
+    record: &TaskResultSettlementRecord,
+    now: DateTime<Utc>,
+    rejected_non_reply: bool,
+) -> Result<Option<RecoveryConvergence>> {
+    use crate::domain::execution_protocol::ExecutionAttemptState;
+    use TaskResultSettlementDisposition as Disposition;
+    if record.state == TaskResultSettlementState::Settled
+        || record.recovery_paused_at.is_some()
+        || record
+            .next_recheck_at
+            .is_none_or(|at| at.timestamp_millis() > now.timestamp_millis())
+    {
+        return Ok(None);
+    }
+    if let Some(activation) = record.activation_id.as_deref() {
+        if reply_admission_attempt_tx(tx, &record.agent_id, activation)?
+            .is_some_and(|attempt| attempt.state == ExecutionAttemptState::Open)
+        {
+            return Ok(None);
+        }
+    }
+    let pause =
+        match obligation::classify_obligation_tx(tx, record, None, record.work_item_id.as_deref())?
+        {
+            TaskResultObligation::InvalidOrStale => false,
+            TaskResultObligation::Recoverable
+                if obligation::suppressed_pending_tx(tx, record, None)? =>
+            {
+                false
+            }
+            // A dropped reply is terminally unavailable, so no waiter can ever
+            // consume it: settle by owner state without consulting wait facts.
+            TaskResultObligation::Recoverable
+                if record.state == TaskResultSettlementState::PersistedPending
+                    && reply_is_dropped_tx(tx, record)? =>
+            {
+                false
+            }
+            TaskResultObligation::Recoverable
+                if rejected_non_reply
+                    && record.state == TaskResultSettlementState::PersistedPending
+                    && record.activation_id.is_none()
+                    && !obligation::priority_consumer_tx(tx, record)? =>
+            {
+                let read = TaskResultSourceRead::new(tx, &record.agent_id);
+                let Some(message) = read.message(&record.message_id)? else {
+                    return Ok(None);
+                };
+                if message.id != record.message_id
+                    || crate::wake_contract::agent_message_reply_reference(&message).is_some()
+                    || full_non_reply_task_matches(&read, record)?
+                {
+                    return Ok(None);
+                }
+                true
+            }
+            _ => return Ok(None),
+        };
+    let owner_state: Option<String> = match record.work_item_id.as_deref() {
+        Some(owner) => tx
+            .query_row(
+                "SELECT state FROM work_items WHERE work_item_id=?1 AND agent_id=?2",
+                params![owner, record.agent_id],
+                |row| row.get(0),
+            )
+            .optional()?,
+        None => None,
+    };
+    Ok(Some(RecoveryConvergence::Settle(
+        match owner_state.as_deref() {
+            None if record.work_item_id.is_some() => Disposition::OwnerMissing,
+            Some(state) if state != "open" => Disposition::OwnerClosed,
+            _ if pause => return Ok(Some(RecoveryConvergence::Pause)),
+            _ => Disposition::InvalidOrStale,
+        },
+    )))
+}
+
+fn reply_is_dropped_tx(tx: &Transaction<'_>, record: &TaskResultSettlementRecord) -> Result<bool> {
+    let result: Option<String> = tx
+        .query_row(
+            "SELECT payload_json FROM messages WHERE message_id = ?1",
+            [&record.message_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(result) = result else {
+        return Ok(false);
+    };
+    let result: MessageEnvelope = serde_json::from_str(&result)?;
+    let Some(reply_id) = crate::wake_contract::agent_message_reply_reference(&result) else {
+        return Ok(false);
+    };
+    let status: Option<String> = tx
+        .query_row(
+            "SELECT status FROM queue_entries WHERE message_id = ?1",
+            [reply_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(status.as_deref() == Some("dropped"))
+}
+
+fn settle_invalid_or_stale_tx(
+    tx: &Transaction<'_>,
+    record: &mut TaskResultSettlementRecord,
+    now: DateTime<Utc>,
+) -> Result<bool> {
+    record.state = TaskResultSettlementState::Settled;
+    record.disposition = Some(TaskResultSettlementDisposition::InvalidOrStale);
+    record.settled_at = Some(now);
+    record.updated_at = now;
+    record.next_recheck_at = None;
+    update_tx(tx, record)
+}
+
+pub(crate) enum RecoverySnapshotScope {
+    NormalInput,
+    RecoveryRoot(String),
+    Invalid,
+}
+
+pub(crate) fn recovery_snapshot_scope_tx(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+    activation_id: &str,
+) -> Result<RecoverySnapshotScope> {
+    recovery_snapshot_scope_read(&TaskResultSourceRead::new(tx, agent_id), activation_id)
+}
+
+fn recovery_snapshot_scope_read(
+    read: &TaskResultSourceRead<'_, '_>,
+    activation_id: &str,
+) -> Result<RecoverySnapshotScope> {
+    use crate::types::{AdmissionContext, AuthorityClass, MessageDeliverySurface, MessageOrigin};
+    let agent_id = read.agent_id;
+    let Some(attempt) = read.attempt(activation_id)? else {
+        return Ok(RecoverySnapshotScope::NormalInput);
+    };
+    let Some(source_id) = attempt.source_message_id.as_deref() else {
+        return Ok(RecoverySnapshotScope::NormalInput);
+    };
+    let Some(source) = read.message(source_id)? else {
+        return Ok(RecoverySnapshotScope::NormalInput);
+    };
+    if !matches!(&source.origin, MessageOrigin::System { subsystem } if subsystem == "task_result_recovery")
+    {
+        return Ok(RecoverySnapshotScope::NormalInput);
+    }
+    if attempt.state != crate::domain::execution_protocol::ExecutionAttemptState::Open
+        || source.agent_id != agent_id
+        || source.authority_class != AuthorityClass::RuntimeInstruction
+        || source.delivery_surface != Some(MessageDeliverySurface::RuntimeSystem)
+        || source.admission_context != Some(AdmissionContext::RuntimeOwned)
+    {
+        return Ok(RecoverySnapshotScope::Invalid);
+    }
+    let mut root = attempt;
+    let mut seen = std::collections::BTreeSet::from([root.attempt_id.clone()]);
+    while let Some(prior_id) = root.recovery_of_attempt_id.as_deref() {
+        let Some(prior) = read.attempt(prior_id)? else {
+            return Ok(RecoverySnapshotScope::Invalid);
+        };
+        if prior.source_message_id != root.source_message_id {
+            break;
+        }
+        if seen.len() >= 64
+            || !seen.insert(prior.attempt_id.clone())
+            || prior.binding != root.binding
+            || prior.state != crate::domain::execution_protocol::ExecutionAttemptState::Interrupted
+        {
+            return Ok(RecoverySnapshotScope::Invalid);
+        }
+        root = prior;
+    }
+    Ok(RecoverySnapshotScope::RecoveryRoot(root.attempt_id.clone()))
+}
+
+impl TaskResultSettlementRepository<'_> {
+    /// Ineligible recovery roots must not reserve snapshot slots or bytes.
+    /// Normal authorized input can still deliver a paused result.
+    #[cfg(test)]
+    pub(crate) fn recovery_snapshot_candidates_for_owner(
+        &self,
+        agent_id: &str,
+        work_item_id: Option<&str>,
+        activation_id: &str,
+        now: DateTime<Utc>,
+        limit: usize,
+    ) -> Result<Vec<TaskResultSettlementRecord>> {
+        self.db.transaction(|tx| {
+            recovery_snapshot_candidates_for_owner_tx(
+                tx,
+                agent_id,
+                work_item_id,
+                activation_id,
+                now,
+                limit,
+            )
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn filter_recovery_snapshot_candidates(
+        &self,
+        agent_id: &str,
+        activation_id: &str,
+        records: &[TaskResultSettlementRecord],
+        now: DateTime<Utc>,
+    ) -> Result<Vec<TaskResultSettlementRecord>> {
+        self.db.transaction(|tx| {
+            Ok(
+                filter_recovery_snapshot_candidates_tx(tx, agent_id, activation_id, records, now)?
+                    .into_iter()
+                    .map(std::borrow::Cow::into_owned)
+                    .collect(),
+            )
+        })
+    }
+}
+
+/// Budget is charged with the selected snapshot, not scanner probes or fallback
+/// hops. Reload after charging so the admission write preserves retry metadata.
+fn charge_selected_recovery_tx(
+    tx: &Transaction<'_>,
+    record: &mut TaskResultSettlementRecord,
+    activation_id: &str,
+    now: DateTime<Utc>,
+) -> Result<bool> {
+    let root = match recovery_snapshot_scope_tx(tx, &record.agent_id, activation_id)? {
+        RecoverySnapshotScope::NormalInput => return Ok(record.recovery_paused_at.is_none()),
+        RecoverySnapshotScope::Invalid => return Ok(false),
+        RecoverySnapshotScope::RecoveryRoot(root) => root,
+    };
+    if !charge_recovery_admission_tx(tx, &record.result_identity, &root, now)? {
+        return Ok(false);
+    }
+    *record = latest_for_message_tx(tx, &record.message_id)?
+        .ok_or_else(|| anyhow::anyhow!("charged result disappeared during snapshot admission"))?;
+    Ok(true)
+}
+
+fn interrupted_predecessor_owns_record_tx(
+    tx: &Transaction<'_>,
+    record: &TaskResultSettlementRecord,
+    activation_id: &str,
+    source_message_id: &str,
+) -> Result<bool> {
+    interrupted_predecessor_matches_tx(tx, record, activation_id, Some(source_message_id))
+}
+
+fn interrupted_predecessor_matches_tx(
+    tx: &Transaction<'_>,
+    record: &TaskResultSettlementRecord,
+    activation_id: &str,
+    source_message_id: Option<&str>,
+) -> Result<bool> {
+    // Read only the bindings from a scoped, interrupted predecessor and an
+    // open successor. Different durable wire forms can express the same binding.
+    let mut query = tx.prepare_cached(
+        "SELECT json_extract(prior.payload_json,'$.binding'),
+                json_extract(current.payload_json,'$.binding')
+           FROM execution_protocol_attempts current
+           JOIN execution_protocol_attempts prior
+             ON prior.agent_id=current.agent_id AND prior.attempt_id=?3
+           WHERE current.agent_id=?1 AND current.attempt_id=?2
+             AND current.lifecycle_state='open' AND prior.lifecycle_state='interrupted'
+             AND current.recovery_of_attempt_id=prior.attempt_id
+             AND json_extract(current.payload_json,'$.agent_id')=?1
+             AND json_extract(prior.payload_json,'$.agent_id')=?1
+             AND json_extract(current.payload_json,'$.state')='open'
+             AND json_extract(prior.payload_json,'$.state')='interrupted'
+             AND json_extract(current.payload_json,'$.recovery_of_attempt_id')=prior.attempt_id
+             AND (?4 IS NULL OR json_extract(current.payload_json,'$.source_message_id')=?4)
+             AND json_extract(prior.payload_json,'$.source_message_id')
+                   IS json_extract(current.payload_json,'$.source_message_id')",
+    )?;
+    let mut rows = query.query(params![
+        record.agent_id,
+        activation_id,
+        record.activation_id,
+        source_message_id
+    ])?;
+    let Some(row) = rows.next()? else {
+        return Ok(false);
+    };
+    let decode = |index| -> Result<Option<StoredExecutionBinding>> {
+        let Ok(payload) = row.get_ref(index)?.as_str() else {
+            return Ok(None);
+        };
+        Ok(serde_json::from_str(payload).ok())
+    };
+    let (Some(prior), Some(current)) = (decode(0)?, decode(1)?) else {
+        return Ok(false);
+    };
+    Ok(prior.matches_in_agent(&current, &record.agent_id))
+}
+
+fn reply_admission_attempt_tx(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+    activation_id: &str,
+) -> Result<Option<crate::domain::execution_protocol::ExecutionAttempt>> {
+    let mut query = tx.prepare(
+        "SELECT payload_json FROM execution_protocol_attempts
+         WHERE agent_id = ?1 AND attempt_id = ?2",
+    )?;
+    let mut rows = query.query(params![agent_id, activation_id])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let payload = row.get_ref(0)?.as_str()?;
+    serde_json::from_str(payload).map(Some).map_err(Into::into)
+}
+
+fn reply_admission_policy_tx(
+    tx: &Transaction<'_>,
+    agent: &str,
+    owner: Option<&str>,
+    activation: &str,
+) -> Result<(bool, bool)> {
+    // Scalar predicate only: no unbounded Attempt/Message material in a writer.
+    let policy = tx
+        .query_row(
+            "SELECT
+           a.lifecycle_state='open'
+           AND json_extract(a.payload_json,'$.agent_id')=?1
+           AND json_extract(a.payload_json,'$.state')='open'
+           AND (
+             (json_extract(a.payload_json,'$.binding.kind')='work_item'
+               AND json_extract(a.payload_json,'$.binding.work_item_id') IS ?3)
+             OR (json_extract(a.payload_json,'$.binding.kind')='agent_lifecycle'
+               AND json_extract(a.payload_json,'$.binding.agent_id')=?1 AND ?3 IS NULL)
+             OR (json_extract(a.payload_json,'$.binding.kind')='agent'
+               AND json_extract(a.payload_json,'$.binding.agent_id')=?1
+               AND json_type(a.payload_json,'$.binding.attribution')='object'
+               AND json_extract(a.payload_json,'$.binding.attribution.work_item_id') IS ?3
+               AND COALESCE(json_type(a.payload_json,'$.binding.attribution.work_item_id'),'null')
+                     IN ('null','text')
+               AND (?3 IS NOT NULL
+                 OR json_extract(a.payload_json,'$.binding.attribution.interaction_id') IS NULL)
+               AND COALESCE(json_type(a.payload_json,'$.binding.attribution.interaction_id'),'null')
+                     IN ('null','text'))
+           )
+           AND EXISTS(SELECT 1 FROM turn_records t
+             WHERE t.agent_id=?1 AND t.current_work_item_id IS ?3 AND t.terminal_kind IS NULL
+               AND t.trigger_message_id=json_extract(a.payload_json,'$.source_message_id')
+               AND EXISTS(SELECT 1 FROM json_each(t.payload_json,'$.input_message_ids') input
+                 WHERE input.value=t.trigger_message_id)),
+           COALESCE(json_extract(m.payload_json,'$.kind')='internal_followup'
+             AND json_extract(m.payload_json,'$.delivery_surface')='runtime_system'
+             AND json_extract(m.payload_json,'$.admission_context')='runtime_owned'
+             AND json_type(m.payload_json,'$.routing_context')='object'
+             AND json_type(m.payload_json,'$.metadata.agent_message_delivery') IS NOT NULL,0)
+         FROM execution_protocol_attempts a
+         LEFT JOIN messages m ON m.message_id=json_extract(a.payload_json,'$.source_message_id')
+         WHERE a.agent_id=?1 AND a.attempt_id=?2",
+            params![agent, activation, owner],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    Ok(policy.unwrap_or((true, false)))
+}
+
+fn records_tx(
+    tx: &Transaction<'_>,
+    sql: &str,
+    params: impl rusqlite::Params,
+) -> Result<Vec<TaskResultSettlementRecord>> {
+    let mut statement = tx.prepare(sql)?;
+    let rows = statement.query_map(params, |row| row.get::<_, String>(0))?;
+    rows.map(|row| serde_json::from_str(&row?).map_err(Into::into))
+        .collect()
+}
+
+#[cfg(test)]
+fn reply_message_candidates_tx(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+    work_item_id: Option<&str>,
+    message_id: &str,
+    limit: usize,
+) -> Result<Vec<TaskResultSettlementRecord>> {
+    // A shared body is not a shared grant. Only this owner's task or this
+    // owner's resolved exact waiter authorizes each individual identity.
+    let records = records_tx(
+        tx,
+        "SELECT settlements.payload_json FROM task_result_settlements settlements
+         JOIN messages ON messages.message_id = settlements.message_id
+         WHERE settlements.agent_id = ?1
+           AND (settlements.work_item_id IS ?2 OR settlements.task_id IN (
+             SELECT json_extract(wake.value, '$.task_id')
+             FROM wait_conditions AS waits, json_each(waits.wake_sources_json) AS wake
+             WHERE waits.agent_id = ?1 AND waits.work_item_id IS ?2
+               AND waits.status = 'resolved' AND waits.kind = 'task'
+               AND waits.trigger_message_id = ?3
+               AND json_extract(wake.value, '$.kind') = 'task_result'
+           ))
+           AND json_extract(messages.payload_json, '$.metadata.task_detail.message_id') = ?3
+           AND json_extract(messages.payload_json, '$.metadata.task_kind') = 'agent_message_wait'
+           AND json_extract(messages.payload_json, '$.metadata.task_status') = 'completed'
+           AND json_extract(messages.payload_json, '$.metadata.task_detail.reply_content_source') = 'original_message'
+           AND settlements.state != 'settled'
+         ORDER BY CASE settlements.state WHEN 'caller_admitted' THEN 0 ELSE 1 END,
+                  CASE WHEN settlements.task_id IN (
+                    SELECT json_extract(wake.value, '$.task_id')
+                    FROM wait_conditions AS waits, json_each(waits.wake_sources_json) AS wake
+                    WHERE waits.agent_id = ?1 AND waits.work_item_id IS ?2
+                      AND waits.status = 'resolved' AND waits.kind = 'task'
+                      AND waits.trigger_message_id = ?3
+                      AND json_extract(wake.value, '$.kind') = 'task_result'
+                  ) THEN 0 ELSE 1 END,
+                  settlements.created_at ASC, settlements.result_identity ASC
+         LIMIT ?4",
+        params![agent_id, work_item_id, message_id, limit.min(64) as i64],
+    )?;
+    let mut eligible = Vec::new();
+    for record in records {
+        let payload: String = tx.query_row(
+            "SELECT payload_json FROM messages WHERE message_id = ?1",
+            [&record.message_id],
+            |row| row.get(0),
+        )?;
+        let message: MessageEnvelope = serde_json::from_str(&payload)?;
+        if message.agent_id == agent_id
+            && message.task_id.as_deref() == Some(record.task_id.as_str())
+            && crate::wake_contract::agent_message_reply_reference(&message) == Some(message_id)
+        {
+            eligible.push(record);
+        }
+    }
+    Ok(eligible)
+}
+
+#[cfg(test)]
+fn unsettled_for_owner_tx(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+    work_item_id: Option<&str>,
+    selected: Option<&std::collections::BTreeSet<String>>,
+    limit: usize,
+) -> Result<Vec<TaskResultSettlementRecord>> {
+    records_tx(
+        tx,
+        "SELECT payload_json
+         FROM task_result_settlements
+         WHERE agent_id = ?1
+           AND work_item_id IS ?2
+           AND (?4 IS NULL OR result_identity IN (SELECT value FROM json_each(?4)))
+           AND NOT EXISTS (
+             SELECT 1 FROM messages
+             WHERE messages.message_id = task_result_settlements.message_id
+               AND json_extract(messages.payload_json, '$.metadata.task_kind') = 'agent_message_wait'
+               AND json_extract(messages.payload_json, '$.metadata.task_status') = 'completed'
+               AND json_extract(messages.payload_json, '$.metadata.task_detail.reply_content_source') = 'original_message'
+               AND json_extract(messages.payload_json, '$.metadata.task_detail.message_id') IS NOT NULL
+           )
+           AND (
+             state = 'persisted_pending'
+             OR (
+               state = 'caller_admitted'
+               AND NOT EXISTS (
+                 SELECT 1
+                 FROM execution_protocol_attempts attempts
+                 WHERE attempts.agent_id = task_result_settlements.agent_id
+                   AND attempts.attempt_id = task_result_settlements.activation_id
+                   AND attempts.lifecycle_state = 'open'
+               )
+             )
+           )
+         ORDER BY created_at ASC, result_identity ASC
+         LIMIT ?3",
+        params![
+            agent_id,
+            work_item_id,
+            limit as i64,
+            selected.map(serde_json::to_string).transpose()?,
+        ],
+    )
+}
+
+pub(crate) fn settle_activation_tx(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+    activation_id: &str,
+    disposition: TaskResultSettlementDisposition,
+    now: DateTime<Utc>,
+) -> Result<usize> {
+    prepare_settle_activation_tx(
+        tx,
+        agent_id,
+        activation_id,
+        disposition,
+        now,
+        TaskResultWriteLimits::default(),
+    )?
+    .execute()?
+    .into_count()
+}
+
+#[cfg(holon_lib_test_shard = "e")]
+#[cfg(test)]
+mod projection_tests;
+
+#[cfg(test)]
+pub(crate) fn non_reply_source_matches_owner_tx(
+    tx: &Transaction<'_>,
+    record: &TaskResultSettlementRecord,
+) -> Result<bool> {
+    non_reply_source_matches_owner_read(&TaskResultSourceRead::new(tx, &record.agent_id), record)
+}
+
+fn non_reply_source_matches_owner_read(
+    read: &TaskResultSourceRead<'_, '_>,
+    record: &TaskResultSettlementRecord,
+) -> Result<bool> {
+    read.validate_cut(read.tx, &record.agent_id)?;
+    let task_matches = if read.resolver.is_some() {
+        read.non_reply_task_matches(record)?
+    } else {
+        full_non_reply_task_matches(read, record)?
+    };
+    if !task_matches {
+        return Ok(false);
+    }
+    let Some(message) = read.message(&record.message_id)? else {
+        return Ok(false);
+    };
+    Ok(message.kind == crate::types::MessageKind::TaskResult
+        && message.agent_id == record.agent_id
+        && message.work_item_id == record.work_item_id
+        && message.task_id.as_deref() == Some(record.task_id.as_str())
+        && matches!(
+            &message.origin,
+            crate::types::MessageOrigin::Task { task_id } if task_id == &record.task_id
+        )
+        && message.authority_class == crate::types::AuthorityClass::RuntimeInstruction
+        && message.delivery_surface == Some(crate::types::MessageDeliverySurface::TaskRejoin)
+        && message.admission_context == Some(crate::types::AdmissionContext::RuntimeOwned)
+        && crate::wake_contract::agent_message_reply_reference(&message).is_none())
+}
+
+fn full_non_reply_task_matches(
+    read: &TaskResultSourceRead<'_, '_>,
+    record: &TaskResultSettlementRecord,
+) -> Result<bool> {
+    let Some(task) = matching_durable_task_read(read, record)? else {
+        return Ok(false);
+    };
+    non_reply_task_matches(&task, record)
+}
+
+pub(crate) fn non_reply_task_matches(
+    task: &TaskRecord,
+    record: &TaskResultSettlementRecord,
+) -> Result<bool> {
+    Ok(
+        (task.kind == crate::types::TaskKind::CommandTask || task.is_child_agent_task())
+            && task.id == record.task_id
+            && task.agent_id == record.agent_id
+            && task.work_item_id == record.work_item_id
+            && serde_json::to_value(&task.status)?.as_str() == Some(record.task_status.as_str())
+            && task.parent_message_id.as_deref() == Some(record.message_id.as_str())
+            && task.rejoin_fence().is_ok_and(|fence| {
+                fence.generation == record.rejoin_generation && fence.source == record.source
+            }),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn reply_source_is_consumed_for_owner_tx(
+    tx: &Transaction<'_>,
+    record: &TaskResultSettlementRecord,
+) -> Result<bool> {
+    reply_source_consumption_matches_tx(tx, record, true)
+}
+
+#[cfg(test)]
+pub(crate) fn reply_source_is_consumed_tx(
+    tx: &Transaction<'_>,
+    record: &TaskResultSettlementRecord,
+) -> Result<bool> {
+    reply_source_consumption_matches_tx(tx, record, false)
+}
+
+#[cfg(test)]
+pub(crate) fn reply_source_is_recoverable_tx(
+    tx: &Transaction<'_>,
+    record: &TaskResultSettlementRecord,
+) -> Result<bool> {
+    TaskResultSourceRead::new(tx, &record.agent_id).reply_source_recoverable(record)
+}
+
+/// An existing qualified holder, not a new body copy or eligibility cache.
+pub(crate) struct TaskResultSourceLoan {
+    fact: Arc<QualifiedInputEvidence>,
+    capture: Arc<CapturedInputEvidence>,
+}
+
+impl TaskResultSourceLoan {
+    pub(crate) fn new(
+        fact: Arc<QualifiedInputEvidence>,
+        capture: Arc<CapturedInputEvidence>,
+    ) -> Self {
+        Self { fact, capture }
+    }
+}
+
+type SourceResolve<'a> =
+    dyn Fn(InputEvidenceFamily, &str) -> Result<Option<TaskResultSourceLoan>> + 'a;
+
+pub(crate) struct TaskResultTaskLoan {
+    cut: *const (),
+    fact: Arc<QualifiedTaskFact>,
+    capture: Arc<CapturedTasks>,
+}
+
+impl TaskResultTaskLoan {
+    pub(crate) fn new(
+        tx: &Transaction<'_>,
+        fact: Arc<QualifiedTaskFact>,
+        capture: Arc<CapturedTasks>,
+    ) -> Self {
+        Self {
+            cut: std::ptr::from_ref(tx).cast(),
+            fact,
+            capture,
+        }
+    }
+}
+
+type TaskSourceResolve<'a> = dyn Fn(&str) -> Result<Option<TaskResultTaskLoan>> + 'a;
+
+enum SourceTask {
+    Owned(Rc<TaskRecord>),
+    Loan(TaskResultTaskLoan),
+}
+
+impl std::ops::Deref for SourceTask {
+    type Target = TaskRecord;
+    fn deref(&self) -> &TaskRecord {
+        match self {
+            Self::Owned(task) => task,
+            Self::Loan(loan) => match &loan.fact.fact {
+                CanonicalTaskFact::Task(task) => task,
+                _ => unreachable!("validated Task source family"),
+            },
+        }
+    }
+}
+
+enum SourceScopeRead<'a> {
+    #[cfg(test)]
+    Owned(super::context_inputs::ContextScopeRead<'a>),
+    Borrowed(&'a super::context_inputs::ContextScopeRead<'a>),
+}
+
+impl SourceScopeRead<'_> {
+    fn validate(&self, tx: &Transaction<'_>, scope: &InputEvidenceScope) -> Result<()> {
+        match self {
+            #[cfg(test)]
+            Self::Owned(read) => read.validate_identity_scope(tx, scope),
+            Self::Borrowed(read) => read.validate_identity_scope(tx, scope),
+        }
+    }
+}
+
+/// Call-stack loan only: never store a callback borrowing an IdleRead in itself.
+pub(crate) struct TaskResultSourceResolver<'a, 'connection> {
+    tx: &'a Transaction<'connection>,
+    scope: &'a InputEvidenceScope,
+    scope_read: SourceScopeRead<'a>,
+    resolve: &'a SourceResolve<'a>,
+    resolve_task: Option<&'a TaskSourceResolve<'a>>,
+}
+
+impl<'a, 'connection> TaskResultSourceResolver<'a, 'connection> {
+    #[cfg(test)]
+    pub(crate) fn new(
+        tx: &'a Transaction<'connection>,
+        scope: &'a InputEvidenceScope,
+        resolve: &'a SourceResolve<'a>,
+    ) -> Result<Self> {
+        Ok(Self {
+            tx,
+            scope,
+            scope_read: SourceScopeRead::Owned(
+                super::context_inputs::ContextDurableRead::new(tx, &scope.agent_id).scope_read()?,
+            ),
+            resolve,
+            resolve_task: None,
+        })
+    }
+
+    pub(crate) fn with_scope_read(
+        tx: &'a Transaction<'connection>,
+        scope: &'a InputEvidenceScope,
+        scope_read: &'a super::context_inputs::ContextScopeRead<'a>,
+        resolve: &'a SourceResolve<'a>,
+    ) -> Result<Self> {
+        scope_read.validate_identity_scope(tx, scope)?;
+        Ok(Self {
+            tx,
+            scope,
+            scope_read: SourceScopeRead::Borrowed(scope_read),
+            resolve,
+            resolve_task: None,
+        })
+    }
+
+    pub(crate) fn with_task_source(mut self, resolve: &'a TaskSourceResolve<'a>) -> Self {
+        self.resolve_task = Some(resolve);
+        self
+    }
+
+    fn task_loan(&self, id: &str) -> Result<Option<TaskResultTaskLoan>> {
+        self.validate(self.tx, &self.scope.agent_id)?;
+        let Some(resolve) = self.resolve_task else {
+            return Ok(None);
+        };
+        let loan = resolve(id)?;
+        self.validate(self.tx, &self.scope.agent_id)?;
+        let Some(loan) = loan else {
+            return Ok(None);
+        };
+        ensure!(
+            loan.cut == std::ptr::from_ref(self.tx).cast()
+                && loan.capture.scope == *self.scope
+                && loan.fact.locator.scope == *self.scope
+                && loan.fact.locator.key.family == TaskFamily::Task
+                && loan.fact.locator.key.id == id,
+            "Task source loan scope or selector changed"
+        );
+        ensure!(
+            loan.capture
+                .lookup(&loan.fact.locator.key)?
+                .is_some_and(|fact| Arc::ptr_eq(fact, &loan.fact)),
+            "Task source loan omitted its qualified capture"
+        );
+        super::task_snapshot::validate_task_domain_observation_with_scope_tx(
+            self.tx,
+            self.scope,
+            loan.capture.revision,
+            match &self.scope_read {
+                #[cfg(test)]
+                SourceScopeRead::Owned(read) => read,
+                SourceScopeRead::Borrowed(read) => read,
+            },
+        )?;
+        Ok(Some(loan))
+    }
+
+    fn validate(&self, tx: &Transaction<'_>, agent_id: &str) -> Result<()> {
+        ensure!(
+            std::ptr::eq(self.tx, tx) && self.scope.agent_id == agent_id,
+            "task result source resolver belongs to another cut or agent"
+        );
+        self.scope_read.validate(tx, self.scope)
+    }
+
+    fn loan(&self, family: InputEvidenceFamily, id: &str) -> Result<Option<TaskResultSourceLoan>> {
+        self.validate(self.tx, &self.scope.agent_id)?;
+        let loan = (self.resolve)(family, id)?;
+        self.validate(self.tx, &self.scope.agent_id)?;
+        let Some(loan) = loan else {
+            return Ok(None);
+        };
+        ensure!(
+            loan.fact.locator.scope == *self.scope
+                && loan.capture.scope == *self.scope
+                && loan.fact.locator.key.family == family
+                && loan.fact.locator.key.id == id,
+            "task result source loan scope or selector changed"
+        );
+        ensure!(
+            loan.capture
+                .lookup_borrowed(family, id)?
+                .is_some_and(|fact| Arc::ptr_eq(fact, &loan.fact)),
+            "task result source loan omitted its qualified capture"
+        );
+        ensure!(
+            super::input_evidence_snapshot::qualified_source_body_matches_tx(self.tx, &loan.fact)?,
+            "task result source loan canonical body changed"
+        );
+        Ok(Some(loan))
+    }
+}
+
+pub(super) enum SourceBody<T> {
+    Owned(T),
+    Loan(TaskResultSourceLoan),
+}
+
+pub(super) trait SourceRecord {
+    fn from_fact(fact: &QualifiedInputEvidence) -> Option<&Self>;
+}
+
+impl SourceRecord for MessageEnvelope {
+    fn from_fact(fact: &QualifiedInputEvidence) -> Option<&Self> {
+        match &fact.record {
+            PreparedInputEvidence::Message(message) => Some(message),
+            _ => None,
+        }
+    }
+}
+
+impl SourceRecord for TurnRecord {
+    fn from_fact(fact: &QualifiedInputEvidence) -> Option<&Self> {
+        match &fact.record {
+            PreparedInputEvidence::Turn(turn) => Some(turn),
+            _ => None,
+        }
+    }
+}
+
+impl<T: SourceRecord> std::ops::Deref for SourceBody<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        match self {
+            Self::Owned(record) => record,
+            Self::Loan(loan) => T::from_fact(&loan.fact).expect("validated source loan family"),
+        }
+    }
+}
+
+impl<T: SourceRecord> SourceBody<T> {
+    fn into_owned(self) -> Result<T> {
+        match self {
+            Self::Owned(record) => Ok(record),
+            Self::Loan(_) => bail!("a source body loan cannot become a writer body"),
+        }
+    }
+}
+
+struct AdmittedSourceMetadata<T> {
+    payload_digest: [u8; 32],
+    record: Rc<T>,
+}
+
+/// Only the material nonreply path uses this owning scalar projection.
+/// Typed top-level decoding retains TaskRecord's aliases, duplicate-field and
+/// timestamp checks. Non-null recovery falls back to the full Task decoder.
+#[derive(Deserialize)]
+struct NonReplyTaskIdentity {
+    id: String,
+    #[serde(alias = "session_id")]
+    agent_id: String,
+    kind: crate::types::TaskKind,
+    status: crate::types::TaskStatus,
+    #[serde(rename = "created_at")]
+    _created_at: DateTime<Utc>,
+    #[serde(rename = "updated_at")]
+    _updated_at: DateTime<Utc>,
+    parent_message_id: Option<String>,
+    work_item_id: Option<String>,
+    #[serde(rename = "summary")]
+    _summary: Option<SourceJsonString>,
+    detail: Option<NonReplyTaskFence>,
+    #[serde(rename = "recovery")]
+    _recovery: Option<()>,
+}
+
+impl NonReplyTaskIdentity {
+    fn matches(&self, record: &TaskResultSettlementRecord) -> bool {
+        use crate::{
+            domain::execution_protocol::TaskRejoinSource,
+            types::{TaskKind, TaskStatus},
+        };
+        let Some(fence) = &self.detail else {
+            return false;
+        };
+        let source_matches = match (
+            &fence.parent_turn_id,
+            &fence.command_creation_id,
+            &record.source,
+        ) {
+            (Some(parent), None, TaskRejoinSource::ParentTurn { parent_turn_id }) => {
+                !parent.is_empty() && parent == parent_turn_id
+            }
+            (
+                None,
+                Some(creation),
+                TaskRejoinSource::CommandCreation {
+                    command_creation_id,
+                },
+            ) => {
+                self.kind == TaskKind::CommandTask
+                    && creation == &self.id
+                    && creation == command_creation_id
+            }
+            _ => false,
+        };
+        self.id == record.task_id
+            && self.agent_id == record.agent_id
+            && self.work_item_id == record.work_item_id
+            && self.parent_message_id.as_deref() == Some(record.message_id.as_str())
+            && (matches!(self.kind, TaskKind::CommandTask | TaskKind::ChildAgentTask)
+                || (self.kind == TaskKind::ActorInvocation
+                    && fence.created_new_subagent
+                    && fence.has_child_id))
+            && matches!(
+                self.status,
+                TaskStatus::Completed
+                    | TaskStatus::Failed
+                    | TaskStatus::Cancelled
+                    | TaskStatus::Interrupted
+            )
+            && match self.status {
+                TaskStatus::Completed => record.task_status == "completed",
+                TaskStatus::Failed => record.task_status == "failed",
+                TaskStatus::Cancelled => record.task_status == "cancelled",
+                TaskStatus::Interrupted => record.task_status == "interrupted",
+                _ => false,
+            }
+            && !self.id.is_empty()
+            && fence
+                .rejoin_obligation_id
+                .as_ref()
+                .is_none_or(|id| id == &self.id)
+            && fence.rejoin_generation > 0
+            && fence.rejoin_generation == record.rejoin_generation
+            && source_matches
+    }
+}
+
+struct NonReplyTaskFence {
+    created_new_subagent: bool,
+    has_child_id: bool,
+    rejoin_obligation_id: Option<String>,
+    rejoin_generation: u64,
+    parent_turn_id: Option<String>,
+    command_creation_id: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for NonReplyTaskFence {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        use serde::de::{Error, MapAccess, Visitor};
+        #[derive(Deserialize)]
+        #[serde(field_identifier, rename_all = "snake_case")]
+        enum Field {
+            CreatedNewSubagent,
+            ChildAgentId,
+            TaskRejoin,
+            RejoinObligationId,
+            RejoinGeneration,
+            ParentTurnId,
+            CommandCreationId,
+            #[serde(other)]
+            Other,
+        }
+        struct FenceVisitor;
+        impl<'de> Visitor<'de> for FenceVisitor {
+            type Value = NonReplyTaskFence;
+            fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                fmt.write_str("a task detail object")
+            }
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut compact = false;
+                let mut created_new_subagent = None;
+                let mut has_child_id = None;
+                let mut obligation = None;
+                let mut generation = None;
+                let mut parent = None;
+                let mut creation = None;
+                while let Some(field) = map.next_key::<Field>()? {
+                    match field {
+                        Field::CreatedNewSubagent => {
+                            if created_new_subagent.is_some() {
+                                return Err(A::Error::duplicate_field("created_new_subagent"));
+                            }
+                            created_new_subagent = Some(map.next_value::<bool>()?);
+                        }
+                        Field::ChildAgentId => {
+                            if has_child_id.is_some() {
+                                return Err(A::Error::duplicate_field("child_agent_id"));
+                            }
+                            map.next_value::<SourceJsonString>()?;
+                            has_child_id = Some(true);
+                        }
+                        Field::TaskRejoin => {
+                            if compact || !map.next_value::<bool>()? {
+                                return Err(A::Error::custom("invalid task_rejoin"));
+                            }
+                            compact = true;
+                        }
+                        Field::RejoinObligationId => {
+                            if obligation.is_some() {
+                                return Err(A::Error::duplicate_field("rejoin_obligation_id"));
+                            }
+                            obligation = Some(map.next_value::<String>()?);
+                        }
+                        Field::RejoinGeneration => {
+                            if generation.is_some() {
+                                return Err(A::Error::duplicate_field("rejoin_generation"));
+                            }
+                            generation = Some(map.next_value::<u64>()?);
+                        }
+                        Field::ParentTurnId => {
+                            if parent.is_some() {
+                                return Err(A::Error::duplicate_field("parent_turn_id"));
+                            }
+                            // Explicit null is not absence. The full decoder handles
+                            // noncanonical/duplicate fence fields rather than coercing.
+                            parent = Some(map.next_value::<String>()?);
+                        }
+                        Field::CommandCreationId => {
+                            if creation.is_some() {
+                                return Err(A::Error::duplicate_field("command_creation_id"));
+                            }
+                            creation = Some(map.next_value::<String>()?);
+                        }
+                        Field::Other => {
+                            map.next_value::<SourceJsonValue>()?;
+                        }
+                    }
+                }
+                let rejoin_generation = match (compact, obligation.is_some(), generation) {
+                    (true, false, None) => 1,
+                    (false, true, Some(n)) => n,
+                    _ => return Err(A::Error::custom("ambiguous or missing creator")),
+                };
+                Ok(NonReplyTaskFence {
+                    created_new_subagent: created_new_subagent.unwrap_or(false),
+                    has_child_id: has_child_id.unwrap_or(false),
+                    rejoin_obligation_id: obligation,
+                    rejoin_generation,
+                    parent_turn_id: parent,
+                    command_creation_id: creation,
+                })
+            }
+        }
+        deserializer.deserialize_map(FenceVisitor)
+    }
+}
+
+/// Validate discarded detail values like Value (including number range and
+/// nested JSON), without constructing an owning Value tree. IgnoredAny alone
+/// would accept out-of-range numbers which TaskRecord.detail rejects.
+struct SourceJsonValue;
+struct SourceJsonString;
+
+impl<'de> Deserialize<'de> for SourceJsonString {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct StringVisitor;
+        impl serde::de::Visitor<'_> for StringVisitor {
+            type Value = SourceJsonString;
+            fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                fmt.write_str("a string")
+            }
+            fn visit_str<E: serde::de::Error>(
+                self,
+                _: &str,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(SourceJsonString)
+            }
+        }
+        deserializer.deserialize_str(StringVisitor)
+    }
+}
+
+impl<'de> Deserialize<'de> for SourceJsonValue {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct ValueVisitor;
+        impl<'de> serde::de::Visitor<'de> for ValueVisitor {
+            type Value = SourceJsonValue;
+            fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                fmt.write_str("a JSON value")
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+                Ok(SourceJsonValue)
+            }
+            fn visit_bool<E: serde::de::Error>(
+                self,
+                _: bool,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(SourceJsonValue)
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> std::result::Result<Self::Value, E> {
+                Ok(SourceJsonValue)
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> std::result::Result<Self::Value, E> {
+                Ok(SourceJsonValue)
+            }
+            fn visit_f64<E: serde::de::Error>(
+                self,
+                value: f64,
+            ) -> std::result::Result<Self::Value, E> {
+                if !value.is_finite() {
+                    return Err(E::custom("number out of range"));
+                }
+                Ok(SourceJsonValue)
+            }
+            fn visit_str<E: serde::de::Error>(
+                self,
+                _: &str,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(SourceJsonValue)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                while seq.next_element::<SourceJsonValue>()?.is_some() {}
+                Ok(SourceJsonValue)
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                while map.next_key::<SourceJsonString>()?.is_some() {
+                    map.next_value::<SourceJsonValue>()?;
+                }
+                Ok(SourceJsonValue)
+            }
+        }
+        deserializer.deserialize_any(ValueVisitor)
+    }
+}
+
+struct SourceMetadata {
+    tasks: BTreeMap<String, AdmittedSourceMetadata<TaskRecord>>,
+    deliveries: BTreeMap<
+        (String, String),
+        AdmittedSourceMetadata<crate::types::AgentMessageDeliveryRecord>,
+    >,
+}
+
+struct NonReplySourceMetadata {
+    tasks: BTreeMap<String, AdmittedSourceMetadata<NonReplyTaskIdentity>>,
+}
+
+/// Reuse typed metadata only inside one read-only SQL cut.
+/// Every access still reads current SQL witnesses; eligibility is never cached.
+/// Writers enter through the independent `_tx` functions, never a shared reader.
+pub(crate) struct TaskResultSourceRead<'a, 'connection> {
+    tx: &'a Transaction<'connection>,
+    agent_id: &'a str,
+    attempts:
+        RefCell<BTreeMap<String, Option<Rc<crate::domain::execution_protocol::ExecutionAttempt>>>>,
+    shared_attempts: Option<
+        &'a RefCell<
+            BTreeMap<String, Option<Rc<crate::domain::execution_protocol::ExecutionAttempt>>>,
+        >,
+    >,
+    metadata: RefCell<Option<SourceMetadata>>,
+    shared_metadata: Option<&'a RefCell<Option<SourceMetadata>>>,
+    non_reply_metadata: RefCell<Option<NonReplySourceMetadata>>,
+    shared_non_reply_metadata: Option<&'a RefCell<Option<NonReplySourceMetadata>>>,
+    resolver: Option<&'a TaskResultSourceResolver<'a, 'connection>>,
+}
+
+impl<'a, 'connection> TaskResultSourceRead<'a, 'connection> {
+    pub(crate) fn new(tx: &'a Transaction<'connection>, agent_id: &'a str) -> Self {
+        Self {
+            tx,
+            agent_id,
+            attempts: RefCell::new(BTreeMap::new()),
+            shared_attempts: None,
+            metadata: RefCell::new(None),
+            shared_metadata: None,
+            non_reply_metadata: RefCell::new(None),
+            shared_non_reply_metadata: None,
+            resolver: None,
+        }
+    }
+
+    pub(crate) fn with_resolver<'read>(
+        &'read self,
+        resolver: &'read TaskResultSourceResolver<'read, 'connection>,
+    ) -> Result<TaskResultSourceRead<'read, 'connection>> {
+        self.validate_cut(resolver.tx, &resolver.scope.agent_id)?;
+        resolver.validate(self.tx, self.agent_id)?;
+        Ok(TaskResultSourceRead {
+            tx: self.tx,
+            agent_id: self.agent_id,
+            attempts: RefCell::new(BTreeMap::new()),
+            shared_attempts: Some(self.shared_attempts.unwrap_or(&self.attempts)),
+            metadata: RefCell::new(None),
+            shared_metadata: Some(self.shared_metadata.unwrap_or(&self.metadata)),
+            non_reply_metadata: RefCell::new(None),
+            shared_non_reply_metadata: Some(
+                self.shared_non_reply_metadata
+                    .unwrap_or(&self.non_reply_metadata),
+            ),
+            resolver: Some(resolver),
+        })
+    }
+
+    pub(crate) fn validate_cut(&self, tx: &Transaction<'_>, agent_id: &str) -> Result<()> {
+        ensure!(
+            std::ptr::eq(self.tx, tx) && self.agent_id == agent_id,
+            "task result source reader belongs to another read cut"
+        );
+        if let Some(resolver) = self.resolver {
+            resolver.validate(tx, agent_id)?;
+        }
+        Ok(())
+    }
+
+    fn metadata(&self) -> Result<Option<&RefCell<Option<SourceMetadata>>>> {
+        self.validate_cut(self.tx, self.agent_id)?;
+        if self.resolver.is_none() {
+            return Ok(None);
+        }
+        let metadata = self.shared_metadata.unwrap_or(&self.metadata);
+        let mut phase = metadata.borrow_mut();
+        if phase.is_none() {
+            *phase = Some(SourceMetadata {
+                tasks: BTreeMap::new(),
+                deliveries: BTreeMap::new(),
+            });
+        }
+        Ok(Some(metadata))
+    }
+
+    fn non_reply_metadata(&self) -> Result<&RefCell<Option<NonReplySourceMetadata>>> {
+        self.validate_cut(self.tx, self.agent_id)?;
+        ensure!(
+            self.resolver.is_some(),
+            "nonreply projection requires a material reader"
+        );
+        let metadata = self
+            .shared_non_reply_metadata
+            .unwrap_or(&self.non_reply_metadata);
+        let mut phase = metadata.borrow_mut();
+        if phase.is_none() {
+            *phase = Some(NonReplySourceMetadata {
+                tasks: BTreeMap::new(),
+            });
+        }
+        Ok(metadata)
+    }
+
+    fn non_reply_task_matches(&self, record: &TaskResultSettlementRecord) -> Result<bool> {
+        self.validate_cut(self.tx, &record.agent_id)?;
+        let matches = self.non_reply_task_matches_current(record);
+        self.validate_cut(self.tx, &record.agent_id)?;
+        matches
+    }
+
+    fn non_reply_task_matches_current(&self, record: &TaskResultSettlementRecord) -> Result<bool> {
+        ensure!(
+            self.resolver.is_some(),
+            "nonreply projection requires a material reader"
+        );
+        if !super::command_task_creation::current_source_exists_tx(
+            self.tx,
+            &record.agent_id,
+            &record.task_id,
+            record.rejoin_generation,
+            &record.source,
+            record.work_item_id.as_deref(),
+        )? {
+            return Ok(false);
+        }
+        let metadata = self.non_reply_metadata()?;
+        let mut statement = self.tx.prepare_cached(
+            "SELECT payload_json, kind, status, revision FROM tasks
+             WHERE task_id = ?1 AND owner_agent_id = ?2",
+        )?;
+        let mut rows = statement.query(params![record.task_id, self.agent_id])?;
+        let Some(row) = rows.next()? else {
+            return Ok(false);
+        };
+        let payload = row.get_ref(0)?.as_str()?;
+        let mut digest = Sha256::new();
+        for field in [
+            payload,
+            row.get_ref(1)?.as_str()?,
+            row.get_ref(2)?.as_str()?,
+        ] {
+            digest.update(u64::try_from(field.len())?.to_be_bytes());
+            digest.update(field.as_bytes());
+        }
+        digest.update(row.get::<_, i64>(3)?.to_be_bytes());
+        let payload_digest: [u8; 32] = digest.finalize().into();
+        if let Some(cached) = metadata
+            .borrow()
+            .as_ref()
+            .and_then(|phase| phase.tasks.get(&record.task_id))
+        {
+            let matches = cached.payload_digest == payload_digest && cached.record.matches(record);
+            if rows.next()?.is_some() {
+                return Ok(false);
+            }
+            self.validate_cut(self.tx, &record.agent_id)?;
+            return Ok(matches);
+        }
+        let identity = match serde_json::from_str::<NonReplyTaskIdentity>(payload) {
+            Ok(identity) => identity,
+            // Preserve full TaskRecord/recovery/Value decode semantics for every
+            // shape this strict projection cannot prove equivalent.
+            Err(_) => return full_non_reply_task_matches(self, record),
+        };
+        if identity.id != record.task_id
+            || identity.agent_id != self.agent_id
+            || rows.next()?.is_some()
+        {
+            return Ok(false);
+        }
+        let identity = Rc::new(identity);
+        let matches = identity.matches(record);
+        metadata
+            .borrow_mut()
+            .as_mut()
+            .expect("validated metadata phase")
+            .tasks
+            .insert(
+                record.task_id.clone(),
+                AdmittedSourceMetadata {
+                    payload_digest,
+                    record: identity,
+                },
+            );
+        self.validate_cut(self.tx, &record.agent_id)?;
+        Ok(matches)
+    }
+
+    fn task(&self, id: &str) -> Result<Option<SourceTask>> {
+        self.validate_cut(self.tx, self.agent_id)?;
+        if let Some(resolver) = self.resolver {
+            if let Some(loan) = resolver.task_loan(id)? {
+                let matches = super::task_snapshot::qualified_task_source_matches_tx(
+                    self.tx,
+                    resolver.scope,
+                    &loan.fact,
+                )?;
+                resolver.validate(self.tx, self.agent_id)?;
+                return Ok(matches.then_some(SourceTask::Loan(loan)));
+            }
+        }
+        let metadata = self.metadata()?;
+        let mut statement = self.tx.prepare_cached(
+            "SELECT payload_json, kind, status, revision FROM tasks
+             WHERE task_id = ?1 AND owner_agent_id = ?2",
+        )?;
+        let mut rows = statement.query(params![id, self.agent_id])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        let payload = row.get_ref(0)?.as_str()?;
+        let mut digest = Sha256::new();
+        for field in [
+            payload,
+            row.get_ref(1)?.as_str()?,
+            row.get_ref(2)?.as_str()?,
+        ] {
+            digest.update(u64::try_from(field.len())?.to_be_bytes());
+            digest.update(field.as_bytes());
+        }
+        digest.update(row.get::<_, i64>(3)?.to_be_bytes());
+        let payload_digest: [u8; 32] = digest.finalize().into();
+        if let Some(metadata) = metadata {
+            let phase = metadata.borrow();
+            if let Some(cached) = phase.as_ref().and_then(|phase| phase.tasks.get(id)) {
+                self.validate_cut(self.tx, self.agent_id)?;
+                return Ok((cached.payload_digest == payload_digest)
+                    .then(|| SourceTask::Owned(Rc::clone(&cached.record))));
+            }
+        }
+        let task: TaskRecord = serde_json::from_str(payload)?;
+        if task.id != id || task.agent_id != self.agent_id || rows.next()?.is_some() {
+            return Ok(None);
+        }
+        let task = Rc::new(task);
+        if let Some(metadata) = metadata {
+            metadata
+                .borrow_mut()
+                .as_mut()
+                .expect("validated metadata phase")
+                .tasks
+                .insert(
+                    id.to_owned(),
+                    AdmittedSourceMetadata {
+                        payload_digest,
+                        record: Rc::clone(&task),
+                    },
+                );
+        }
+        self.validate_cut(self.tx, self.agent_id)?;
+        Ok(Some(SourceTask::Owned(task)))
+    }
+
+    fn delivery(
+        &self,
+        delivery_id: &str,
+        reply_id: &str,
+    ) -> Result<Option<Rc<crate::types::AgentMessageDeliveryRecord>>> {
+        self.delivery_with_state(delivery_id, reply_id, "consumed")
+    }
+
+    fn delivery_with_state(
+        &self,
+        delivery_id: &str,
+        reply_id: &str,
+        state: &str,
+    ) -> Result<Option<Rc<crate::types::AgentMessageDeliveryRecord>>> {
+        self.validate_cut(self.tx, self.agent_id)?;
+        let metadata = self.metadata()?;
+        let mut statement = self.tx.prepare_cached(
+            "SELECT payload_json, state_version FROM agent_message_deliveries
+             WHERE delivery_id = ?1 AND message_id = ?2
+               AND target_agent_id = ?3 AND outcome = 'accepted' AND state = ?4",
+        )?;
+        let mut rows = statement.query(params![delivery_id, reply_id, self.agent_id, state])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        let payload = row.get_ref(0)?.as_str()?;
+        let mut digest = Sha256::new();
+        digest.update(u64::try_from(payload.len())?.to_be_bytes());
+        digest.update(payload.as_bytes());
+        digest.update(row.get::<_, i64>(1)?.to_be_bytes());
+        let payload_digest: [u8; 32] = digest.finalize().into();
+        if let Some(metadata) = metadata {
+            let phase = metadata.borrow();
+            // Avoid allocating temporary owned keys just to probe this small table.
+            if let Some(cached) = phase.as_ref().and_then(|phase| {
+                phase
+                    .deliveries
+                    .iter()
+                    .find_map(|((delivery, reply), entry)| {
+                        (delivery == delivery_id && reply == reply_id).then_some(entry)
+                    })
+            }) {
+                self.validate_cut(self.tx, self.agent_id)?;
+                return Ok(
+                    (cached.payload_digest == payload_digest).then(|| Rc::clone(&cached.record))
+                );
+            }
+        }
+        let delivery: crate::types::AgentMessageDeliveryRecord = serde_json::from_str(payload)?;
+        if delivery.delivery_id != delivery_id
+            || delivery.message_id.as_deref() != Some(reply_id)
+            || rows.next()?.is_some()
+        {
+            return Ok(None);
+        }
+        let delivery = Rc::new(delivery);
+        if let Some(metadata) = metadata {
+            metadata
+                .borrow_mut()
+                .as_mut()
+                .expect("validated metadata phase")
+                .deliveries
+                .insert(
+                    (delivery_id.to_owned(), reply_id.to_owned()),
+                    AdmittedSourceMetadata {
+                        payload_digest,
+                        record: Rc::clone(&delivery),
+                    },
+                );
+        }
+        self.validate_cut(self.tx, self.agent_id)?;
+        Ok(Some(delivery))
+    }
+
+    fn message(&self, id: &str) -> Result<Option<SourceBody<MessageEnvelope>>> {
+        self.validate_cut(self.tx, self.agent_id)?;
+        if let Some(resolver) = self.resolver {
+            let mut statement = self.tx.prepare_cached(
+                "SELECT evidence_id,agent_id FROM messages WHERE message_id=?1 LIMIT 2",
+            )?;
+            let mut rows = statement.query([id])?;
+            let Some(row) = rows.next()? else {
+                return Ok(None);
+            };
+            if row.get_ref(0)?.as_str()? != id
+                || row.get_ref(1)?.as_str()? != self.agent_id
+                || rows.next()?.is_some()
+            {
+                return Ok(None);
+            }
+            return resolver
+                .loan(InputEvidenceFamily::Message, id)?
+                .map(|loan| {
+                    ensure!(
+                        MessageEnvelope::from_fact(&loan.fact).is_some_and(|message| {
+                            message.id == id && message.agent_id == self.agent_id
+                        }),
+                        "task result source loan Message differs"
+                    );
+                    Ok(SourceBody::Loan(loan))
+                })
+                .transpose();
+        }
+        let payload: Option<String> = self
+            .tx
+            .query_row(
+                "SELECT payload_json FROM messages WHERE message_id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        payload
+            .map(|payload| {
+                serde_json::from_str(&payload)
+                    .map(SourceBody::Owned)
+                    .map_err(Into::into)
+            })
+            .transpose()
+    }
+
+    fn turn(&self, id: &str) -> Result<Option<SourceBody<TurnRecord>>> {
+        self.validate_cut(self.tx, self.agent_id)?;
+        if let Some(resolver) = self.resolver {
+            let mut statement = self.tx.prepare_cached(
+                "SELECT 1 FROM turn_records WHERE agent_id=?1 AND turn_id=?2 LIMIT 2",
+            )?;
+            let mut rows = statement.query(params![self.agent_id, id])?;
+            if rows.next()?.is_none() || rows.next()?.is_some() {
+                return Ok(None);
+            }
+            return resolver
+                .loan(InputEvidenceFamily::Turn, id)?
+                .map(|loan| {
+                    ensure!(
+                        TurnRecord::from_fact(&loan.fact).is_some_and(|turn| {
+                            turn.turn_id == id && turn.agent_id == self.agent_id
+                        }),
+                        "task result source loan Turn differs"
+                    );
+                    Ok(SourceBody::Loan(loan))
+                })
+                .transpose();
+        }
+        let payload: Option<String> = self
+            .tx
+            .query_row(
+                "SELECT payload_json FROM turn_records WHERE agent_id = ?1 AND turn_id = ?2",
+                params![self.agent_id, id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        payload
+            .map(|payload| {
+                serde_json::from_str(&payload)
+                    .map(SourceBody::Owned)
+                    .map_err(Into::into)
+            })
+            .transpose()
+    }
+
+    pub(crate) fn source_matches(
+        &self,
+        record: &TaskResultSettlementRecord,
+        reply: bool,
+    ) -> Result<bool> {
+        self.validate_cut(self.tx, &record.agent_id)?;
+        if reply {
+            reply_source_consumption_matches_read(self, record, true)
+        } else {
+            non_reply_source_matches_owner_read(self, record)
+        }
+    }
+
+    pub(crate) fn reply_source_recoverable(
+        &self,
+        record: &TaskResultSettlementRecord,
+    ) -> Result<bool> {
+        self.validate_cut(self.tx, &record.agent_id)?;
+        if record.state == TaskResultSettlementState::Settled {
+            return Ok(false);
+        }
+        if live_turn::closed_admitted_reply_owner_read(self, record)?.is_some() {
+            return Ok(true);
+        }
+        reply_source_consumption_matches_read(self, record, true)
+    }
+
+    pub(crate) fn reply_source_consumed(
+        &self,
+        record: &TaskResultSettlementRecord,
+    ) -> Result<bool> {
+        self.validate_cut(self.tx, &record.agent_id)?;
+        reply_source_consumption_matches_read(self, record, false)
+    }
+
+    pub(crate) fn exact_waiter_candidate(
+        &self,
+        waiter_work_item_id: Option<&str>,
+        activation_id: &str,
+    ) -> Result<Option<TaskResultSettlementRecord>> {
+        let Some(attempt) = self.attempt(activation_id)? else {
+            return Ok(None);
+        };
+        exact_waiter::candidate_for_attempt_tx(self.tx, &attempt, waiter_work_item_id)
+    }
+
+    fn attempt(
+        &self,
+        activation_id: &str,
+    ) -> Result<Option<Rc<crate::domain::execution_protocol::ExecutionAttempt>>> {
+        self.validate_cut(self.tx, self.agent_id)?;
+        let attempts = self.shared_attempts.unwrap_or(&self.attempts);
+        if let Some(attempt) = attempts.borrow().get(activation_id) {
+            return Ok(attempt.clone());
+        }
+        let attempt =
+            reply_admission_attempt_tx(self.tx, self.agent_id, activation_id)?.map(Rc::new);
+        attempts
+            .borrow_mut()
+            .insert(activation_id.to_owned(), attempt.clone());
+        Ok(attempt)
+    }
+}
+
+/// One read-only selection cut resolves its complete recovery ancestry once.
+/// Result filtering still reloads canonical SQL rows; writers resolve again.
+pub(crate) struct RecoverySnapshotRead<'a, 'connection> {
+    tx: &'a Transaction<'connection>,
+    agent_id: &'a str,
+    scope: RecoverySnapshotScope,
+}
+
+impl<'a, 'connection> RecoverySnapshotRead<'a, 'connection> {
+    #[cfg(test)]
+    pub(crate) fn new(
+        tx: &'a Transaction<'connection>,
+        agent_id: &'a str,
+        activation_id: &str,
+    ) -> Result<Self> {
+        Ok(Self {
+            tx,
+            agent_id,
+            scope: recovery_snapshot_scope_tx(tx, agent_id, activation_id)?,
+        })
+    }
+
+    pub(crate) fn from_source_read(
+        read: &TaskResultSourceRead<'a, 'connection>,
+        activation_id: &str,
+    ) -> Result<Self> {
+        Ok(Self {
+            tx: read.tx,
+            agent_id: read.agent_id,
+            scope: recovery_snapshot_scope_read(read, activation_id)?,
+        })
+    }
+
+    /// Only the computed selector survives this call, never the resolver or a
+    /// body loan. The returned snapshot keeps the original transaction lifetime.
+    pub(crate) fn from_source_read_with_resolver(
+        read: &TaskResultSourceRead<'a, 'connection>,
+        resolver: &TaskResultSourceResolver<'_, 'connection>,
+        activation_id: &str,
+    ) -> Result<Self> {
+        let scoped = read.with_resolver(resolver)?;
+        let scope = RecoverySnapshotRead::from_source_read(&scoped, activation_id)?.scope;
+        Ok(Self {
+            tx: read.tx,
+            agent_id: read.agent_id,
+            scope,
+        })
+    }
+
+    pub(crate) fn candidate_identities(
+        &self,
+        work_item_id: Option<&str>,
+        now: DateTime<Utc>,
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        let RecoverySnapshotScope::RecoveryRoot(root) = &self.scope else {
+            return Ok(Vec::new());
+        };
+        recovery_budget::candidate_identities_for_owner_tx(
+            self.tx,
+            self.agent_id,
+            work_item_id,
+            root,
+            now,
+            limit,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn candidates(
+        &self,
+        work_item_id: Option<&str>,
+        now: DateTime<Utc>,
+        limit: usize,
+    ) -> Result<Vec<TaskResultSettlementRecord>> {
+        let RecoverySnapshotScope::RecoveryRoot(root) = &self.scope else {
+            return Ok(Vec::new());
+        };
+        recovery_budget::candidates_for_owner_tx(
+            self.tx,
+            self.agent_id,
+            work_item_id,
+            root,
+            now,
+            limit,
+        )
+    }
+
+    pub(crate) fn validate_cut(&self, tx: &Transaction<'_>, agent_id: &str) -> Result<()> {
+        ensure!(
+            std::ptr::eq(self.tx, tx) && self.agent_id == agent_id,
+            "recovery snapshot belongs to another read cut"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn filter<'records>(
+        &self,
+        records: &'records [impl std::borrow::Borrow<TaskResultSettlementRecord>],
+        now: DateTime<Utc>,
+    ) -> Result<Vec<std::borrow::Cow<'records, TaskResultSettlementRecord>>> {
+        filter_recovery_snapshot_candidates_in_scope_tx(
+            self.tx,
+            self.agent_id,
+            &self.scope,
+            records,
+            now,
+        )
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn recovery_snapshot_candidates_for_owner_tx(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+    work_item_id: Option<&str>,
+    activation_id: &str,
+    now: DateTime<Utc>,
+    limit: usize,
+) -> Result<Vec<TaskResultSettlementRecord>> {
+    RecoverySnapshotRead::new(tx, agent_id, activation_id)?.candidates(work_item_id, now, limit)
+}
+
+#[cfg(test)]
+pub(crate) fn filter_recovery_snapshot_candidates_tx<'a>(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+    activation_id: &str,
+    records: &'a [impl std::borrow::Borrow<TaskResultSettlementRecord>],
+    now: DateTime<Utc>,
+) -> Result<Vec<std::borrow::Cow<'a, TaskResultSettlementRecord>>> {
+    RecoverySnapshotRead::new(tx, agent_id, activation_id)?.filter(records, now)
+}
+
+fn filter_recovery_snapshot_candidates_in_scope_tx<'a>(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+    scope: &RecoverySnapshotScope,
+    records: &'a [impl std::borrow::Borrow<TaskResultSettlementRecord>],
+    now: DateTime<Utc>,
+) -> Result<Vec<std::borrow::Cow<'a, TaskResultSettlementRecord>>> {
+    let root = match scope {
+        RecoverySnapshotScope::NormalInput => {
+            return Ok(records
+                .iter()
+                .map(|record| record.borrow())
+                .filter(|record| record.recovery_paused_at.is_none())
+                .map(std::borrow::Cow::Borrowed)
+                .collect())
+        }
+        RecoverySnapshotScope::Invalid => return Ok(Vec::new()),
+        RecoverySnapshotScope::RecoveryRoot(root) => root,
+    };
+    let mut eligible = Vec::with_capacity(records.len());
+    for record in records {
+        let record = record.borrow();
+        let Some(current) = latest_for_message_tx(tx, &record.message_id)? else {
+            continue;
+        };
+        if current.agent_id == agent_id
+            && current.result_identity == record.result_identity
+            && recovery_budget::recovery_admission_eligible_tx(tx, &current, root, now)?
+        {
+            // Preserve SQL readback, but retain an unchanged caller's carrier.
+            eligible.push(if &current == record {
+                std::borrow::Cow::Borrowed(record)
+            } else {
+                std::borrow::Cow::Owned(current)
+            });
+        }
+    }
+    Ok(eligible)
+}
+
+fn reply_source_consumption_matches_tx(
+    tx: &Transaction<'_>,
+    record: &TaskResultSettlementRecord,
+    require_owner_grant: bool,
+) -> Result<bool> {
+    reply_source_consumption_matches_read(
+        &TaskResultSourceRead::new(tx, &record.agent_id),
+        record,
+        require_owner_grant,
+    )
+}
+
+fn reply_source_consumption_matches_read(
+    read: &TaskResultSourceRead<'_, '_>,
+    record: &TaskResultSettlementRecord,
+    require_owner_grant: bool,
+) -> Result<bool> {
+    read.validate_cut(read.tx, &record.agent_id)?;
+    let Some(task) = matching_durable_task_read(read, record)? else {
+        return Ok(false);
+    };
+    let Some(message) = read.message(&record.message_id)? else {
+        return Ok(false);
+    };
+    let Some(reply_id) = crate::wake_contract::agent_message_reply_reference(&message) else {
+        return Ok(false);
+    };
+    let Some(reply) = read.message(reply_id)? else {
+        return Ok(false);
+    };
+    if message.agent_id != record.agent_id
+        || message.work_item_id != record.work_item_id
+        || message.task_id.as_deref() != Some(record.task_id.as_str())
+        || reply.agent_id != record.agent_id
+        || !crate::wake_contract::is_agent_message(&reply)
+        || !reply.routing_context.as_ref().is_some_and(|route| {
+            route.message_id == reply.id && route.recipient_agent_id == record.agent_id
+        })
+    {
+        return Ok(false);
+    }
+    let detail = task.detail.as_ref();
+    let delivery_id = reply
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.get("agent_message_delivery"))
+        .and_then(|delivery| delivery.get("delivery_id"))
+        .and_then(serde_json::Value::as_str);
+    if task.kind != crate::types::TaskKind::AgentMessageWait
+        || detail
+            .and_then(|detail| detail.get("message_id"))
+            .and_then(serde_json::Value::as_str)
+            != Some(reply_id)
+        || detail
+            .and_then(|detail| detail.get("reply_content_source"))
+            .and_then(serde_json::Value::as_str)
+            != Some("original_message")
+        || delivery_id.is_none_or(str::is_empty)
+        || detail
+            .and_then(|detail| detail.get("response_delivery_id"))
+            .and_then(serde_json::Value::as_str)
+            != delivery_id
+    {
+        return Ok(false);
+    }
+    let Some(delivery) = read.delivery(
+        delivery_id.context("validated reply source delivery id")?,
+        reply_id,
+    )?
+    else {
+        return Ok(false);
+    };
+    if delivery.target_agent_id != record.agent_id
+        || delivery.routing_context != reply.routing_context
+        || delivery.outcome != crate::types::AgentMessageDeliveryOutcome::Accepted
+        || delivery.state != crate::types::AgentMessageDeliveryState::Consumed
+    {
+        return Ok(false);
+    }
+    // The original queue source owns the first delivery. Its terminal
+    // consumption permits recovery of this independently fenced waiter.
+    if require_owner_grant {
+        live_turn::consumed_reply_owner_matches_read(read, &task, reply_id, &delivery)
+    } else {
+        live_turn::reply_source_queue_is_consumed_read(read, reply_id, &delivery)
+    }
+}

@@ -8,9 +8,31 @@ on:
       - ".dockerignore"
       - "Cargo.toml"
       - "Cargo.lock"
+      - "crates/**"
       - "Dockerfile"
+      - "install.sh"
+      - "scripts/test-install.sh"
       - "src/**"
       - "tests/**"
+      - "apps/android/**"
+      - "packages/client-sdk-swift/**"
+      - "scripts/test-ios-contract.sh"
+      - "scripts/test-ios-send-contract.sh"
+      - "scripts/test-ios-app.sh"
+      - "scripts/test-ios-ui.sh"
+      - "scripts/ios_ui_fixture.py"
+      - "scripts/ios_simulator_text_size.py"
+      - "scripts/test-ios-build-tools.py"
+      - "scripts/package-ios-archive.sh"
+      - "apps/ios/**"
+      - ".github/workflows/android-release.yml"
+      - ".github/workflows/android-play-internal.yml"
+      - ".github/workflows/release.yml"
+      - "scripts/*android-release*"
+      - "packages/client-wire-kotlin/**"
+      - "packages/conversation-sdk/**"
+      - "packages/api-sdk/**"
+      - "packages/app-sdk/**"
       - "agent_templates/**"
       - "builtin_templates/**"
       - "docs/website/reference/openapi.json"
@@ -20,6 +42,7 @@ on:
       - "build.rs"
       - "scripts/docker-smoke.sh"
       - "scripts/docker-e2e.py"
+      - "scripts/docker-task-result-recovery.py"
       - "scripts/docker-live-acceptance.py"
       - "scripts/docker_e2e/**"
       - ".github/workflows/e2e-scheduler-nightly.yml"
@@ -27,18 +50,53 @@ on:
       - "tests/e2e/scheduler/**"
       - "apps/macos/**"
       - "scripts/create-macos-dmg.sh"
+      - "scripts/generate-macos-app-icon.sh"
       - "scripts/package-macos-menu-app.sh"
       - "scripts/verify-macos-menu-app.sh"
+      - "scripts/ci_timing.py"
+      - "scripts/ci_rust_selection.py"
+      - "scripts/ci_rust_layout.py"
+      - "scripts/ci_test_shards.py"
+      - "scripts/validate-agent-templates*.py"
+      - "scripts/validate-connectors*.py"
+      - "connectors/**"
+      - "scripts/beta-real-lib-*.sh"
+      - "scripts/test-beta-real-lib-smoke-*.sh"
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
     branches: [main]
     paths:
       - ".github/workflows/ci.yml"
+      - ".github/workflows/acp-nightly.yml"
+      - "scripts/acp_nightly.py"
       - ".dockerignore"
       - "Cargo.toml"
       - "Cargo.lock"
+      - "crates/**"
       - "Dockerfile"
+      - "install.sh"
+      - "scripts/test-install.sh"
       - "src/**"
       - "tests/**"
+      - "apps/android/**"
+      - "packages/client-sdk-swift/**"
+      - "scripts/test-ios-contract.sh"
+      - "scripts/test-ios-send-contract.sh"
+      - "scripts/test-ios-app.sh"
+      - "scripts/test-ios-ui.sh"
+      - "scripts/ios_ui_fixture.py"
+      - "scripts/ios_simulator_text_size.py"
+      - "scripts/test-ios-build-tools.py"
+      - "scripts/package-ios-archive.sh"
+      - "apps/ios/**"
+      - ".github/workflows/android-release.yml"
+      - ".github/workflows/android-play-internal.yml"
+      - ".github/workflows/release.yml"
+      - "scripts/*android-release*"
+      - "packages/client-wire-kotlin/**"
+      - "packages/conversation-sdk/**"
+      - "packages/api-sdk/**"
+      - "packages/app-sdk/**"
       - "agent_templates/**"
       - "builtin_templates/**"
       - "docs/website/reference/openapi.json"
@@ -48,6 +106,7 @@ on:
       - "build.rs"
       - "scripts/docker-smoke.sh"
       - "scripts/docker-e2e.py"
+      - "scripts/docker-task-result-recovery.py"
       - "scripts/docker-live-acceptance.py"
       - "scripts/docker_e2e/**"
       - ".github/workflows/e2e-scheduler-nightly.yml"
@@ -55,9 +114,31 @@ on:
       - "tests/e2e/scheduler/**"
       - "apps/macos/**"
       - "scripts/create-macos-dmg.sh"
+      - "scripts/generate-macos-app-icon.sh"
       - "scripts/package-macos-menu-app.sh"
       - "scripts/verify-macos-menu-app.sh"
+      - "scripts/ci_timing.py"
+      - "scripts/ci_rust_selection.py"
+      - "scripts/ci_rust_layout.py"
+      - "scripts/ci_test_shards.py"
+      - "scripts/validate-agent-templates*.py"
+      - "scripts/validate-connectors*.py"
+      - "connectors/**"
+      - "scripts/beta-real-lib-*.sh"
+      - "scripts/test-beta-real-lib-smoke-*.sh"
   workflow_dispatch:
+  schedule:
+    # Nightly full-sweep safety net: PRs and main pushes skip Apple jobs,
+    # so every enabled tier still runs once a day.
+    - cron: "40 2 * * *"
+    - cron: "40 8,14,20 * * *"
+
+concurrency:
+  # Main pushes get a per-commit group: a group allows only one running and
+  # one pending run, so queued main CI runs were cancelled when the next push
+  # arrived. PRs keep the per-PR group with cancel-on-update.
+  group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.sha || github.event.schedule || github.event.pull_request.number || github.ref }}-${{ github.event.action == 'labeled' && github.event.label.name != 'ci:full' && github.run_id || 'active' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -65,19 +146,57 @@ permissions:
 jobs:
   changes:
     name: Detect changes
+    if: github.event.action != 'labeled' || github.event.label.name == 'ci:full'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       contents: read
       pull-requests: read
+      actions: read
     outputs:
+      full_sweep: ${{ github.event_name == 'workflow_dispatch' || github.event.schedule == '40 2 * * *' }}
+      rust_sweep: ${{ steps.cadence.outputs.rust_sweep }}
       docker: ${{ steps.filter.outputs.docker }}
+      skip_main_image: ${{ steps.image.outputs.skip }}
       rust: ${{ steps.filter.outputs.rust }}
+      strict_targets: ${{ steps.rust-selection.outputs.strict_targets }}
+      check_onnx: ${{ steps.rust-selection.outputs.check_onnx }}
+      check_recovery: ${{ steps.rust-selection.outputs.check_recovery }}
+      root_rust: ${{ steps.rust-selection.outputs.root || steps.filter.outputs.rust }}
+      rust_crates: ${{ steps.rust-selection.outputs.crates }}
+      crate_tests_only: ${{ steps.rust-selection.outputs.crate_tests_only }}
+      cli_only: ${{ steps.rust-selection.outputs.cli_only }}
+      runtime_tests_only: ${{ steps.rust-selection.outputs.runtime_tests_only }}
+      runtime_test_groups: ${{ steps.rust-selection.outputs.runtime_test_groups }}
+      runtime_core_groups: ${{ steps.rust-selection.outputs.runtime_core_groups }}
+      runtime_changed_tests: ${{ steps.rust-selection.outputs.runtime_changed_tests }}
+      rust_test_shards: ${{ steps.rust-selection.outputs.rust_test_shards }}
+      template_validation: ${{ steps.filter.outputs.template_validation }}
+      beta_smoke_scripts: ${{ steps.filter.outputs.beta_smoke_scripts }}
+      install_script: ${{ steps.filter.outputs.install_script }}
+      acp_nightly: ${{ steps.filter.outputs.acp_nightly }}
+      conversation_sdk: ${{ steps.filter.outputs.conversation_sdk }}
       web: ${{ steps.filter.outputs.web }}
+      android: ${{ steps.filter.outputs.android }}
+      swift_sdk: ${{ steps.filter.outputs.swift_sdk }}
+      ios_app: ${{ steps.filter.outputs.ios_app }}
+      ios_compat: ${{ steps.ios-compat.outputs.ios_compat == 'true' || steps.src-scope.outputs.src_non_tui == 'true' || steps.src-scope.outputs.crates_non_tui == 'true' }}
       macos_app: ${{ steps.filter.outputs.macos_app }}
+      macos_rust_check: ${{ steps.filter.outputs.macos_rust_check }}
+      src_non_tui: ${{ steps.src-scope.outputs.src_non_tui }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - name: Check scheduled Rust coverage
+        id: cadence
+        if: github.event.schedule == '40 8,14,20 * * *'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci_rust_selection.py scheduled
       - uses: dorny/paths-filter@v3
         id: filter
+        if: github.event_name == 'push' || github.event_name == 'pull_request'
         with:
           filters: |
             docker:
@@ -90,46 +209,610 @@ jobs:
               - 'build.rs'
               - 'scripts/docker-smoke.sh'
               - 'scripts/docker-e2e.py'
+              - 'scripts/docker-task-result-recovery.py'
               - 'scripts/docker-live-acceptance.py'
               - 'scripts/docker_e2e/**'
               - '.github/workflows/e2e-scheduler-nightly.yml'
               - '.github/workflows/release-e2e.yml'
             rust:
+              - 'web-gui/app/src/runtime/session-events.ts'
               - '.github/workflows/ci.yml'
               - 'src/**'
               - 'tests/**'
+              - 'crates/**'
+              - 'packages/api-sdk/**'
+              - 'packages/app-sdk/**'
+              - 'scripts/ci_test_shards.py'
+              - 'scripts/ci_rust_selection.py'
+              - 'scripts/ci_rust_layout.py'
               - 'Cargo.toml'
               - 'Cargo.lock'
               - 'build.rs'
               - 'Makefile'
+              - 'docs/website/reference/openapi.json'
+              - 'scripts/ci_timing.py'
+            template_validation:
+              - '.github/workflows/ci.yml'
               - 'agent_templates/**'
               - 'builtin_templates/**'
+              - 'scripts/validate-agent-templates*.py'
+              - 'connectors/**'
+              - 'scripts/validate-connectors*.py'
+              - 'Makefile'
+            beta_smoke_scripts:
+              - '.github/workflows/ci.yml'
+              - 'scripts/beta-real-lib-*.sh'
+              - 'scripts/test-beta-real-lib-smoke-*.sh'
+            install_script:
+              - '.github/workflows/ci.yml'
+              - 'install.sh'
+              - 'scripts/test-install.sh'
+            acp_nightly:
+              - '.github/workflows/ci.yml'
+              - '.github/workflows/acp-nightly.yml'
+              - 'scripts/acp_nightly.py'
+              - 'tests/acp_nightly_offline.py'
+              - 'tests/fixtures/acp_nightly/**'
+            conversation_sdk:
+              - 'packages/conversation-sdk/**'
+              - '.github/workflows/ci.yml'
             web:
-              - 'web-gui/**'
-              - '.github/workflows/ci.yml'
-              - 'docs/website/reference/openapi.json'
-            macos_app:
-              - '.github/workflows/ci.yml'
-              - 'apps/macos/**'
-              - 'scripts/package-macos-menu-app.sh'
-              - 'scripts/verify-macos-menu-app.sh'
+              - 'src/**'
+              - 'crates/**'
               - 'Cargo.toml'
               - 'Cargo.lock'
               - 'build.rs'
+              # web-ci also runs Android SDK tests against the real daemon.
+              - 'apps/android/**'
+              - 'tests/fixtures/client-wire/**'
+              - 'web-gui/**'
+              - 'packages/client-wire-kotlin/**'
+              - 'packages/api-sdk/**'
+              - 'packages/app-sdk/**'
+              - '.github/workflows/ci.yml'
+              - 'docs/website/reference/openapi.json'
+            android:
+              - 'apps/android/**'
+              - '.github/workflows/android-release.yml'
+              - '.github/workflows/android-play-internal.yml'
+              - '.github/workflows/release.yml'
+              - 'scripts/android-play-alpha.py'
+              - 'scripts/*android-release*'
+              - 'packages/client-wire-kotlin/**'
+              - '.github/workflows/ci.yml'
+            swift_sdk:
+              - 'packages/client-sdk-swift/**'
+              - 'tests/fixtures/client-wire/**'
+              - 'docs/website/reference/openapi.json'
+              - 'web-gui/openapi-tools/**'
+              - 'scripts/test-ios-contract.sh'
+              - 'Makefile'
+              - '.github/workflows/ci.yml'
+            ios_app:
+              - 'apps/ios/**'
+              - 'packages/client-sdk-swift/**'
+              - 'tests/fixtures/client-wire/**'
+              - 'scripts/test-ios-contract.sh'
+              - 'scripts/test-ios-send-contract.sh'
+              - 'scripts/test-ios-app.sh'
+              - 'scripts/test-ios-ui.sh'
+              - 'scripts/ios_ui_fixture.py'
+              - 'scripts/ios_simulator_text_size.py'
+              - 'scripts/test-ios-build-tools.py'
+              - 'scripts/package-ios-archive.sh'
+              - 'Makefile'
+              - '.github/workflows/ci.yml'
+            macos_app:
+              - '.github/workflows/ci.yml'
+              - 'apps/macos/**'
+              - 'scripts/create-macos-dmg.sh'
+              - 'scripts/generate-macos-app-icon.sh'
+              - 'scripts/package-macos-menu-app.sh'
+              - 'scripts/verify-macos-menu-app.sh'
+            macos_rust_check:
+              - '.github/workflows/ci.yml'
               - 'src/**'
+              - 'crates/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'build.rs'
+      # Non-TUI Rust changes feed the Rust-base iOS tier (ios_compat): the
+      # swift-sdk wire tests plus the real-daemon contract probe, never the
+      # full iOS simulator gates; those stay on iOS-relevant paths and the
+      # nightly full sweep.
+      # paths-filter's default 'some' quantifier cannot express exclusion
+      # (a '!' rule would match every other path), so this dedicated step
+      # uses predicate-quantifier: every to AND the rules per file:
+      # src/** and workspace crates minus TUI-only sources.
+      - uses: dorny/paths-filter@v3
+        id: src-scope
+        if: github.event_name == 'push' || github.event_name == 'pull_request'
+        with:
+          predicate-quantifier: every
+          filters: |
+            src_non_tui:
+              - 'src/**'
+              - '!src/tui/**'
+              - '!src/tui.rs'
+              - '!src/tui_markdown.rs'
+              - '!src/onboarding_tui.rs'
+            crates_non_tui:
+              - 'crates/**'
+              - '!crates/holon-tui/**'
+              - '!crates/holon-runtime/src/runtime/tests/tui_pipeline_e2e.rs'
+      # Changes to the root Rust build inputs join the same ios_compat tier.
+      - uses: dorny/paths-filter@v3
+        id: ios-compat
+        if: github.event_name == 'push' || github.event_name == 'pull_request'
+        with:
+          filters: |
+            ios_compat:
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'build.rs'
 
-  macos-app:
-    name: Build macOS menu app
-    runs-on: macos-latest
+      - name: Check main image inputs
+        id: image
+        if: github.event_name == 'push'
+        env:
+          PUSH_BASE: ${{ github.event.before }}
+        run: python3 scripts/ci_rust_selection.py main-image "$PUSH_BASE"
+
+      - name: Check Rust test placement
+        if: github.event_name == 'pull_request' && steps.filter.outputs.rust == 'true'
+        run: python3 scripts/ci_rust_selection.py check-layout HEAD^1
+
+      - name: Select Rust test packages
+        id: rust-selection
+        if: steps.filter.outputs.rust == 'true' || contains(github.event.pull_request.labels.*.name, 'ci:full')
+        env:
+          CI_FORCE_FULL: ${{ contains(github.event.pull_request.labels.*.name, 'ci:full') }}
+          PUSH_BASE: ${{ github.event.before }}
+        run: |
+          base=HEAD^1
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            base="$PUSH_BASE"
+          fi
+          python3 scripts/ci_rust_selection.py plan "$base"
+
+  web:
+    name: Web
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
     needs: changes
-    if: github.event_name == 'push' || needs.changes.outputs.macos_app == 'true'
+    if: needs.changes.outputs.full_sweep == 'true' || (needs.changes.outputs.web == 'true' && needs.changes.outputs.crate_tests_only != 'true')
     steps:
       - uses: actions/checkout@v4
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '24'
+          node-version: '24.22.1'
+          cache: npm
+          cache-dependency-path: |
+            web-gui/app/package-lock.json
+            web-gui/openapi-tools/package-lock.json
+            packages/conversation-sdk/package-lock.json
+
+      - name: Set up Rust
+        if: github.event_name != 'push'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        if: github.event_name != 'push'
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+
+      - name: Set up Java
+        if: github.event_name != 'push'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Gradle
+        if: github.event_name != 'push'
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Resolve OpenAPI Generator jar cache
+        if: github.event_name != 'push'
+        id: openapi-jar
+        working-directory: web-gui/openapi-tools
+        shell: bash
+        run: |
+          version=$(jq -er '.["generator-cli"].version' openapitools.json)
+          storage=$(jq -er '.["generator-cli"].storageDir | select(startswith("~/"))' openapitools.json)
+          wrapper=$(jq -er '.devDependencies["@openapitools/openapi-generator-cli"]' package.json)
+          {
+            echo "version=$version"
+            echo "path=$HOME/${storage#\~/}"
+            echo "key=$RUNNER_OS-openapi-generator-$version-wrapper-$wrapper"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Restore OpenAPI Generator jar
+        if: github.event_name != 'push'
+        id: restore-openapi-jar
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ steps.openapi-jar.outputs.path }}
+          key: ${{ steps.openapi-jar.outputs.key }}
+
+      - name: Prewarm OpenAPI Generator jar if missing
+        if: github.event_name != 'push'
+        working-directory: web-gui/openapi-tools
+        shell: bash
+        timeout-minutes: 5
+        env:
+          GENERATOR_VERSION: ${{ steps.openapi-jar.outputs.version }}
+          JAR_DIR: ${{ steps.openapi-jar.outputs.path }}
+          NO_COLOR: '1'
+        run: |
+          jar="$JAR_DIR/$GENERATOR_VERSION.jar"
+          # web-ci reinstalls the wrapper; only the jar survives outside node_modules.
+          if [[ -f "$jar" && -s "$jar" ]]; then
+            echo "OpenAPI Generator jar already present; skipping download."
+            ls -l "$jar"
+            exit 0
+          fi
+
+          npm ci
+          # Use the wrapper's Maven URL for diagnostics; the wrapper performs the download.
+          url=$(jq -er '.["generator-cli"].repository.downloadUrl // empty' openapitools.json ||
+            jq -er '.properties["generator-cli"].properties.repository.downloadUrl.default' \
+              node_modules/@openapitools/openapi-generator-cli/config.schema.json)
+          url=${url//\$\{groupId\}/org\/openapitools}
+          url=${url//\$\{artifactId\}/openapi-generator-cli}
+          url=${url//\$\{versionName\}/$GENERATOR_VERSION}
+          for attempt in 1 2 3; do
+            echo "OpenAPI Generator prewarm attempt $attempt/3: $url"
+            rc=0
+            output=$(timeout --kill-after=5s 45s ./node_modules/.bin/openapi-generator-cli version 2>&1) || rc=$?
+            printf '%s\n' "$output" | awk '/^Download(ed)? /'
+            if [[ "$rc" == 0 && -f "$jar" && -s "$jar" ]]; then
+              ls -l "$jar"
+              exit 0
+            fi
+            if [[ "$rc" == 124 || "$rc" == 137 ]]; then
+              failure="wrapper timed out (exit $rc)"
+            elif [[ "$output" =~ status\ code\ ([0-9]{3}) ]]; then
+              failure="HTTP ${BASH_REMATCH[1]}"
+            elif [[ "$output" =~ (ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN|ETIMEDOUT) ]]; then
+              failure="network ${BASH_REMATCH[1]}"
+            elif [[ "$rc" != 0 ]]; then
+              failure="wrapper failed (exit $rc)"
+            else
+              failure="wrapper returned without a usable jar: $jar"
+            fi
+            if [[ "$attempt" != 3 ]]; then
+              delay=$((2 ** attempt))
+              echo "OpenAPI Generator prewarm failed: $failure; retrying in ${delay}s."
+              sleep "$delay"
+            fi
+          done
+          echo "::error::OpenAPI Generator prewarm failed after 3 attempts: $url ($failure)"
+          exit 1
+
+      - name: Save OpenAPI Generator jar
+        if: github.event_name != 'push' && steps.restore-openapi-jar.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ steps.openapi-jar.outputs.path }}
+          key: ${{ steps.openapi-jar.outputs.key }}
+
+      - name: Test and build web GUI
+        if: github.event_name != 'push'
+        run: make web-ci
+
+      - name: Build web GUI
+        if: github.event_name == 'push'
+        run: make web
+
+  swift-sdk:
+    name: Swift client SDK and wire drift
+    runs-on: macos-latest
+    timeout-minutes: 15
+    needs: changes
+    # Nightly/manual data-structure tier: Swift wire drift plus mock-based
+    # SDK tests (type check included) without a daemon or simulator.
+    if: needs.changes.outputs.full_sweep == 'true'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.1'
+          cache: npm
+          cache-dependency-path: web-gui/openapi-tools/package-lock.json
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Check Swift wire drift
+        run: make ios-wire-check
+      - name: Test Swift client SDK
+        run: make ios-sdk-test
+
+  ios-app:
+    name: iOS daemon, simulator and UI gates
+    runs-on: macos-latest
+    # The non-UI steps of this job take up to 25 minutes on a contended
+    # runner, and the UI sweep itself takes up to ~80 once case retries
+    # inflate it. The job bound has to cover both, or it cuts a healthy
+    # run short before the step-level bound can report anything useful.
+    timeout-minutes: 130
+    needs: changes
+    # Nightly/manual full sweeps run every gate, including simulator UI.
+    # PRs and main pushes skip this job before requesting an Apple runner.
+    if: needs.changes.outputs.full_sweep == 'true'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Require Xcode and an available iOS 18+ simulator
+        if: needs.changes.outputs.full_sweep == 'true' || needs.changes.outputs.ios_app == 'true'
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphonesimulator --show-sdk-version
+          xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          devices = json.load(sys.stdin)["devices"]
+          phones = [d for runtime, values in devices.items()
+                    if ".iOS-" in runtime and int(runtime.split(".iOS-")[1].split("-")[0]) >= 18
+                    for d in values if d["name"].startswith("iPhone")]
+          if not phones:
+              sys.exit("An available iOS 18+ iPhone simulator is required")
+          import os
+          with open(os.environ["GITHUB_ENV"], "a") as output:
+              output.write("IOS_SIMULATOR_ID=" + phones[0]["udid"] + "\n")'
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: Test build tooling contracts
+        if: needs.changes.outputs.full_sweep == 'true' || needs.changes.outputs.ios_app == 'true'
+        run: python3 scripts/test-ios-build-tools.py
+      - name: Test Swift against the real daemon (data structure and compatibility tier)
+        run: make ios-contract-test
+      - name: Build simulator application
+        if: needs.changes.outputs.full_sweep == 'true' || needs.changes.outputs.ios_app == 'true'
+        run: make ios-app-build
+        env:
+          IOS_DERIVED_DATA_PATH: ${{ runner.temp }}/holon-ios-build
+          IOS_RESULT_BUNDLE_PATH: ${{ runner.temp }}/holon-ios-build.xcresult
+      - name: Test simulator application
+        if: needs.changes.outputs.full_sweep == 'true' || needs.changes.outputs.ios_app == 'true'
+        run: make ios-app-test
+        env:
+          IOS_DERIVED_DATA_PATH: ${{ runner.temp }}/holon-ios-test
+          IOS_RESULT_BUNDLE_PATH: ${{ runner.temp }}/holon-ios-test.xcresult
+      - name: Test isolated simulator UI
+        # A macOS runner can hang inside SwiftDriver without emitting any
+        # output. The fixture's own idle budget kills such a stalled build
+        # and names it; this step-level bound is the backstop for a hang the
+        # fixture cannot observe, so the job ends with a step conclusion
+        # instead of waiting out the job timeout.
+        #
+        # The bound must clear the slowest healthy sweep. Measured on main,
+        # a successful UI step took up to 63 minutes and the slowest
+        # observed sweep ran 67 minutes, so a 60 minute bound killed
+        # healthy runs. A later sweep with two retried cases (adding 13
+        # minutes) was then killed by a 70 minute bound while still
+        # healthy, on pace for ~80. 90 minutes clears that retry-inflated
+        # tail while still ending a hung sweep far sooner than the job
+        # bound.
+        timeout-minutes: 90
+        # Keep the UI sweep in every nightly/manual full sweep.
+        if: needs.changes.outputs.full_sweep == 'true'
+        run: make ios-ui-test
+        env:
+          IOS_SHARE_ACCEPTANCE: "1"
+          IOS_TASK_RESULT_ACCEPTANCE: "1"
+          # macos-latest contention slows the simulator; scale UI wait budgets.
+          HOLON_UI_WAIT_SCALE: "2"
+          # Collect the per-case sweep telemetry so a failed job says which
+          # case ran out of budget.
+          IOS_UI_FIXTURE_PATH: ${{ runner.temp }}/holon-ios-ui-evidence
+          IOS_DERIVED_DATA_PATH: ${{ runner.temp }}/holon-ios-ui
+          IOS_RESULT_BUNDLE_PATH: ${{ runner.temp }}/holon-ios-ui.xcresult
+      - name: Preserve the UI sweep telemetry
+        if: always() && needs.changes.outputs.full_sweep == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-ui-sweep-telemetry
+          # Only the telemetry: the rest of the evidence directory holds the
+          # ephemeral pairing payload and must stay on the runner.
+          path: ${{ runner.temp }}/holon-ios-ui-evidence/evidence/ui-sweep-telemetry.json
+          if-no-files-found: ignore
+      - name: Preserve application test results
+        if: always() && (needs.changes.outputs.full_sweep == 'true' || needs.changes.outputs.ios_app == 'true')
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-app-results
+          # Authenticated UI activity can include the ephemeral pairing payload.
+          # Keep those bundles on the runner rather than publishing them.
+          path: |
+            ${{ runner.temp }}/holon-ios-build.xcresult
+            ${{ runner.temp }}/holon-ios-test.xcresult
+          if-no-files-found: ignore
+
+  android:
+    name: Android app
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    needs: changes
+    if: needs.changes.outputs.full_sweep == 'true' || needs.changes.outputs.android == 'true'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+
+      - name: Install Android SDK packages
+        run: sdkmanager "platform-tools" "platforms;android-36" "build-tools;36.0.0"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Test SDK and build APKs
+        working-directory: apps/android
+        env:
+          RUN_TESTS: ${{ github.event_name != 'push' }}
+        run: |
+          test_tasks=()
+          if [ "$RUN_TESTS" = true ]; then
+            bash ../../scripts/test-android-release-version.sh
+            bash ../../scripts/test-android-release-packaging.sh
+            python3 ../../scripts/test-android-release-channels.py
+            test_tasks=(:sdk:test :app:testDirectDebugUnitTest :app:testPlayDebugUnitTest)
+          fi
+          # Retry only known rerun-cured Gradle flake signatures: the #4098 AGP
+          # incremental packaging IncrementalSplitterRunnable crash and the
+          # #4351 D8 dex-merge heap exhaustion. Other failures exit
+          # immediately so real build or test failures are not masked; the
+          # wrapper owns the bounded attempt budget and the build log path.
+          bash ../../scripts/gradle_flake_retry.sh ./gradlew --no-daemon "${test_tasks[@]}" \
+            :app:assembleDirectDebug :app:assemblePlayDebug \
+            :app:assembleDirectRelease :app:assemblePlayRelease :app:bundlePlayRelease
+          if [ "$RUN_TESTS" = true ]; then
+            python3 ../../scripts/verify-android-release-channels.py \
+              app/build/outputs/apk/direct/release/app-direct-release-unsigned.apk \
+              app/build/outputs/bundle/playRelease/app-play-release.aab
+          fi
+
+      - name: Verify Android screenshots and lint
+        if: github.event_name != 'push'
+        working-directory: apps/android
+        run: ./gradlew --no-daemon :app:verifyPaparazziDirectDebug :app:lintDirectRelease :app:lintPlayRelease
+
+  conversation-sdk:
+    name: Conversation SDK
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs: changes
+    # The SDK protocol gate used to run inside the Rust job whenever the SDK
+    # itself did not change, which kept that job serial. The dedicated job now
+    # covers the same cases, in parallel with the rest of the Rust tier.
+    if: needs.changes.outputs.full_sweep == 'true' || needs.changes.outputs.conversation_sdk == 'true' || needs.changes.outputs.root_rust == 'true'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.1'
+          cache: npm
+          cache-dependency-path: packages/conversation-sdk/package-lock.json
+
+      - name: Set up Rust
+        if: github.event_name != 'push'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Restore Rust build cache
+        if: github.event_name != 'push'
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          prefix-key: v1-rust
+          key: ci-conversation-sdk
+          cache-bin: false
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+
+      - name: Test conversation SDK protocol
+        if: github.event_name != 'push'
+        run: make conversation-sdk-ci
+
+      - name: Build conversation SDK
+        if: github.event_name == 'push'
+        working-directory: packages/conversation-sdk
+        run: npm ci && npm run build
+
+  macos-rust-check:
+    name: Rust darwin check
+    runs-on: macos-latest
+    timeout-minutes: 90
+    needs: changes
+    # Nightly/manual darwin gate for the native runtime tests. Cross-target
+    # checks run in their own job so this native build does not wait for them.
+    if: needs.changes.outputs.full_sweep == 'true'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Restore Rust build cache
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          prefix-key: v1-rust
+          key: ci-macos-check
+          workspaces: |
+            . -> target/macos-aarch64
+            . -> target/macos-x86_64
+          cache-bin: false
+          save-if: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main' }}
+
+      - name: Test standalone log ownership and bounded tails on macOS
+        env:
+          CARGO_TARGET_DIR: target/macos-aarch64
+        run: |
+          cargo test --manifest-path crates/holon-daemon/Cargo.toml --locked --lib logging:: -- --test-threads=2
+          cargo test --manifest-path crates/holon-daemon/Cargo.toml --locked --lib daemon_logs -- --test-threads=2
+
+  macos-rust-cross-check:
+    name: Rust darwin cross-check
+    runs-on: macos-latest
+    timeout-minutes: 35
+    needs: changes
+    # The cross-target checks use their own build directories, so they run on
+    # a separate runner instead of extending the native macOS test job.
+    if: needs.changes.outputs.full_sweep == 'true'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install both macOS Rust targets
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      - name: Restore Rust build cache
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          prefix-key: v1-rust
+          key: ci-macos-check
+          workspaces: |
+            . -> target/macos-aarch64
+            . -> target/macos-x86_64
+          cache-bin: false
+          save-if: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main' }}
+
+      - name: Check Apple Silicon Holon runtime
+        env:
+          CARGO_TARGET_DIR: target/macos-aarch64
+        run: cargo check --locked --target aarch64-apple-darwin
+
+      - name: Check Intel Holon runtime
+        env:
+          CARGO_TARGET_DIR: target/macos-x86_64
+        run: cargo check --locked --target x86_64-apple-darwin
+
+  macos-app:
+    name: Build macOS menu app
+    runs-on: macos-latest
+    timeout-minutes: 90
+    needs: changes
+    # Nightly/manual packaging gate; PRs and main pushes skip Apple runners.
+    if: needs.changes.outputs.full_sweep == 'true'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.1'
 
       - name: Build web GUI
         run: make web
@@ -140,16 +823,34 @@ jobs:
       - name: Install both macOS Rust targets
         run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
 
-      - name: Build bundled Holon runtime
-        run: cargo build --release --locked --target aarch64-apple-darwin --target x86_64-apple-darwin
+      - name: Restore Rust build cache
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          prefix-key: v1-rust
+          key: ci-macos-release
+          workspaces: |
+            . -> target/macos-aarch64
+            . -> target/macos-x86_64
+          cache-bin: false
+          save-if: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main' }}
+
+      - name: Build Apple Silicon Holon runtime
+        env:
+          CARGO_TARGET_DIR: target/macos-aarch64
+        run: cargo build --release --locked --target aarch64-apple-darwin
+
+      - name: Build Intel Holon runtime
+        env:
+          CARGO_TARGET_DIR: target/macos-x86_64
+        run: cargo build --release --locked --target x86_64-apple-darwin
 
       - name: Merge universal Holon runtime
         run: |
           set -euo pipefail
           mkdir -p target/universal-macos/release
           lipo -create \
-            target/aarch64-apple-darwin/release/holon \
-            target/x86_64-apple-darwin/release/holon \
+            target/macos-aarch64/aarch64-apple-darwin/release/holon \
+            target/macos-x86_64/x86_64-apple-darwin/release/holon \
             -output target/universal-macos/release/holon
 
       - name: Test macOS menu app
@@ -177,8 +878,9 @@ jobs:
   docker:
     name: Docker
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     needs: changes
-    if: github.event_name == 'push' || needs.changes.outputs.docker == 'true'
+    if: needs.changes.outputs.full_sweep == 'true' || (needs.changes.outputs.skip_main_image != 'true' && (needs.changes.outputs.docker == 'true' || (github.event_name == 'push' && (needs.changes.outputs.root_rust == 'true' || (needs.changes.outputs.web == 'true' && needs.changes.outputs.crate_tests_only != 'true')))))
     permissions:
       contents: read
       packages: write
@@ -196,141 +898,564 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Prepare revision-bearing acceptance context
+        run: python3 scripts/prepare-identified-docker-context.py --destination "$RUNNER_TEMP/holon-identified"
+
       - name: Build image
         uses: docker/build-push-action@v7
         with:
-          context: .
+          context: ${{ runner.temp }}/holon-identified/context
+          file: ${{ runner.temp }}/holon-identified/Dockerfile
           load: true
           push: false
           tags: holon:ci
+          labels: org.opencontainers.image.revision=${{ github.sha }}
           cache-from: type=gha,scope=holon-docker
-          cache-to: type=gha,mode=max,scope=holon-docker
+          cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max,scope=holon-docker' || '' }}
 
       - name: Smoke test image
+        if: github.event_name != 'push'
         run: scripts/docker-smoke.sh holon:ci
 
       - name: Validate Docker E2E runner
+        if: github.event_name != 'push'
         run: make docker-e2e-validate
 
-      - name: Publish latest image
+      - name: Export image for downstream E2E jobs
+        if: github.event_name != 'push' && (needs.changes.outputs.full_sweep == 'true' || needs.changes.outputs.docker == 'true' || needs.changes.outputs.rust == 'true')
+        run: |
+          mkdir -p target
+          docker image save --output target/holon-ci.tar holon:ci
+
+      - name: Upload image for downstream E2E jobs
+        if: github.event_name != 'push' && (needs.changes.outputs.full_sweep == 'true' || needs.changes.outputs.docker == 'true' || needs.changes.outputs.rust == 'true')
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-holon-docker-image
+          path: target/holon-ci.tar
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Publish images
         if: github.event_name == 'push'
         run: |
           set -euo pipefail
           repository="$(printf '%s' "ghcr.io/${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          commit_tag="${repository}:main-${GITHUB_SHA:0:8}"
           docker tag holon:ci "${repository}:latest"
+          docker tag holon:ci "${commit_tag}"
           docker push "${repository}:latest"
+          docker push "${commit_tag}"
 
-  rust:
-    name: Rust
+  template-validation:
+    name: Agent templates and connector catalog
     needs: changes
-    if: github.event_name == 'push' || needs.changes.outputs.rust == 'true' || needs.changes.outputs.web == 'true'
+    if: github.event_name != 'push' && (needs.changes.outputs.full_sweep == 'true' || needs.changes.outputs.template_validation == 'true')
     runs-on: ubuntu-latest
-    env:
-      RUSTFLAGS: -D warnings
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
         with:
-          node-version: '24'
-          cache: npm
-          cache-dependency-path: |
-            web-gui/app/package-lock.json
-            web-gui/openapi-tools/package-lock.json
+          python-version: '3.12'
 
-      - name: Test and build web GUI
-        if: needs.changes.outputs.web == 'true'
-        run: make web-ci
+      - name: Validate checked-in agent templates
+        run: make validate-agent-templates
+
+      - name: Validate connector catalog (structure, references, identity, history)
+        env:
+          BASE_BRANCH: ${{ github.event.pull_request.base.ref || 'main' }}
+        run: |
+          python3 scripts/validate-connectors.py
+          python3 scripts/validate-connectors-test.py
+          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
+            git fetch --no-tags --depth=1 origin "${BASE_BRANCH}"
+            python3 scripts/validate-connectors.py --base FETCH_HEAD
+          fi
+
+  beta-smoke-scripts:
+    name: Beta smoke scripts
+    needs: changes
+    if: github.event_name != 'push' && (needs.changes.outputs.full_sweep == 'true' || needs.changes.outputs.beta_smoke_scripts == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Ensure sqlite3
+        run: command -v sqlite3 >/dev/null || (sudo apt-get update && sudo apt-get install -y sqlite3)
+
+      - name: Test concurrent-safe database snapshot
+        run: bash scripts/test-beta-real-lib-smoke-snapshot.sh
+
+      - name: Test startup port wait
+        run: bash scripts/test-beta-real-lib-smoke-startup-wait.sh
+
+      - name: Test startup-only smoke mode
+        run: bash scripts/test-beta-real-lib-smoke-startup-only.sh
+
+  install-script:
+    name: Install script
+    needs: changes
+    if: github.event_name != 'push' && (needs.changes.outputs.full_sweep == 'true' || needs.changes.outputs.install_script == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Ensure shellcheck
+        run: command -v shellcheck >/dev/null || (sudo apt-get update && sudo apt-get install -y shellcheck)
+
+      - name: Run shellcheck
+        run: |
+          shellcheck --version | head -3
+          shellcheck install.sh scripts/test-install.sh
+
+      - name: Test install.sh against a stub release directory
+        run: bash scripts/test-install.sh
+
+  acp-nightly-offline:
+    name: ACP Nightly Offline
+    needs: changes
+    if: github.event_name != 'push' && (needs.changes.outputs.full_sweep == 'true' || needs.changes.outputs.acp_nightly == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Run full ACP Nightly offline suite
+        run: python3 -B tests/acp_nightly_offline.py
+
+  rust-lint:
+
+    # Compile under the 16 GB runner budget; see docs/implementation-decisions/ci-rust-memory-budget.md.
+    name: Rust lint
+    needs: changes
+    if: github.event_name != 'push' && (needs.changes.outputs.full_sweep == 'true' || needs.changes.outputs.rust == 'true' || needs.changes.outputs.root_rust == 'true')
+    # Match the main check cache ABI. Shared inputs also run the strict rustc passes here.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    env:
+      RUSTFLAGS: -D warnings
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
+      CARGO_PROFILE_DEV_CODEGEN_UNITS: "1"
+      CARGO_PROFILE_TEST_DEBUG: "line-tables-only"
+      CARGO_PROFILE_TEST_CODEGEN_UNITS: "1"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
+      CARGO_BUILD_JOBS: "2"
+    steps:
+      - uses: actions/checkout@v4
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
 
+      - name: Restore Rust build cache
+        if: needs.changes.outputs.full_sweep == 'true' || needs.changes.outputs.root_rust == 'true'
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          prefix-key: v1-rust
+          shared-key: ci-rust-ubuntu-22.04-rust-build
+          env-vars: RUSTFLAGS
+          cache-bin: false
+          save-if: false
+
       - name: Check formatting
         run: make fmt-check
 
-      - name: Build
-        run: make build
-
-      - name: Package check
-        run: cargo publish --dry-run --locked
-
-      - name: Check generated snapshots
-        run: make snapshots-check
+      - name: Check independent crate formatting
+        run: |
+          cargo fmt --manifest-path crates/holon-daemon/Cargo.toml -- --check
+          cargo fmt --manifest-path crates/holon-domain/Cargo.toml -- --check
+          cargo fmt --manifest-path crates/holon-github/Cargo.toml -- --check
+          cargo fmt --manifest-path crates/holon-acp/Cargo.toml -- --check
+          cargo fmt --manifest-path crates/holon-agent-templates/Cargo.toml -- --check
+          cargo fmt --manifest-path crates/holon-system/Cargo.toml -- --check
+          cargo fmt --manifest-path crates/holon-server/Cargo.toml -- --check
+          cargo fmt --manifest-path crates/holon-http-api/Cargo.toml -- --check
+          cargo fmt --manifest-path crates/holon-storage/Cargo.toml -- --check
+          cargo fmt --manifest-path crates/holon-memory-index/Cargo.toml -- --check
+          cargo fmt --manifest-path crates/holon-inbox/Cargo.toml -- --check
+          cargo fmt --manifest-path crates/holon-observability/Cargo.toml -- --check
+          cargo fmt --manifest-path crates/holon-model-client/Cargo.toml -- --check
+          cargo fmt --manifest-path crates/holon-provider/Cargo.toml -- --check
+          cargo fmt --manifest-path crates/holon-model-catalog/Cargo.toml -- --check
+          cargo fmt --manifest-path crates/holon-model-routing/Cargo.toml -- --check
+          cargo fmt --manifest-path crates/holon-scheduler/Cargo.toml -- --check
+          cargo fmt --manifest-path crates/holon-config/Cargo.toml -- --check
+          cargo fmt --manifest-path crates/holon-context/Cargo.toml -- --check
+          cargo fmt --manifest-path crates/holon-tools/Cargo.toml -- --check
+          cargo fmt --manifest-path crates/holon-web-retrieval/Cargo.toml -- --check
+          cargo fmt --manifest-path crates/holon-client/Cargo.toml -- --check
+          cargo fmt --manifest-path crates/holon-tui/Cargo.toml -- --check
+          cargo fmt --manifest-path crates/decision-core/Cargo.toml -- --check
+          cargo fmt --manifest-path crates/decision-jev/Cargo.toml -- --check
+          cargo fmt --manifest-path crates/decision-openai/Cargo.toml -- --check
 
       - name: Audit test temp resources
         run: make test-resource-lint
 
-      - name: Test
-        run: make test
+      - name: Test CI tooling
+        run: python3 -m unittest tests.test_ci_timing tests.test_ci_test_shards tests.test_build_script tests.test_ci_event_matrix tests.test_ci_rust_selection tests.test_golden_db_verify
 
       - name: Clippy
-        run: make lint
+        if: needs.changes.outputs.full_sweep == 'true' || needs.changes.outputs.root_rust == 'true'
+        run: |
+          if [[ "$CI_CLI_ONLY" == true ]]; then
+            cargo clippy --locked --lib --bins
+          else
+            set -eo pipefail
+            export CARGO_TARGET_DIR="$PWD/target" HOLON_LIB_TEST_SHARD=all
+            for manifest in Cargo.toml crates/holon-runtime/Cargo.toml; do
+              cargo clippy --locked --manifest-path "$manifest" --all-targets --message-format=json |
+                python3 scripts/ci_rust_selection.py check-diagnostics
+            done
+          fi
         env:
           RUSTFLAGS: ""
+          CI_CLI_ONLY: ${{ needs.changes.outputs.cli_only }}
 
-  rust-concurrent:
-    name: Rust Concurrent
+      # Keep the independent rustc passes off the scheduler image dependency path.
+      # Only Clippy clears RUSTFLAGS. These checks inherit -D warnings from the job.
+      - name: Check complete test crate with warnings denied
+        if: needs.changes.outputs.full_sweep == 'true' || (github.event_name == 'pull_request' && needs.changes.outputs.root_rust == 'true' && needs.changes.outputs.strict_targets == 'true')
+        run: |
+          cargo check --locked --all-targets
+          cargo check --locked --manifest-path crates/holon-runtime/Cargo.toml --target-dir target --all-targets
+        env:
+          HOLON_LIB_TEST_SHARD: all
+
+      # Release binaries build with --features local-onnx (see release.yml);
+      # keep the feature-gated path compiling on CI.
+      - name: Check with local-onnx feature
+        if: needs.changes.outputs.full_sweep == 'true' || (github.event_name == 'pull_request' && needs.changes.outputs.root_rust == 'true' && needs.changes.outputs.check_onnx == 'true')
+        run: cargo check --locked --features local-onnx
+
+      - name: Check controlled recovery acceptance feature
+        if: needs.changes.outputs.full_sweep == 'true' || (github.event_name == 'pull_request' && needs.changes.outputs.root_rust == 'true' && (needs.changes.outputs.check_recovery == 'true' || contains(github.event.pull_request.labels.*.name, 'recovery-acceptance')))
+        run: cargo check --locked --features recovery-acceptance
+
+  rust-build:
+
+    # Compile under the 16 GB runner budget; see docs/implementation-decisions/ci-rust-memory-budget.md.
+    name: Rust build
     needs: changes
-    if: github.event_name == 'push' || needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-latest
+    if: needs.changes.outputs.full_sweep == 'true' || needs.changes.outputs.root_rust == 'true' || (github.event_name == 'push' && needs.changes.outputs.rust == 'true' && needs.changes.outputs.runtime_tests_only != 'true')
+    # Match the release Linux ABI floor so the binary runs on Debian bookworm.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
     env:
       RUSTFLAGS: -D warnings
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
+      CARGO_PROFILE_DEV_CODEGEN_UNITS: "1"
+      CARGO_PROFILE_TEST_DEBUG: "line-tables-only"
+      CARGO_PROFILE_TEST_CODEGEN_UNITS: "1"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
+      CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@v4
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Restore Rust build cache
+        id: rust-cache
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          prefix-key: v1-rust
+          # A main cargo check must not fill the immutable key for the optimized PR profile.
+          shared-key: ${{ github.event_name == 'push' && 'ci-rust-ubuntu-22.04-rust-build' || 'ci-rust-ubuntu-22.04-scheduler' }}
+          env-vars: RUSTFLAGS
+          cache-bin: false
+          save-if: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main' }}
+
+      - name: Report Rust cache match
+        run: echo "Rust cache exact match = ${{ steps.rust-cache.outputs.cache-hit }}" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build all targets, including benchmarks
+        if: needs.changes.outputs.full_sweep == 'true'
+        run: make build
+        env:
+          # Scheduled and manual runs already compile c in lib-a.
+          SKIP_RUNTIME_LIBTEST_BUILD: '1'
+
+      # Warm third-party dependencies for the isolated PR scheduler profile on daily main runs.
+      - name: Warm PR scheduler dependency cache
+        if: github.event_name == 'schedule' && github.ref == 'refs/heads/main'
+        run: cargo build --locked --profile ci-scheduler --lib
+
+      - name: Set up Node.js for embedded assets
+        if: github.event_name == 'pull_request' && needs.changes.outputs.root_rust == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+
+      - name: Build application binaries
+        if: github.event_name == 'pull_request' && needs.changes.outputs.root_rust == 'true'
+        run: |
+          set -euo pipefail
+          git config --local core.abbrev 12
+          make web
+          test -s web-gui/app/dist/index.html
+          test -s packages/app-sdk/dist/holon.js
+          cargo build --locked --profile ci-scheduler --bins --features holon-server/embed-assets
+
+      # Smoke-test this path on workflow PRs too, even when Docker supplies the release image.
+      - name: Package PR binary for scheduler acceptance
+        if: github.event_name == 'pull_request' && needs.changes.outputs.root_rust == 'true'
+        run: bash scripts/docker_e2e/package_pr_image.sh
+
+      # On Docker-scoped PRs the downstream scheduler tests the release image.
+      # Exercise the stack-sensitive case on the isolated PR scheduler image as well.
+      - name: Verify PR image child supervision
+        if: github.event_name == 'pull_request' && needs.changes.outputs.root_rust == 'true' && needs.changes.outputs.docker == 'true'
+        run: |
+          python3 scripts/docker-e2e.py --image holon:ci-pr-scheduler --skip-build \
+            --profile scheduler-required --case scheduler-spawn-agent-supervision \
+            --timeout 120 --evidence-dir target/docker-e2e/pr-supervision
+
+      - name: Export PR scheduler image
+        if: github.event_name == 'pull_request' && needs.changes.outputs.root_rust == 'true' && needs.changes.outputs.docker != 'true'
+        run: docker image save --output target/holon-pr-scheduler.tar holon:ci-pr-scheduler
+
+      - name: Upload PR scheduler image
+        if: github.event_name == 'pull_request' && needs.changes.outputs.root_rust == 'true' && needs.changes.outputs.docker != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-holon-pr-scheduler-image
+          path: target/holon-pr-scheduler.tar
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Check main application
+        if: github.event_name == 'push' && needs.changes.outputs.root_rust == 'true'
+        run: cargo check --locked --bins
+
+      - name: Check independent Rust crates
+        if: github.event_name == 'push' && needs.changes.outputs.root_rust != 'true'
+        env:
+          RUST_CRATE_SELECTION: ${{ needs.changes.outputs.rust_crates }}
+        run: python3 scripts/ci_rust_selection.py run check
+
+  rust-test:
+
+    # Compile under the 16 GB runner budget; see docs/implementation-decisions/ci-rust-memory-budget.md.
+    name: Rust Test (${{ matrix.shard }})
+    needs: changes
+    if: github.event_name != 'push' && (needs.changes.outputs.runtime_tests_only == 'true' || needs.changes.outputs.full_sweep == 'true' || needs.changes.outputs.rust_sweep == 'true' || needs.changes.outputs.root_rust == 'true' || (needs.changes.outputs.rust == 'true' && needs.changes.outputs.rust_crates != '[]'))
+    runs-on: ubuntu-latest
+    # Temporarily allow lib-a to finish the full sweep (see #4944).
+    timeout-minutes: ${{ matrix.shard == 'lib-a' && 75 || 60 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.changes.outputs.rust_test_shards || '["lib-a","lib-b","crates","control","cli","misc"]') }}
+    env:
+      CI_CLI_ONLY: ${{ needs.changes.outputs.cli_only }}
+      CI_RUNTIME_TESTS_ONLY: ${{ needs.changes.outputs.runtime_tests_only }}
+      CI_RUNTIME_TEST_GROUPS: ${{ needs.changes.outputs.runtime_test_groups }}
+      CI_RUNTIME_CHANGED_TESTS: ${{ needs.changes.outputs.runtime_changed_tests }}
+      CI_RUNTIME_CORE_GROUPS: ${{ github.event_name == 'pull_request' && needs.changes.outputs.runtime_core_groups || '[]' }}
+      CI_LIB_COMPILE_TIMING: "true"
+      RUSTFLAGS: -D warnings
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
+      CARGO_PROFILE_DEV_DEBUG_ASSERTIONS: "true"
+      CARGO_PROFILE_TEST_DEBUG: "line-tables-only"
+      CARGO_PROFILE_TEST_DEBUG_ASSERTIONS: "true"
+      # Keep the runtime and database libtest binaries out of one large LLVM module.
+      CARGO_PROFILE_TEST_CODEGEN_UNITS: ${{ startsWith(matrix.shard, 'lib-') && '16' || '1' }}
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
+      CARGO_BUILD_JOBS: "2"
+      HOLON_TEST_SATURATION_HEARTBEAT_BUDGET_MS: "1000"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Restore test shard build cache
+        id: rust-cache
+        env:
+          # Standalone lockfiles are outside the root Cargo workspace.
+          CI_CRATE_INPUTS: ${{ matrix.shard == 'crates' && hashFiles('crates/*/Cargo.lock', 'crates/*/Cargo.toml') || '' }}
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          prefix-key: v1-rust
+          # The action hashes CARGO_* (including codegen units). Separate
+          # standalone manifests from root targets with a different dependency graph.
+          shared-key: ${{ matrix.shard == 'crates' && 'ci-independent' || 'ci-rust-rust-test' }}
+          env-vars: RUSTFLAGS CI_CRATE_INPUTS
+          cache-bin: false
+          # Only trusted full runs publish shared test caches.
+          save-if: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && contains(fromJSON('["lib-b","misc","crates"]'), matrix.shard) }}
+
+      # A fallback hit also reports cache-hit=false. Never overlay a restored target.
+      - name: Check standalone dependency cache
+        id: standalone-cache
+        if: matrix.shard == 'crates' && steps.rust-cache.outputs.cache-hit != 'true'
+        run: |
+          if [[ ! -d target/debug/deps ]]; then
+            echo "cold=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Restore root test dependencies on a cold standalone build
+        if: steps.standalone-cache.outputs.cold == 'true'
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          prefix-key: v1-rust
+          shared-key: ci-rust-rust-test
+          env-vars: RUSTFLAGS
+          cache-bin: false
+          save-if: false
+          # The dedicated cache remains the only writer on this shard.
+
+      - name: Set up Node.js for App SDK tests
+        if: matrix.shard == 'misc'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.1'
+
+      - name: Build App SDK for embedded asset tests
+        if: matrix.shard == 'misc'
+        run: make app-sdk
+
+      - name: Install pinned Feishu MCP plugin from npm
+        if: matrix.shard == 'misc'
+        run: |
+          set -euo pipefail
+          install_dir="${RUNNER_TEMP}/feishu-mcp-plugin"
+          rm -rf "${install_dir}"
+          mkdir -p "${install_dir}"
+          cp tests/mcp_event_plugin/fixtures/feishu-mcp/package.json \
+            tests/mcp_event_plugin/fixtures/feishu-mcp/package-lock.json \
+            "${install_dir}/"
+          (
+            cd "${install_dir}"
+            npm ci --engine-strict --omit=dev --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org
+          )
+          bin_path="${install_dir}/node_modules/.bin/agentinbox-feishu-mcp"
+          test -x "${bin_path}"
+          echo "HOLON_TEST_FEISHU_MCP_BIN=${bin_path}" >> "${GITHUB_ENV}"
+
+      - name: Build pinned candidate MCP plugins from agentinbox
+        if: matrix.shard == 'misc'
+        run: |
+          set -euo pipefail
+          pin_file="tests/mcp_event_plugin/fixtures/exclusive-push/plugin-pin.json"
+          repo_url="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["sourceRepository"])' "${pin_file}")"
+          commit_sha="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["sourceCommit"])' "${pin_file}")"
+          build_dir="${RUNNER_TEMP}/agentinbox-exclusive-push"
+          rm -rf "${build_dir}"
+          mkdir -p "${build_dir}"
+          git -C "${build_dir}" init -q
+          git -C "${build_dir}" remote add origin "${repo_url}.git"
+          git -C "${build_dir}" fetch --depth 1 origin "${commit_sha}"
+          git -C "${build_dir}" checkout --detach FETCH_HEAD
+          test "$(git -C "${build_dir}" rev-parse HEAD)" = "${commit_sha}"
+          (
+            cd "${build_dir}"
+            npm ci --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org
+            for key in telegram feishu github email ntfy; do
+              dir="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["plugins"][sys.argv[2]]["directory"])' "${GITHUB_WORKSPACE}/${pin_file}" "${key}")"
+              npm --prefix "${dir}" run build
+            done
+          )
+          for key in telegram feishu github email ntfy; do
+            entry="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["plugins"][sys.argv[2]]["distEntry"])' "${pin_file}" "${key}")"
+            env_name="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["plugins"][sys.argv[2]]["env"])' "${pin_file}" "${key}")"
+            js_path="${build_dir}/${entry}"
+            test -f "${js_path}"
+            echo "${env_name}=${js_path}" >> "${GITHUB_ENV}"
+          done
+
+      - name: Run test shard
+        env:
+          # Scope selection to this step so the RUST_* cache fingerprint stays stable.
+          RUST_CRATE_SELECTION: ${{ matrix.shard == 'crates' && needs.changes.outputs.rust_crates || '' }}
+        run: |
+          set -o pipefail
+          mkdir -p target/ci-timing
+          free -h
+          /usr/bin/time -v make test-shard SHARD=${{ matrix.shard }} 2>&1 | tee target/ci-timing/rust-test.log
+
+      - name: Summarize Rust test targets
+        if: always()
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          python3 scripts/ci_timing.py parse-test-log \
+            --input target/ci-timing/rust-test.log \
+            --shard "${{ matrix.shard }}" --cache-hit "${{ steps.rust-cache.outputs.cache-hit }}" \
+            --output target/ci-timing/rust-test-targets.json
+
+      - name: Upload Rust test timing
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-rust-test-timing-${{ matrix.shard }}-${{ github.run_attempt }}
+          path: |
+            target/ci-timing/rust-test-targets.json
+            target/ci-timing/lib-test-names-*.json
+            target/ci-timing/lib-test-selected-*.json
+          if-no-files-found: warn
+
+  rust-concurrent:
+
+    # Compile under the 16 GB runner budget; see docs/implementation-decisions/ci-rust-memory-budget.md.
+    name: Rust Concurrent
+    needs: changes
+    if: github.event_name != 'push' && (needs.changes.outputs.full_sweep == 'true' || needs.changes.outputs.rust_sweep == 'true' || (needs.changes.outputs.root_rust == 'true' && needs.changes.outputs.cli_only != 'true'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      RUSTFLAGS: -D warnings
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
+      CARGO_PROFILE_DEV_DEBUG_ASSERTIONS: "true"
+      CARGO_PROFILE_TEST_DEBUG: "line-tables-only"
+      CARGO_PROFILE_TEST_DEBUG_ASSERTIONS: "true"
+      CARGO_PROFILE_TEST_CODEGEN_UNITS: "1"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
+      CARGO_BUILD_JOBS: "2"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Restore concurrent test build cache
+        id: rust-cache
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          prefix-key: v1-rust
+          shared-key: ci-rust-rust-test
+          env-vars: RUSTFLAGS
+          cache-bin: false
+          # Same profile as misc, which writes the cache on schedule.
+          save-if: false
+
+      - name: Report Rust cache match
+        run: echo "Rust cache exact match = ${{ steps.rust-cache.outputs.cache-hit }}" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Test concurrent runtime lifecycles
         run: make test-concurrent
 
-      - name: Repeat core lifecycle tests on main
-        if: github.event_name == 'push'
-        run: make test-concurrent-repeat CONCURRENT_REPEATS=2
-
-  coverage:
-    name: Coverage
-    needs: changes
-    if: github.event_name == 'push' || needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: '24'
-          cache: npm
-          cache-dependency-path: web-gui/app/package-lock.json
-
-      - name: Build web GUI
-        if: needs.changes.outputs.web == 'true'
-        run: make web
-
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: llvm-tools
-
-      - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@cargo-llvm-cov
-
-      - name: Generate coverage
-        run: cargo llvm-cov --all-targets --lcov --output-path lcov.info
-
-      - name: Upload coverage artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: coverage-report
-          path: lcov.info
-
   e2e-scheduler:
     name: Scheduler Live Canary (optional)
-    needs: changes
-    if: contains(github.event.pull_request.labels.*.name, 'e2e-scheduler')
+    needs:
+      - changes
+      - docker
+    if: always() && (needs.docker.result == 'success' || needs.docker.result == 'skipped') && (needs.changes.outputs.docker == 'true' || needs.changes.outputs.rust == 'true') && contains(github.event.pull_request.labels.*.name, 'e2e-scheduler')
     runs-on: ubuntu-latest
     continue-on-error: true
     timeout-minutes: 20
@@ -342,10 +1467,25 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Download shared image
+        if: needs.docker.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: ci-holon-docker-image
+          path: target
+
+      - name: Load shared image
+        if: needs.docker.result == 'success'
+        run: |
+          docker image load --input target/holon-ci.tar
+          docker image tag holon:ci holon:e2e
+
       - name: Set up Docker Buildx
+        if: needs.docker.result == 'skipped'
         uses: docker/setup-buildx-action@v4
 
       - name: Build image
+        if: needs.docker.result == 'skipped'
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -353,7 +1493,7 @@ jobs:
           push: false
           tags: holon:e2e
           cache-from: type=gha,scope=holon-docker
-          cache-to: type=gha,mode=max,scope=holon-docker
+          cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max,scope=holon-docker' || '' }}
 
       - name: Prepare provider configuration
         env:
@@ -433,27 +1573,88 @@ jobs:
           HOLON_E2E_PROVIDER_CONFIG_FILE: /tmp/holon-e2e-config.json
         run: rm -f "${HOLON_E2E_PROVIDER_ENV_FILE}" "${HOLON_E2E_PROVIDER_CONFIG_FILE}"
 
+  task-result-controlled-required:
+    name: Task-result controlled recovery required
+    needs: changes
+    # Controlled acceptance is the slowest CI tier: the feature-gated
+    # recovery-acceptance image build plus the real-backoff sixth-rejected
+    # case (~40 minutes measured). It does not run on every Rust PR.
+    # Unconditional coverage stays with the nightly full sweep and release
+    # E2E; a Rust/Docker PR opts in with the `recovery-acceptance` label
+    # (the same label pattern as the e2e-scheduler canary) when it changes
+    # task-result recovery invariants. The fast suite still runs per PR.
+    if: needs.changes.outputs.full_sweep == 'true' || (github.event_name == 'pull_request' && (needs.changes.outputs.docker == 'true' || needs.changes.outputs.rust == 'true') && contains(github.event.pull_request.labels.*.name, 'recovery-acceptance'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v4
+      - name: Prepare separately identified recovery test build
+        run: python3 scripts/prepare-identified-docker-context.py --recovery-acceptance --destination "$RUNNER_TEMP/holon-recovery-test"
+      - name: Build isolated recovery test image
+        uses: docker/build-push-action@v7
+        with:
+          context: ${{ runner.temp }}/holon-recovery-test/context
+          file: ${{ runner.temp }}/holon-recovery-test/Dockerfile
+          load: true
+          push: false
+          tags: holon:recovery-acceptance
+          cache-from: type=gha,scope=holon-recovery-acceptance
+          cache-to: type=gha,mode=max,scope=holon-recovery-acceptance
+      - name: Build isolated provider fixture
+        run: docker build -t holon-openai-responses-stub:local tests/e2e/docker/openai_stub
+      - name: Run controlled canonical-order and sixth-source hard gates
+        run: |
+          python3 scripts/docker-task-result-recovery.py \
+            --image holon:recovery-acceptance \
+            --python-image holon-openai-responses-stub:local \
+            --expected-revision "$(git rev-parse HEAD)" \
+            --suite controlled --timeout 3600 \
+            --evidence-dir target/docker-e2e/task-result-controlled
+      - name: Upload controlled recovery evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: task-result-controlled
+          path: target/docker-e2e/task-result-controlled
+
   scheduler-e2e-required:
     name: Scheduler E2E Required
-    needs: changes
-    if: github.event_name == 'push' || needs.changes.outputs.docker == 'true' || needs.changes.outputs.rust == 'true'
+    needs:
+      - changes
+      - docker
+      - rust-build
+    if: always() && github.event_name != 'push' && (needs.docker.result == 'success' || (needs.docker.result == 'skipped' && needs.rust-build.result == 'success')) && (needs.changes.outputs.full_sweep == 'true' || needs.changes.outputs.docker == 'true' || needs.changes.outputs.root_rust == 'true')
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
-
-      - name: Build image
-        uses: docker/build-push-action@v7
+      - name: Download shared image
+        if: needs.docker.result == 'success'
+        uses: actions/download-artifact@v4
         with:
-          context: .
-          load: true
-          push: false
-          tags: holon:scheduler-required
-          cache-from: type=gha,scope=holon-docker
-          cache-to: type=gha,mode=max,scope=holon-docker
+          name: ci-holon-docker-image
+          path: target
+
+      - name: Load shared image
+        if: needs.docker.result == 'success'
+        run: |
+          docker image load --input target/holon-ci.tar
+          docker image tag holon:ci holon:scheduler-required
+
+      - name: Download PR scheduler image
+        if: needs.docker.result == 'skipped'
+        uses: actions/download-artifact@v4
+        with:
+          name: ci-holon-pr-scheduler-image
+          path: target
+
+      - name: Load PR scheduler image
+        if: needs.docker.result == 'skipped'
+        run: |
+          docker image load --input target/holon-pr-scheduler.tar
+          docker image tag holon:ci-pr-scheduler holon:scheduler-required
 
       - name: Run deterministic scheduler E2E
         run: |
@@ -465,6 +1666,31 @@ jobs:
             --scheduler-matrix \
             --timeout 120 \
             --evidence-dir target/docker-e2e/scheduler-required
+
+      - name: Prepare previous-release lifecycle fixture (fail closed)
+        run: |
+          python3 scripts/prepare-previous-release-image.py \
+            --ref v0.30.0 \
+            --expected-sha256 20d5b7c544c9d55977188e69e03fc90825748c5d26dd47e9d5b32c9146c4e32c \
+            --output target/docker-e2e/previous-v030-source.json
+
+      - name: Run deterministic runtime lifecycle hard gate
+        run: |
+          set -euo pipefail
+          python3 scripts/docker-e2e.py \
+            --image holon:scheduler-required --skip-build \
+            --previous-image holon-e2e-previous:0.30.0 \
+            --profile runtime-lifecycle-required \
+            --evidence-dir target/docker-e2e/runtime-lifecycle-required
+
+      - name: Run owned task-result fast hard gate
+        run: |
+          python3 scripts/docker-task-result-recovery.py \
+            --image holon:scheduler-required \
+            --python-image holon-openai-responses-stub:local \
+            --expected-revision "$(git rev-parse HEAD)" \
+            --suite fast --timeout 180 \
+            --evidence-dir target/docker-e2e/task-result-fast
 
       - name: Verify required reports
         run: |
@@ -480,6 +1706,13 @@ jobs:
               report = json.loads((root / name).read_text())
               if report["status"] != "pass":
                   raise SystemExit(f"{name} did not pass: {report['status']}")
+          lifecycle = json.loads(Path("target/docker-e2e/runtime-lifecycle-required/summary.json").read_text())
+          expected = {"runtime-agent-lifecycle", "runtime-shared-credential-delete", "runtime-upgrade-v030"}
+          results = lifecycle["case_results"]
+          if (lifecycle["status"] != "pass" or len(results) != len(expected)
+              or {case["id"] for case in results} != expected
+              or any(case["status"] != "pass" for case in results)):
+              raise SystemExit("Runtime lifecycle gate omitted or failed a required case")
           PY
 
       - name: Upload scheduler evidence
@@ -487,4 +1720,88 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: scheduler-e2e-required
-          path: target/docker-e2e/scheduler-required
+          path: |
+            target/docker-e2e/scheduler-required
+            target/docker-e2e/runtime-lifecycle-required
+            target/docker-e2e/previous-v030-source.json
+            target/docker-e2e/task-result-fast
+
+  timing:
+    name: CI Timing
+    needs:
+      - changes
+      - web
+      - macos-app
+      - macos-rust-check
+      - macos-rust-cross-check
+      - docker
+      - rust-lint
+      - rust-build
+      - rust-test
+      - rust-concurrent
+      - e2e-scheduler
+      - scheduler-e2e-required
+    if: always() && (needs.changes.outputs.full_sweep == 'true' || needs.changes.outputs.rust_sweep == 'true' || needs.changes.outputs.rust == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Report scheduled Rust regression status
+        if: github.event_name == 'schedule'
+        env:
+          MATRIX: ${{ needs.rust-test.result }}
+          CONCURRENT: ${{ needs.rust-concurrent.result }}
+        run: |
+          echo "Rust Full — test matrix $MATRIX, concurrent $CONCURRENT" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$MATRIX" != success || "$CONCURRENT" != success ]]; then
+            echo "::error::Scheduled Rust Full did not pass on $GITHUB_SHA"
+          fi
+
+      - name: Download Rust test timing
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ci-rust-test-timing-*
+          path: target/ci-timing
+
+      - name: Collect workflow timing
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p target/ci-timing/history
+          gh api --paginate --slurp \
+            "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs?per_page=100" \
+            > target/ci-timing/current-jobs.json
+          gh api \
+            "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?status=success&event=${GITHUB_EVENT_NAME}&per_page=10" \
+            --jq '.workflow_runs[].id' \
+            > target/ci-timing/history-run-ids.txt
+          export GITHUB_REPOSITORY GH_TOKEN
+          # shellcheck disable=SC2016
+          xargs -r -P 10 -I {} sh -c '
+            gh api --paginate --slurp \
+              "repos/${GITHUB_REPOSITORY}/actions/runs/{}/jobs?per_page=100" \
+              > "target/ci-timing/history/{}.json"
+          ' < target/ci-timing/history-run-ids.txt
+          python3 scripts/ci_timing.py summarize \
+            --current-jobs target/ci-timing/current-jobs.json \
+            --history-dir target/ci-timing/history \
+            --rust-test-targets target/ci-timing/*/rust-test-targets.json \
+            --output target/ci-timing/summary.json \
+            --summary "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload CI timing
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-timing-${{ github.run_attempt }}
+          path: |
+            target/ci-timing/summary.json
+            target/ci-timing/rust-test-targets.json
+          if-no-files-found: warn

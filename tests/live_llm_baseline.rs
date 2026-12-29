@@ -210,6 +210,20 @@ async fn live_llm_baseline_anthropic_prompt_cache_hit() -> Result<()> {
         ProviderTransportKind::AnthropicMessages,
         "anthropic provider must use Anthropic Messages transport"
     );
+    // Implicit-cache endpoints (deepseek, bigmodel) ignore explicit
+    // `cache_control`; setting HOLON_LIVE_ANTHROPIC_CACHE_CONTROL=false
+    // exercises the capability-gated wire shape live: no cache mimicry,
+    // caller-owned sampling, automatic caching still expected to hit.
+    let cache_control = std::env::var("HOLON_LIVE_ANTHROPIC_CACHE_CONTROL")
+        .ok()
+        .map(|value| !matches!(value.trim(), "false" | "0" | "no"))
+        .unwrap_or(true);
+    if !cache_control {
+        provider_config
+            .context_management
+            .cache_capabilities
+            .cache_control = false;
+    }
     let trace_home_dir = tempfile::tempdir()?;
     let provider = AnthropicProvider::from_runtime_config(
         provider_config,
@@ -222,6 +236,8 @@ async fn live_llm_baseline_anthropic_prompt_cache_hit() -> Result<()> {
 
     let first = provider
         .complete_turn(ProviderTurnRequest {
+            dispatch_guard: None,
+            provider_session_id: None,
             continuation_scope_id: None,
             prompt_frame: frame.clone(),
             conversation: vec![ConversationMessage::UserText(
@@ -235,6 +251,8 @@ async fn live_llm_baseline_anthropic_prompt_cache_hit() -> Result<()> {
         .context("first Anthropic live cache baseline request failed")?;
     let second = provider
         .complete_turn(ProviderTurnRequest {
+            dispatch_guard: None,
+            provider_session_id: None,
             continuation_scope_id: None,
             prompt_frame: frame,
             conversation: vec![ConversationMessage::UserText(
@@ -255,6 +273,19 @@ async fn live_llm_baseline_anthropic_prompt_cache_hit() -> Result<()> {
     println!(
         "live_llm_baseline_anthropic_cache first={first_cache:?} second={second_cache:?} first_tokens=({},{}) second_tokens=({},{})",
         first.input_tokens, first.output_tokens, second.input_tokens, second.output_tokens
+    );
+    // Both cache strategies must carry the frame's stable context blocks into
+    // the request: the transport folds non-TurnScoped context into the system
+    // prefix instead of relying on conversation materialization (#3176).
+    let first_cached_input = first_cache
+        .as_ref()
+        .map(|usage| usage.read_input_tokens + usage.creation_input_tokens)
+        .unwrap_or(0);
+    assert!(
+        first.input_tokens + first_cached_input > 3000,
+        "expected the first Anthropic live cache baseline request to include the stable context blocks; first={first_cache:?} first_tokens=({},{})",
+        first.input_tokens,
+        first.output_tokens
     );
     assert!(
         second_cache.read_input_tokens > 0,

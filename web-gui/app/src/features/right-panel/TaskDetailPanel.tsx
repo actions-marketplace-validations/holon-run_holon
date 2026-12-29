@@ -1,3 +1,4 @@
+import { useCopyText } from "../../components/ClipboardProvider";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 
@@ -8,11 +9,14 @@ import type {
   TaskFailureArtifact,
   TaskStatusSnapshot,
   TaskSummary,
+  TaskTargetRef,
   WorkItemSummary,
 } from "../../runtime/types";
 import { normalizeTaskDetailContent } from "./TaskDetailRenderers";
+import { TaskConversationLink } from "./TaskConversationLink";
+import { ObjectDetailRefreshFeedback } from "./ObjectDetailRefreshFeedback";
+import { refreshSelectedAgentResources } from "../../runtime/selected-agent-resource-invalidation";
 
-const ACTIVE_REFRESH_MS = 4000;
 const TERMINAL_STATUSES = new Set(["completed", "failed", "cancelled", "interrupted"]);
 
 function formatDateTime(value: string | null | undefined): string {
@@ -40,19 +44,15 @@ function computeDuration(createdAt: string, updatedAt: string, isRunning: boolea
   return formatDuration(end - start);
 }
 
-function copyToClipboard(text: string): void {
-  if (!navigator.clipboard) return;
-  void navigator.clipboard.writeText(text);
-}
-
 interface TaskDetailPanelProps {
   task: TaskSummary;
   detailState?: TaskDetailState;
   agentId: string;
   onOpenWorkItem?: (workItem: WorkItemSummary) => void;
+  onOpenConversation?: (target: TaskTargetRef) => void;
 }
 
-export function TaskDetailPanel({ task, detailState, agentId, onOpenWorkItem }: TaskDetailPanelProps) {
+export function TaskDetailPanel({ task, detailState, agentId, onOpenWorkItem, onOpenConversation }: TaskDetailPanelProps) {
   const { t } = useTranslation();
   const loadAgentTaskDetail = useRuntimeStore((s) => s.loadAgentTaskDetail);
   const loading = detailState?.loading && !detailState?.output;
@@ -60,22 +60,14 @@ export function TaskDetailPanel({ task, detailState, agentId, onOpenWorkItem }: 
   const status = detailState?.status;
   const taskRecord = output?.task;
   const effectiveStatus = status?.status ?? taskRecord?.status ?? output?.status ?? task.status;
+  const effectiveKind = status?.kind ?? taskRecord?.kind ?? task.kind;
   const isRunning = !TERMINAL_STATUSES.has(effectiveStatus);
-  const detail = normalizeTaskDetailContent(task, output);
+  const detail = normalizeTaskDetailContent({ ...task, kind: effectiveKind }, output);
   const summary = detail.summary || task.summary;
 
   const handleRefresh = useCallback(() => {
-    void loadAgentTaskDetail(agentId, task.id, true);
+    if (!refreshSelectedAgentResources(agentId)) void loadAgentTaskDetail(agentId, task.id, true);
   }, [agentId, task.id, loadAgentTaskDetail]);
-
-  // Auto-refresh for running tasks
-  useEffect(() => {
-    if (!isRunning) return;
-    const interval = setInterval(() => {
-      void loadAgentTaskDetail(agentId, task.id, true);
-    }, ACTIVE_REFRESH_MS);
-    return () => clearInterval(interval);
-  }, [isRunning, agentId, task.id, loadAgentTaskDetail]);
 
   const failureArtifact = useMemo(() => {
     const raw = taskRecord?.failure_artifact as TaskFailureArtifact | undefined;
@@ -84,11 +76,11 @@ export function TaskDetailPanel({ task, detailState, agentId, onOpenWorkItem }: 
   }, [taskRecord]);
 
   return (
-    <article className="task-detail inspector-list-item featured">
+    <article className="task-detail detail-surface">
       <TaskDetailHeader
         summary={summary}
         status={effectiveStatus}
-        kind={status?.kind ?? task.kind}
+        kind={effectiveKind}
         createdAt={status?.created_at}
         updatedAt={status?.updated_at}
         isRunning={isRunning}
@@ -96,7 +88,8 @@ export function TaskDetailPanel({ task, detailState, agentId, onOpenWorkItem }: 
         onRefresh={handleRefresh}
         t={t}
       />
-      {detailState?.error ? <p className="inspector-error">{detailState.error}</p> : null}
+      <TaskConversationLink task={task} target={task.target ?? status?.target} fromAgentId={agentId} onOpenConversation={onOpenConversation} />
+      <ObjectDetailRefreshFeedback state={detailState} />
       {failureArtifact ? <TaskFailureSection failure={failureArtifact} t={t} /> : null}
       <TaskOverviewSection status={status} task={task} onOpenWorkItem={onOpenWorkItem} t={t} />
       {task.kind === "command_task" || status?.kind === "command_task" ? (
@@ -137,10 +130,10 @@ function TaskDetailHeader({
   const duration = createdAt ? computeDuration(createdAt, updatedAt ?? createdAt, isRunning) : null;
 
   return (
-    <div className="task-detail-header">
+    <div className="task-detail-header detail-heading">
       <div className="inspector-list-head">
         <strong>{summary || t("inspector.taskOutput")}</strong>
-        <StatusBadge className="state-chip" kind="task" value={status} />
+        <StatusBadge className="state-chip" kind="task" value={status} showLabel />
       </div>
       <div className="task-detail-subhead">
         <span className="task-detail-kind">{kind}</span>
@@ -158,7 +151,7 @@ function TaskDetailHeader({
           type="button"
           className="task-detail-refresh"
           onClick={onRefresh}
-          aria-label={t("inspector.refresh")}
+          aria-label={t("rightPanel.refreshDetail")}
         >
           ↻
         </button>
@@ -242,6 +235,7 @@ function CommandTaskSection({
   status?: TaskStatusSnapshot;
   t: TFunc;
 }) {
+  const copyToClipboard = useCopyText();
   const cmd = status?.command?.cmd ?? task.command ?? "";
   const workdir = status?.command?.workdir ?? task.workdir;
   const shell = status?.command?.shell;
@@ -309,15 +303,44 @@ function ChildAgentTaskSection({
   const supervision = status.child_supervision;
   const tokenUsage = status.token_usage;
   const childAgentId = status.child_agent_id ?? supervision?.child_agent_id;
+  const liveChild = useRuntimeStore((state) => {
+    if (!childAgentId) return undefined;
+    return (
+      state.bootstrap.agents.find((agent) => agent.id === childAgentId)
+      ?? state.sessionsByAgentId[childAgentId]?.detail?.agent
+    );
+  });
+  const foldedChild = useRuntimeStore((state) => {
+    if (!childAgentId || liveChild) return undefined;
+    for (const group of Object.values(state.foldedSubagentsByRootId)) {
+      const folded = group.items.find((item) => item.agentId === childAgentId);
+      if (folded) return folded;
+    }
+    return undefined;
+  });
+  const resolvedChildName = liveChild?.name ?? foldedChild?.name;
+  const resolvedChildAttention = liveChild?.operatorAttention ?? null;
 
   return (
     <div className="task-detail-section">
       <h3 className="task-detail-section-title">{t("inspector.childAgent")}</h3>
       <dl className="inspector-facts">
+        {resolvedChildName ? (
+          <div>
+            <dt>{t("agent.nameLabel")}</dt>
+            <dd><strong>{resolvedChildName}</strong></dd>
+          </div>
+        ) : null}
         {childAgentId ? (
           <div>
             <dt>{t("inspector.agentId")}</dt>
             <dd><code>{childAgentId}</code></dd>
+          </div>
+        ) : null}
+        {resolvedChildAttention ? (
+          <div>
+            <dt>{t("app.needsYou")}</dt>
+            <dd>{resolvedChildAttention.reason}</dd>
           </div>
         ) : null}
         {observability?.phase ? (
@@ -416,6 +439,7 @@ function TaskOutputSection({
   isRunning: boolean;
   t: TFunc;
 }) {
+  const copyToClipboard = useCopyText();
   const tabs = useMemo(() => {
     const result: { key: OutputTab; label: string; value: string; variant?: "error" }[] = [];
     if (detail.stdout) result.push({ key: "stdout", label: t("inspector.stdout"), value: detail.stdout });

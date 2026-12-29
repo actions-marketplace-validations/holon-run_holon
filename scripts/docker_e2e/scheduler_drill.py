@@ -508,6 +508,7 @@ def make_harness(
         keep=True,
         resource_names=resource_names(record),
         control_token=read_control_token(record["drill_run_id"]),
+        bootstrap_agent_id="main",
     )
 
 
@@ -517,6 +518,7 @@ def attach_running(harness: CaseHarness) -> None:
     port = result.stdout.strip().splitlines()[0].rsplit(":", 1)[-1]
     harness.base_url = f"http://127.0.0.1:{port}"
     harness.wait_readiness()
+    harness.ensure_bootstrap_agent()
 
 
 def wait_for_turn_after(
@@ -537,7 +539,7 @@ def wait_for_turn_after(
             after_seq=event_poll_cursor,
         )
         events = batch["events"]
-        event_poll_cursor = int(batch["newest_seq"])
+        event_poll_cursor = int(batch["resume_after_seq"])
         target_turn_ids.update(
             event["payload"].get("turn_id")
             for event in events
@@ -682,10 +684,18 @@ def exercise_reducer_ingress(
     duplicate: bool = False,
     out_of_order: bool = False,
 ) -> dict[str, Any]:
-    webhook_body = {"drill": marker, "surface": "webhook"}
+    webhook_body = {
+        "kind": "webhook_event",
+        "json": {"drill": marker, "surface": "webhook"},
+        "origin": {
+            "kind": "webhook",
+            "source": "scheduler-drill",
+            "event_type": "drill_webhook",
+        },
+    }
     webhook = harness.request(
         "POST",
-        f"/api/webhooks/generic/{harness.agent_id}",
+        harness.agent_path("enqueue"),
         webhook_body,
     )
     write_json(harness.evidence / "reducer-webhook.json", webhook)
@@ -694,7 +704,7 @@ def exercise_reducer_ingress(
             harness.evidence / "reducer-webhook-duplicate.json",
             harness.request(
                 "POST",
-                f"/api/webhooks/generic/{harness.agent_id}",
+                harness.agent_path("enqueue"),
                 webhook_body,
             ),
         )
@@ -899,12 +909,12 @@ def exercise_wait_rearm_race(
         {"drill": marker, "trigger": "duplicate-second"},
     )
     require(
-        first.get("disposition") == "triggered",
-        f"first callback was not a fresh trigger: {first}",
+        first.get("disposition") == "inserted",
+        f"first callback was not committed to inbox: {first}",
     )
     require(
-        duplicate.get("disposition") == "coalesced",
-        f"duplicate callback did not land in the running generation: {duplicate}",
+        duplicate.get("disposition") == "inserted",
+        f"duplicate callback was not committed to inbox: {duplicate}",
     )
     task_waiting = harness.wait_work_item_scheduling_state(
         objective_marker=objective,
@@ -920,12 +930,13 @@ def exercise_wait_rearm_race(
         duplicate_snapshot = harness.runtime_db_snapshot(
             "wait-rearm-duplicate-processed"
         )
+        duplicate_pos = duplicate["position"]
         duplicate_messages = [
             row
             for row in duplicate_snapshot["messages"]
             if row["kind"] == "system_tick"
-            and marker in row.get("payload_json", "")
-            and "duplicate-second" in row.get("payload_json", "")
+            and "inbox_wake_bridge" in row.get("payload_json", "")
+            and f"through position {duplicate_pos}" in row.get("payload_json", "")
         ]
         require(
             len(duplicate_messages) == 1,
@@ -987,8 +998,8 @@ def exercise_wait_rearm_race(
         {"drill": marker, "trigger": "fresh-after-rearm"},
     )
     require(
-        final.get("disposition") == "triggered",
-        f"fresh callback did not trigger the rearmed wait: {final}",
+        final.get("disposition") == "inserted",
+        f"fresh callback was not committed to inbox: {final}",
     )
     harness.wait_work_item(
         objective_marker=objective,
@@ -1110,8 +1121,16 @@ def exercise_wait_triggers(harness: CaseHarness, marker: str) -> None:
     )
     harness.request(
         "POST",
-        f"/api/webhooks/generic/{harness.agent_id}",
-        {"drill": marker, "trigger": "webhook"},
+        harness.agent_path("enqueue"),
+        {
+            "kind": "webhook_event",
+            "json": {"drill": marker, "trigger": "webhook"},
+            "origin": {
+                "kind": "webhook",
+                "source": "scheduler-drill",
+                "event_type": "drill_webhook",
+            },
+        },
     )
     wait_seed_completion(harness, webhook_seed, "webhook")
 
@@ -1341,6 +1360,7 @@ def prepare_stress_harnesses(
             "POST",
             f"/api/control/agents/{agent_id}/create",
             {},
+            expected_status=(200, 202),
         )
         worker_harness = copy.copy(harness)
         worker_harness.agent_id = agent_id
@@ -2598,14 +2618,14 @@ def preflight(args: argparse.Namespace) -> int:
                 "tool-round",
                 DRILL_PREFIX
                 + "1. Call GetAgent.\n"
-                "2. Call ListModelProviders.\n"
-                f"3. Call ListProviderModels for provider {provider} with limit 5.\n"
+                "2. Call ListWorkItems.\n"
+                "3. Call ListTasks with limit 5.\n"
                 f"4. Answer with the literal marker {marker}.",
             )
             harness.assert_tools(
                 "tool-round",
                 baseline,
-                ["GetAgent", "ListModelProviders", "ListProviderModels"],
+                ["GetAgent", "ListWorkItems", "ListTasks"],
             )
             events = harness.events("provider")
             provider_events = [
@@ -2615,11 +2635,9 @@ def preflight(args: argparse.Namespace) -> int:
                 and int(event["payload"].get("turn_index", 0)) > baseline
             ]
             require(provider_events, "provider_round_completed event is missing")
-            winning = (
-                provider_events[-1]["payload"]
-                .get("provider_attempt_timeline", {})
-                .get("winning_model_ref")
-            )
+            # Attempt timelines are durable-audit-only in public event
+            # payloads; the active model ref still names the served route.
+            winning = provider_events[-1]["payload"].get("active_model")
             require(
                 normalize_model_route(str(winning)) == normalize_model_route(model),
                 f"winning model mismatch: {winning}",

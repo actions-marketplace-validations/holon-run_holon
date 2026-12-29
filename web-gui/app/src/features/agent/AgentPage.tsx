@@ -1,94 +1,134 @@
 import {
   ArrowUp,
+  ArrowDown,
+  Info,
   LoaderCircle,
   Paperclip,
+  RefreshCw,
   Square,
   Unplug,
+  Gauge,
+  Zap,
 } from "lucide-react";
 import {
   useEffect, useLayoutEffect, useMemo, useRef, useState,
-  type CSSProperties, type DragEvent, type FormEvent, type KeyboardEvent, type MutableRefObject, type RefObject,
+  type ClipboardEvent, type CSSProperties, type DragEvent, type FormEvent, type MouseEvent, type MutableRefObject,
 } from "react";
 import { createPortal } from "react-dom";
-import { useVirtualizer, type VirtualItem, type Virtualizer } from "@tanstack/react-virtual";
 
+import { ModelList } from "../../components/models/ModelList";
+import { modelSourceLabel } from "../../lib/model-presentation";
+import { rememberModel } from "../../lib/model-preferences";
 import { Button } from "../../components/ui/Button";
 import { EmptyState } from "../../components/ui/EmptyState";
 import { compactModelRouteDisplay } from "../../lib/model-route-ref";
-import { deriveAgentDisplayStatus } from "../../runtime/agent-status";
-import { filterTimelineByDisplayLevel } from "../../runtime/session-reducer";
-import { TimelineTurnGroup, WorkingIndicator } from "./AgentTimeline";
-import { collectWorkingActivitiesForCurrentTurn, groupTimelineTurns, itemHasEventSeq, type TimelineTurn } from "./timeline-utils";
+import { ComposerOptionPicker } from "./ComposerOptionPicker";
+import { ComposerTextarea } from "./ComposerTextarea";
+import { CurrentWorkBar } from "./CurrentWorkBar";
+import { ProviderCooldownNotice } from "./ProviderCooldownNotice";
+import { isPlainLeftClick, pathForRoute } from "../../app/routes";
+import { ConversationSyncStatus, ConversationTimeline, type ConversationTimelineActions } from "./ConversationTimeline";
+import type { ConversationSessionModel } from "../../runtime/conversation-view-model";
+import { conversationViewport, saveConversationViewport } from "../../runtime/conversation-scope-store";
 import { useTranslation } from "react-i18next";
-import type { TFunction } from "i18next";
 import type {
   AgentDetail,
   AgentSummary,
-  AgentTimelineActivity,
-  AgentTimelineItem,
-  DisplayLevel,
+  TaskSummary,
+  WorkItemSummary,
   RuntimeModelCatalog,
   RuntimeModelOption,
 } from "../../runtime/types";
 import type { OperatorPromptAttachment } from "../../runtime/client";
+import type { ConversationHistoryLoadState } from "@holon/conversation-sdk";
+import {
+  captureConversationReadingAnchors,
+  findConversationAnchor,
+  positionConversationAnchor,
+  revealConversationAnchor,
+  restoreConversationReadingAnchor,
+  type ConversationReadingAnchor,
+  type ConversationLocation,
+} from "./conversation-location";
+
+export interface ConversationTimelineBundle extends ConversationTimelineActions {
+  model: ConversationSessionModel;
+  scopeKey?: string;
+  accessRefreshNotice?: string;
+  backgroundAccessCheck?: boolean;
+  onRetryAccess?: () => void;
+  onLoadOlderHistory: () => void;
+  location?: ConversationLocation;
+  browsing?: boolean;
+  hasNewerHistory?: boolean;
+  newerHistoryState?: ConversationHistoryLoadState;
+  onLoadNewerHistory?: () => void;
+  onReturnToLatest?: () => void;
+  onRetryLocation?: () => void;
+}
+
+import { AcpModelOptions, acpModelName, acpThinkingChoiceMatch, acpThinkingName } from "./AcpModelOptions";
+
+const ACP_THINKING_DEFAULT_VALUE = "__acp_default__";
 
 interface AgentPageProps {
   agent: AgentSummary;
+  agents?: AgentSummary[];
+  parentAgentId?: string;
+  parentAgentName?: string;
+  parentTaskId?: string;
+  onBackToParent?: () => void;
+  sendDisabledReason?: string;
+  onStartAgent?: () => Promise<void>;
+  /** Canonical conversation read-model projection; replaces the raw timeline. */
+  conversation?: ConversationTimelineBundle;
   detail: AgentDetail | null;
-  detailLoading?: boolean;
-  contentStatus?: "unknown" | "available" | "confirmed-empty";
-  syncStatus?: "idle" | "refreshing" | "streaming" | "recovering" | "stale" | "error";
-  displayLevel: DisplayLevel;
   sendingPrompt: boolean;
   abortingRun?: boolean;
   abortError?: string;
-  hasOlderEvents: boolean;
-  loadingOlderEvents: boolean;
   promptError?: string;
   modelCatalog: RuntimeModelCatalog;
   modelCatalogLoading: boolean;
   modelCatalogError?: string;
-  historyError?: string;
   syncError?: string;
   syncRetryAttempt?: number;
   /** Ledger-backed lower-bound unread state (W5 truncation indicator). */
   historyTruncated?: boolean;
-  targetEventSeq?: number;
-  resumeRevision?: number;
+  conversationReady: boolean;
+  navigationPending?: boolean;
   onRefreshModels: () => Promise<void>;
-  onSetModel: (model: string, reasoningEffort?: string) => Promise<void>;
+  onSetAcpModel?: (modelId: string | null) => Promise<void>;
+  onSetAcpThinkingLevel?: (thinkingLevel: string | null) => Promise<void>;
+  onRefreshAcpModels?: () => Promise<void>;
+  onSetModel: (model: string, reasoningEffort?: string, serviceTier?: string) => Promise<void>;
   onClearModel: () => Promise<void>;
-  onLoadOlderEvents: () => Promise<void>;
   onRetrySync: () => void;
   onAcknowledgeTruncation?: () => void;
   onSendPrompt: (text: string, attachments?: OperatorPromptAttachment[]) => Promise<void>;
   onAbortCurrentRun: (runId: string) => Promise<void>;
-  onConversationRead: () => void;
-  onOpenInspector: () => void;
-  onInspectActivity: (activity: AgentTimelineActivity) => void;
-  selectedActivityId?: string;
+  onConversationRead: () => boolean;
+  /** Server-owned unread count for this conversation; drives read-marker retries. */
+  conversationUnreadCount?: number;
+  onOpenWorkItem: (work: WorkItemSummary) => void;
+  onOpenTask: (task: TaskSummary) => void;
+  composerFocusRequest?: { agentId: string; nonce: number };
 }
 
-const DEFAULT_INFO_TIMELINE_ITEM_LIMIT = 12;
-const DEFAULT_VERBOSE_TIMELINE_ITEM_LIMIT = 160;
-const DEFAULT_DEBUG_TIMELINE_ITEM_LIMIT = 220;
-const HISTORY_PAGE_VISIBLE_INCREMENT = 80;
-const TOP_SCROLL_THRESHOLD = 16;
 const BOTTOM_SCROLL_THRESHOLD = 96;
 // How long scroll intent stays active after the last user scroll input
 // (wheel, touch, or scroll keys). Long enough to cover momentum scrolling.
 const USER_SCROLL_INTENT_CLEAR_MS = 500;
+// A reload can finish before the message list has laid out, so the first read
+// attempt is retried on a short timer instead of being dropped for the whole
+// page lifetime.
+const READ_ATTEMPT_RETRY_MS = 250;
+const READ_ATTEMPT_MAX_TRIES = 24;
+// New content can arrive while the conversation stays pinned to the latest
+// viewport. Retry at most once per second so streaming output cannot spam the
+// read-marker gate.
+const CONTENT_READ_ATTEMPT_MIN_INTERVAL_MS = 1_000;
 const COMPOSER_DRAFT_STORAGE_PREFIX = "holon.webGui.composerDraft.v1";
 const COMPOSER_TEXTAREA_MAX_HEIGHT = 320;
-const MESSAGE_LIST_BOTTOM_SAFE_SPACE = 96;
-
-export type HistoryLoadDecision = "expand-local" | "load-network" | "none";
-
-export function historyLoadDecision(hasHiddenTimelineItems: boolean, hasOlderEvents: boolean): HistoryLoadDecision {
-  if (hasHiddenTimelineItems) return "expand-local";
-  if (hasOlderEvents) return "load-network";
-  return "none";
-}
 
 export type ComposerPrimaryAction = "send" | "stop-run";
 
@@ -149,6 +189,12 @@ export function attachmentKindForFile(file: Pick<File, "type">): OperatorPromptA
   return file.type.startsWith("image/") ? "image" : "file";
 }
 
+/** Clipboard file paste shares the attachment pipeline with drop and the file input. */
+export function composerPasteFiles(clipboardData: DataTransfer | null | undefined): File[] {
+  const files = clipboardData?.files;
+  return files ? Array.from(files) : [];
+}
+
 export function resizeComposerTextarea(textarea: HTMLTextAreaElement): void {
   textarea.style.height = "auto";
   const nextHeight = Math.min(textarea.scrollHeight, COMPOSER_TEXTAREA_MAX_HEIGHT);
@@ -156,208 +202,73 @@ export function resizeComposerTextarea(textarea: HTMLTextAreaElement): void {
   textarea.style.overflowY = textarea.scrollHeight > COMPOSER_TEXTAREA_MAX_HEIGHT ? "auto" : "hidden";
 }
 
-export interface ScrollAnchor {
-  key: VirtualItem["key"];
-  index: number;
-  offset: number;
-}
 
-export function captureScrollAnchor(virtualItems: Pick<VirtualItem, "key" | "index" | "start" | "size">[], scrollTop: number): ScrollAnchor | null {
-  const anchorItem = virtualItems.find((item) => item.start + item.size > scrollTop);
-  return anchorItem
-    ? { key: anchorItem.key, index: anchorItem.index, offset: Math.max(0, scrollTop - anchorItem.start) }
-    : null;
-}
+function ComposerInputNotice({ reason, onStart }: { reason: string; onStart?: () => Promise<void> }) {
+  const { t } = useTranslation();
+  const [starting, setStarting] = useState(false);
+  const [startFailed, setStartFailed] = useState(false);
 
-export function restoredScrollTop(
-  anchor: ScrollAnchor | null,
-  anchorIndex: number | undefined,
-  offsetForIndex: (index: number) => number | undefined,
-  fallbackTop: number,
-  contentOffset = 0,
-): number {
-  if (!anchor || anchorIndex == null) return fallbackTop;
-  const start = offsetForIndex(anchorIndex);
-  return start == null ? fallbackTop : Math.max(0, contentOffset + start + anchor.offset);
-}
-
-export function timelineLayoutRevision(turns: TimelineTurn[]): string {
-  let hash = 2166136261;
-  let fieldCount = 0;
-  const add = (value: unknown) => {
-    const text = value == null ? "" : String(value);
-    fieldCount += 1;
-    hash = fnv1a(`${text.length}:${text}`, hash);
-  };
-  const addItem = (item: AgentTimelineItem | AgentTimelineActivity) => {
-    add(item.id);
-    add(item.kind);
-    add(item.label);
-    add(item.body);
-    add(item.meta);
-    add(item.minDisplayLevel);
-    add(item.detail?.label);
-    add(item.detail?.text);
-    add(item.detail?.tone);
-    add(item.executionMeta?.outcome);
-    add(item.executionMeta?.exitStatus);
-    add(item.executionMeta?.durationMs);
-    add(item.executionMeta?.outputTruncated);
-    add(item.executionMeta?.taskId);
-    add(item.statusTrail?.length ?? 0);
-    for (const step of item.statusTrail ?? []) {
-      add(step.status);
-      add(step.timestamp);
-    }
-  };
-
-  for (const turn of turns) {
-    add(turn.id);
-    add(turn.kind);
-    add(turn.label);
-    add(turn.timestamp);
-    add(turn.items.length);
-    for (const item of turn.items) {
-      addItem(item);
-      add(item.activities?.length ?? 0);
-      for (const activity of item.activities ?? []) {
-        addItem(activity);
-      }
+  async function start() {
+    if (!onStart || starting) return;
+    setStarting(true);
+    setStartFailed(false);
+    try {
+      await onStart();
+    } catch {
+      setStartFailed(true);
+    } finally {
+      setStarting(false);
     }
   }
 
-  return `${turns.length}:${fieldCount}:${hash.toString(36)}`;
-}
-
-function fnv1a(text: string, initialHash: number): number {
-  let hash = initialHash;
-  for (let index = 0; index < text.length; index += 1) {
-    hash ^= text.charCodeAt(index);
-    hash = Math.imul(hash, 16777619);
-  }
-  return hash >>> 0;
-}
-
-function useReconciledVirtualMeasurements({
-  virtualizer,
-  scrollElementRef,
-  contentElementRef,
-  layoutRevision,
-  stickToBottomRef,
-  pendingAnchorRef,
-  anchorIndexByKey,
-  scrollToBottom,
-}: {
-  virtualizer: Virtualizer<HTMLDivElement, Element>;
-  scrollElementRef: RefObject<HTMLDivElement | null>;
-  contentElementRef: RefObject<HTMLDivElement | null>;
-  layoutRevision: string;
-  stickToBottomRef: MutableRefObject<boolean>;
-  pendingAnchorRef: MutableRefObject<ScrollAnchor | null>;
-  anchorIndexByKey: ReadonlyMap<string, number>;
-  scrollToBottom: () => void;
-}) {
-  const scrollToBottomRef = useRef(scrollToBottom);
-  const rafRef = useRef<number | null>(null);
-
-  useLayoutEffect(() => {
-    scrollToBottomRef.current = scrollToBottom;
-  }, [scrollToBottom]);
-
-  useLayoutEffect(() => {
-    const list = scrollElementRef.current;
-    if (!list) return;
-
-    const wasAtBottom = stickToBottomRef.current || isScrolledNearBottom(list);
-    const contentOffset = contentElementRef.current?.offsetTop ?? 0;
-    const virtualScrollTop = Math.max(0, list.scrollTop - contentOffset);
-    const measuredAnchor = virtualizer.getVirtualItemForOffset(virtualScrollTop);
-    const anchor =
-      pendingAnchorRef.current ??
-      (wasAtBottom || !measuredAnchor ? null : captureScrollAnchor([measuredAnchor], virtualScrollTop));
-    pendingAnchorRef.current = null;
-    const fallbackTop = list.scrollTop;
-    cancelReconciledMeasurement(rafRef.current);
-
-    // Synchronously re-measure visible elements without clearing the entire
-    // size cache. virtualizer.measure() clears itemSizeCache wholesale, which
-    // makes every row fall back to the 320px estimate. Because row keys are
-    // stable (turn.id), React reuses the same DOM nodes, so the measureElement
-    // ref callback never re-fires and the ResizeObserver does not fire either
-    // (the element's real height did not change). Rows taller than 320px then
-    // overlap with their neighbours until some unrelated event triggers a
-    // re-measure. Calling measureElement(el) directly reads the true height
-    // and calls resizeItem, updating only that item's cached size.
-    const wrapper = contentElementRef.current;
-    if (wrapper) {
-      wrapper.querySelectorAll<HTMLElement>("[data-index]").forEach((el) => {
-        virtualizer.measureElement(el);
-      });
-    }
-
-    rafRef.current = window.requestAnimationFrame(() => {
-      rafRef.current = null;
-      const currentList = scrollElementRef.current;
-      if (!currentList) return;
-      if (wasAtBottom) {
-        scrollToBottomRef.current();
-        return;
-      }
-      stickToBottomRef.current = false;
-      const anchorIndex = anchor ? anchorIndexByKey.get(String(anchor.key)) ?? anchor.index : undefined;
-      currentList.scrollTop = restoredScrollTop(
-        anchor,
-        anchorIndex,
-        (index) => virtualizer.getOffsetForIndex(index, "start")?.[0],
-        fallbackTop,
-        contentElementRef.current?.offsetTop ?? 0,
-      );
-    });
-
-    return () => cancelReconciledMeasurement(rafRef.current);
-  }, [anchorIndexByKey, contentElementRef, layoutRevision, pendingAnchorRef, scrollElementRef, stickToBottomRef, virtualizer]);
-}
-
-function cancelReconciledMeasurement(raf: number | null): void {
-  if (raf !== null) {
-    window.cancelAnimationFrame(raf);
-  }
+  return (
+    <div className="composer-status composer-input-notice">
+      <span role="status">{reason}</span>
+      {onStart ? <Button type="button" size="sm" variant="outline" disabled={starting}
+        onClick={() => void start()}>{t("agent.start")}</Button> : null}
+      {onStart && startFailed ? <span className="composer-start-error" role="alert">{t("agentAccess.startFailed")}</span> : null}
+    </div>
+  );
 }
 
 export function AgentPage({
   agent,
+  agents = [],
+  parentAgentId,
+  parentAgentName,
+  parentTaskId,
+  onBackToParent,
+  sendDisabledReason,
+  onStartAgent,
+  conversation,
   detail,
-  detailLoading,
-  contentStatus = "unknown",
-  syncStatus = "idle",
-  displayLevel,
   sendingPrompt,
   abortingRun = false,
   abortError,
-  hasOlderEvents,
-  loadingOlderEvents,
   promptError,
   modelCatalog,
   modelCatalogLoading,
   modelCatalogError,
-  historyError,
   syncError,
   syncRetryAttempt,
   historyTruncated = false,
-  targetEventSeq,
-  resumeRevision = 0,
+  conversationReady,
+  navigationPending = false,
   onRefreshModels,
+  onSetAcpModel,
+  onSetAcpThinkingLevel,
+  onRefreshAcpModels,
   onSetModel,
   onClearModel,
-  onLoadOlderEvents,
   onRetrySync,
   onAcknowledgeTruncation,
   onSendPrompt,
   onAbortCurrentRun,
   onConversationRead,
-  onOpenInspector,
-  onInspectActivity,
-  selectedActivityId,
+  conversationUnreadCount = 0,
+  onOpenWorkItem,
+  onOpenTask,
+  composerFocusRequest,
 }: AgentPageProps) {
   const { t } = useTranslation();
   const [prompt, setPrompt] = useState(() => readStoredComposerDraft(agent.id));
@@ -365,23 +276,42 @@ export function AgentPage({
   const [composerDragActive, setComposerDragActive] = useState(false);
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
   const [changingModel, setChangingModel] = useState<string | null>(null);
-  const [selectedProvider, setSelectedProvider] = useState<string | null>(null);
+  const [acpModelSaving, setAcpModelSaving] = useState(false);
+  const [acpModelSaveError, setAcpModelSaveError] = useState(false);
+  const [acpModelRefreshing, setAcpModelRefreshing] = useState(false);
+  const [acpModelRefreshError, setAcpModelRefreshError] = useState<string | null>(null);
+  const [acpSavedSelection, setAcpSavedSelection] = useState<{ previous: string; id: string | null }>();
+  const [acpThinkingSaving, setAcpThinkingSaving] = useState(false);
+  const [acpThinkingSaveError, setAcpThinkingSaveError] = useState(false);
+  const [acpSavedThinkingSelection, setAcpSavedThinkingSelection] = useState<{ previous: string; value: string | null }>();
   const [selectedReasoningEffort, setSelectedReasoningEffort] = useState("auto");
-  const [reasoningPopoverOpen, setReasoningPopoverOpen] = useState(false);
+  const [optionPopover, setOptionPopover] = useState<"speed" | "thinking" | null>(null);
   const [modelMenuStyle, setModelMenuStyle] = useState<CSSProperties | null>(null);
-  const [visibleTimelineItemLimit, setVisibleTimelineItemLimit] = useState(() => defaultTimelineItemLimit("info"));
+  const [showJumpToLatest, setShowJumpToLatest] = useState(false);
+  const messageContentRef = useRef<HTMLDivElement | null>(null);
+  const readingAnchorRef = useRef<ConversationReadingAnchor[]>([]);
+  const restoredScrollTopRef = useRef<number | null>(null);
   const messageListRef = useRef<HTMLDivElement | null>(null);
-  const virtualWrapperRef = useRef<HTMLDivElement | null>(null);
   const composerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const modelMenuRef = useRef<HTMLDivElement>(null);
   const modelPickerRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const dragCounterRef = useRef(0);
-  const preserveScrollRef = useRef<ScrollAnchor | null>(null);
   const stickToBottomRef = useRef(true);
   const autoStickToBottomRef = useRef(false);
   const userScrollIntentRef = useRef(false);
   const userScrollIntentTimerRef = useRef<number | null>(null);
   const scheduledBottomScrollRef = useRef<number | null>(null);
+  const positionedRequestRef = useRef<number | null>(null);
+  const positionedElementRef = useRef<HTMLElement | null>(null);
+  const [positionedRequest, setPositionedRequest] = useState<number | null>(null);
+  const location = conversation?.location;
+  const locationRef = useRef(location);
+  locationRef.current = location;
+  const browsing = navigationPending || Boolean(conversation?.browsing)
+    || (location !== undefined && location.kind !== "ready");
+  const browsingRef = useRef(browsing);
+  browsingRef.current = browsing;
 
   // The model menu renders through a portal with fixed positioning so narrow
   // main columns no longer clip it behind the sidebar. Track the picker anchor
@@ -395,18 +325,24 @@ export function AgentPage({
     let lastKey = "";
     const position = () => {
       frame = requestAnimationFrame(position);
-      const anchor = modelPickerRef.current;
+      const anchor = modelPickerRef.current?.querySelector<HTMLElement>(".model-button");
       if (!anchor) return;
       const rect = anchor.getBoundingClientRect();
       if (rect.width === 0 && rect.height === 0) return;
       const margin = 12;
-      const next = {
-        right: Math.max(window.innerWidth - rect.right, 0),
-        bottom: window.innerHeight - rect.top + 8,
-        width: Math.max(280, Math.min(720, rect.right - margin, window.innerWidth - margin * 2)),
-        maxHeight: Math.max(180, Math.min(480, rect.top - 16)),
-      };
-      const key = `${next.right}|${next.bottom}|${next.width}|${next.maxHeight}`;
+      const width = Math.min(420, window.innerWidth - margin * 2);
+      const left = Math.max(margin, Math.min(rect.right - width, window.innerWidth - width - margin));
+      const spaceAbove = Math.max(0, rect.top - margin - 8);
+      const spaceBelow = Math.max(0, window.innerHeight - rect.bottom - margin - 8);
+      const showAbove = spaceAbove >= 260 || spaceAbove >= spaceBelow;
+      const spaceOnSide = showAbove ? spaceAbove : spaceBelow;
+      const maxHeight = Math.min(480, spaceOnSide);
+      const next = spaceOnSide < 180
+        ? { left, top: margin, width, maxHeight: window.innerHeight - margin * 2 }
+        : showAbove
+          ? { left, bottom: window.innerHeight - rect.top + 8, width, maxHeight }
+          : { left, top: rect.bottom + 8, width, maxHeight };
+      const key = JSON.stringify(next);
       if (key === lastKey) return;
       lastKey = key;
       setModelMenuStyle(next);
@@ -415,16 +351,123 @@ export function AgentPage({
     return () => cancelAnimationFrame(frame);
   }, [modelPickerOpen]);
 
+  useEffect(() => {
+    if (!modelPickerOpen) return;
+    const outside = (event: PointerEvent) => {
+      if (!modelMenuRef.current?.contains(event.target as Node) && !modelPickerRef.current?.contains(event.target as Node)) setModelPickerOpen(false);
+    };
+    document.addEventListener("pointerdown", outside);
+    return () => document.removeEventListener("pointerdown", outside);
+  }, [modelPickerOpen]);
+
   const activeAgent = detail?.agent ?? agent;
-  const sourceTimeline = detail?.timeline ?? [];
-  const timeline = useMemo(
-    () => timelineForDisplayLevel(sourceTimeline, displayLevel, visibleTimelineItemLimit),
-    [displayLevel, sourceTimeline, visibleTimelineItemLimit],
+  const lastHandledFocusNonceRef = useRef<number>(0);
+
+  useEffect(() => {
+    if (!composerFocusRequest || composerFocusRequest.agentId !== activeAgent.id) return;
+    if (composerFocusRequest.nonce <= lastHandledFocusNonceRef.current) return;
+    if (sendDisabledReason || sendingPrompt) return;
+    const frame = requestAnimationFrame(() => {
+      const textarea = composerTextareaRef.current;
+      if (!textarea || textarea.disabled) return;
+      textarea.focus();
+      lastHandledFocusNonceRef.current = composerFocusRequest.nonce;
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [activeAgent.id, composerFocusRequest, sendDisabledReason, sendingPrompt]);
+  const isAcpDriver = activeAgent.executionDriver?.kind === "acp";
+  const acpModel = isAcpDriver ? activeAgent.acpModel : undefined;
+  const acpRequestKey = JSON.stringify([activeAgent.id, acpModel?.source, acpModel?.requested_model]);
+  // The write acknowledges a saved preference, before the next projection arrives.
+  const acpLocalSelection = acpSavedSelection?.previous === acpRequestKey ? acpSavedSelection : undefined;
+  const acpOverride = acpLocalSelection ? acpLocalSelection.id !== null : acpModel?.source === "agent";
+  const acpSelectedId = acpLocalSelection ? acpLocalSelection.id : acpModel?.requested_model;
+  const acpDisplayId = acpLocalSelection ? acpLocalSelection.id : acpSelectedId ?? acpModel?.current_model;
+  const acpTriggerLabel = t("modelUi.acpModelLabel", {
+    model: acpModelName(acpModel, acpDisplayId) ?? t("modelUi.acpDefault"),
+  });
+  const acpSwitchFailed = acpModel?.attempt === "failed" && !acpLocalSelection;
+  const acpDefaultLabel = !acpOverride
+    ? acpModelName(acpModel, acpModel?.source === "profile" ? acpModel.requested_model : acpModel?.current_model)
+    : undefined;
+  const acpMenuVisible = isAcpDriver && modelPickerOpen && modelMenuStyle !== null;
+  const acpModelSwitchInFlight = Boolean(
+    acpLocalSelection
+    && acpLocalSelection.id !== (acpModel?.requested_model ?? null),
   );
-  const isWorking = isAgentWorking(activeAgent, sendingPrompt, t);
-  const workingActivities = useMemo(() => (isWorking ? collectWorkingActivitiesForCurrentTurn(sourceTimeline) : []), [isWorking, sourceTimeline]);
-  const timelineTurns = useMemo(() => groupTimelineTurns(timeline), [timeline]);
-  const targetTimelineItemId = useMemo(() => timeline.find((item) => itemHasEventSeq(item, targetEventSeq))?.id, [targetEventSeq, timeline]);
+  const acpModelSwitchPending = Boolean(
+    acpSelectedId
+    && acpModel?.current_model
+    && acpSelectedId !== acpModel.current_model,
+  );
+  const acpThinkingChoices = acpModelSwitchInFlight ? [] : (acpModel?.thinking_choices ?? []);
+  const acpThinkingRequestKey = JSON.stringify([
+    activeAgent.id,
+    acpModel?.thinking_source,
+    acpModel?.requested_thinking_level,
+  ]);
+  const acpThinkingLocalSelection = acpSavedThinkingSelection?.previous === acpThinkingRequestKey
+    ? acpSavedThinkingSelection
+    : undefined;
+  const acpThinkingOverride = acpThinkingLocalSelection
+    ? acpThinkingLocalSelection.value !== null
+    : acpModel?.thinking_source === "agent";
+  const acpThinkingSelectedValue = acpThinkingLocalSelection
+    ? acpThinkingLocalSelection.value
+    : (acpModel?.requested_thinking_level ?? null);
+  const acpThinkingCurrentValue = acpModelSwitchPending
+    ? null
+    : (acpModel?.current_thinking_level ?? acpModel?.last_confirmed_thinking_level ?? null);
+  const acpThinkingDefaultSourceValue = acpModel?.thinking_source === "profile"
+    ? acpModel.requested_thinking_level
+    : acpThinkingCurrentValue;
+  const acpThinkingDefaultDisplay = acpThinkingName(acpModel, acpThinkingDefaultSourceValue);
+  const acpThinkingLabel = acpThinkingOverride
+    ? (acpThinkingName(acpModel, acpThinkingSelectedValue) ?? t("modelUi.acpThinkingDefault"))
+    : (acpThinkingDefaultDisplay
+      ? t("modelUi.acpThinkingDefaultWithValue", { level: acpThinkingDefaultDisplay })
+      : t("modelUi.acpThinkingDefault"));
+  const acpThinkingPickerValue = acpThinkingOverride && acpThinkingSelectedValue
+    ? (acpThinkingChoiceMatch(acpModel, acpThinkingSelectedValue)?.value ?? acpThinkingSelectedValue)
+    : ACP_THINKING_DEFAULT_VALUE;
+  const acpThinkingFailure = !acpThinkingLocalSelection
+    && acpModel?.thinking_attempt === "failed"
+    && acpModel.thinking_failure
+    ? acpModel.thinking_failure
+    : null;
+  const acpThinkingDescription = acpThinkingSaveError
+    ? t("modelUi.acpThinkingSaveFailed")
+    : acpThinkingFailure
+      ? acpThinkingFailure
+      : acpThinkingOverride
+        ? t("modelUi.acpThinkingOverrideHint")
+        : acpThinkingDefaultDisplay
+          ? t("modelUi.acpThinkingDefaultHint", { level: acpThinkingDefaultDisplay })
+          : t("modelUi.acpThinkingDefaultHintUnknown");
+
+  useLayoutEffect(() => {
+    if (!acpMenuVisible) return;
+    const searchInput = modelMenuRef.current?.querySelector<HTMLInputElement>("input");
+    if (searchInput) {
+      searchInput.focus();
+    } else {
+      modelMenuRef.current?.focus();
+    }
+  }, [acpMenuVisible]);
+
+  useEffect(() => {
+    setAcpSavedSelection((selection) => selection?.previous === acpRequestKey ? selection : undefined);
+  }, [acpRequestKey]);
+
+  useEffect(() => {
+    setAcpSavedThinkingSelection((selection) => (selection?.previous === acpThinkingRequestKey ? selection : undefined));
+  }, [acpThinkingRequestKey]);
+
+  useEffect(() => {
+    if (isAcpDriver && acpThinkingChoices.length === 0) {
+      setOptionPopover((current) => (current === "thinking" ? null : current));
+    }
+  }, [isAcpDriver, acpThinkingChoices.length]);
   const trimmedPrompt = prompt.trim();
   const composerHasDraft = trimmedPrompt.length > 0 || attachments.length > 0;
   const composerAction = composerPrimaryAction({
@@ -433,45 +476,36 @@ export function AgentPage({
     sendingPrompt,
   });
   const canStopCurrentRun = composerAction === "stop-run" && Boolean(activeAgent.currentRunId) && !abortingRun;
-  const canSendPrompt = composerHasDraft && !sendingPrompt;
-  const newestTimelineItem = timeline[timeline.length - 1];
-  const timelineVersion = `${timeline.length}:${newestTimelineItem?.id ?? ""}:${timeline[0]?.id ?? ""}:${detail?.events?.length ?? 0}:${hasOlderEvents}`;
-  const timelineLayoutVersion = useMemo(() => `${resumeRevision}:${timelineLayoutRevision(timelineTurns)}`, [resumeRevision, timelineTurns]);
-  const timelineTurnIndexById = useMemo(
-    () => new Map(timelineTurns.map((turn, index) => [turn.id, index])),
-    [timelineTurns],
-  );
-  const rowVirtualizer = useVirtualizer({
-    count: timelineTurns.length,
-    getScrollElement: () => messageListRef.current,
-    estimateSize: () => 320,
-    paddingEnd: MESSAGE_LIST_BOTTOM_SAFE_SPACE,
-    overscan: 4,
-    getItemKey: (index) => timelineTurns[index]?.id ?? `empty:${index}`,
-  });
-  const hasHiddenTimelineItems = timeline.length >= visibleTimelineItemLimit && sourceTimeline.length > visibleTimelineItemLimit;
-  const historyLoadAction = historyLoadDecision(hasHiddenTimelineItems, hasOlderEvents);
-  const loadingNetworkHistory = historyLoadAction === "load-network" && loadingOlderEvents;
-  const groupedModelOptions = useMemo(() => groupModelOptionsByProvider(modelCatalog.options), [modelCatalog.options]);
+  const canSendPrompt = composerHasDraft && !sendingPrompt && !sendDisabledReason && !acpModelSaving && !acpThinkingSaving;
+  const selectedModelRoute = activeAgent.modelSelection ?? activeAgent.model;
+  const selectedModelOption = modelCatalog.options.find((option) => option.routeRef === selectedModelRoute);
+  const serviceTierValues = selectedModelOption?.serviceTierOptions ?? [];
+  const hasServiceTier = serviceTierValues.length > 0;
+  const speedValue = activeAgent.modelServiceTierOverride ?? "inherit";
+  const serviceTierLabel = (value: string): string => {
+    if (value === "fast") return "Fast";
+    if (value === "ultrafast") return "Ultrafast";
+    return t(value === "default" ? "agent.speedStandard" : "agent.speedAuto");
+  };
+  const speedLabel = serviceTierLabel(speedValue);
   const activeModelOption = useMemo(() => modelCatalog.options.find((option) => option.routeRef === activeAgent.model), [activeAgent.model, modelCatalog.options]);
+  const selectionLabel = selectedModelOption ? `${selectedModelOption.displayName} · ${modelSourceLabel(selectedModelOption)}` : activeAgent.modelSelection ?? activeAgent.model;
   const activeModelSupportsReasoning = activeModelOption?.supportsReasoningEffort ?? Boolean(activeAgent.modelReasoningEffort);
   const activeReasoningBadge = activeModelSupportsReasoning ? (activeAgent.modelReasoningEffort ?? "auto") : undefined;
   const activeModelTitle = modelButtonTitle(activeAgent.model, activeReasoningBadge, activeAgent.modelSource === "agent_override");
-  const activeProviderGroup = activeModelOption
-    ? (activeModelOption.endpoint === "default"
-        ? activeModelOption.providerFamily
-        : `${activeModelOption.providerFamily} / ${activeModelOption.endpoint}`)
-    : undefined;
-  const currentProvider = selectedProvider ?? activeProviderGroup ?? groupedModelOptions[0]?.provider ?? "runtime";
-  const currentProviderModels = groupedModelOptions.find((group) => group.provider === currentProvider)?.models ?? [];
+
 
   useEffect(() => {
-    setVisibleTimelineItemLimit(defaultTimelineItemLimit(displayLevel));
     setModelPickerOpen(false);
-    setReasoningPopoverOpen(false);
-    setSelectedProvider(null);
+    setOptionPopover(null);
+    setAcpModelRefreshError(null);
+    setAcpThinkingSaveError(false);
     setSelectedReasoningEffort(activeAgent.modelReasoningEffort ?? "auto");
-  }, [activeAgent.id, displayLevel, activeAgent.modelReasoningEffort]);
+  }, [activeAgent.id, activeAgent.modelReasoningEffort]);
+
+  useEffect(() => {
+    setOptionPopover(null);
+  }, [selectedModelRoute]);
 
   useEffect(() => {
     return () => {
@@ -493,11 +527,16 @@ export function AgentPage({
     const handleKeyDown = (event: { key: string }) => {
       if (isScrollKey(event.key)) markIntent();
     };
+    const handlePointerDown = (event: PointerEvent) => {
+      if (event.clientX >= list.getBoundingClientRect().right - 18) markIntent();
+    };
+    list.addEventListener("pointerdown", handlePointerDown);
     list.addEventListener("wheel", markIntent, { passive: true });
     list.addEventListener("touchstart", markIntent, { passive: true });
     list.addEventListener("touchmove", markIntent, { passive: true });
     list.addEventListener("keydown", handleKeyDown);
     return () => {
+      list.removeEventListener("pointerdown", handlePointerDown);
       list.removeEventListener("wheel", markIntent);
       list.removeEventListener("touchstart", markIntent);
       list.removeEventListener("touchmove", markIntent);
@@ -518,21 +557,19 @@ export function AgentPage({
   }, [prompt, activeAgent.id]);
 
   function scrollToConversationBottom() {
+    if (browsingRef.current) return;
     const list = messageListRef.current;
     if (!list) return;
 
     stickToBottomRef.current = true;
+    setShowJumpToLatest(false);
     autoStickToBottomRef.current = true;
 
-    const lastTurnIndex = timelineTurns.length - 1;
     if (scheduledBottomScrollRef.current !== null) {
       window.cancelAnimationFrame(scheduledBottomScrollRef.current);
       scheduledBottomScrollRef.current = null;
     }
 
-    if (lastTurnIndex >= 0) {
-      rowVirtualizer.scrollToIndex(lastTurnIndex, { align: "end", behavior: "auto" });
-    }
     list.scrollTop = list.scrollHeight;
     scheduledBottomScrollRef.current = window.requestAnimationFrame(() => {
       scheduledBottomScrollRef.current = null;
@@ -545,88 +582,208 @@ export function AgentPage({
   }
 
   useLayoutEffect(() => {
-    preserveScrollRef.current = null;
-    stickToBottomRef.current = true;
+    const scopeKey = conversation?.scopeKey;
+    const saved = scopeKey ? conversationViewport(scopeKey) : undefined;
+    const list = messageListRef.current;
+    stickToBottomRef.current = saved?.stickToBottom ?? !browsing;
+    readingAnchorRef.current = list && saved ? saved.anchors.flatMap((item) => {
+      const element = findConversationAnchor(list, item.anchor);
+      return element ? [{ ...item, element }] : [];
+    }) : [];
+    restoredScrollTopRef.current = null;
     // A fresh conversation view must not inherit scroll intent from the
     // previously viewed agent.
     clearUserScrollIntent(userScrollIntentRef, userScrollIntentTimerRef);
-    rowVirtualizer.measure();
-    scrollToConversationBottom();
-  }, [activeAgent.id]);
+    if (saved && list) {
+      list.scrollTop = saved.scrollTop;
+      if (!saved.stickToBottom) restoreReadingAnchor();
+      setShowJumpToLatest(!saved.stickToBottom);
+    } else if (!browsing) scrollToConversationBottom();
+    return () => {
+      if (!scopeKey || !list) return;
+      saveConversationViewport(scopeKey, {
+        scrollTop: list.scrollTop,
+        stickToBottom: stickToBottomRef.current,
+        anchors: captureConversationReadingAnchors(list).flatMap((item) =>
+          item.anchor ? [{ anchor: item.anchor, offset: item.offset }] : []),
+      });
+    };
+  }, [activeAgent.id, conversation?.scopeKey]);
+
+  useLayoutEffect(() => {
+    if (!browsing) return;
+    stickToBottomRef.current = false;
+    autoStickToBottomRef.current = false;
+    if (scheduledBottomScrollRef.current !== null) {
+      window.cancelAnimationFrame(scheduledBottomScrollRef.current);
+      scheduledBottomScrollRef.current = null;
+    }
+    setShowJumpToLatest(true);
+  }, [browsing, location?.requestId]);
+
+  const conversationContentVersion = conversation?.model.view?.through_seq ?? 0;
+  const initialReadAttemptedRef = useRef(false);
+  const lastContentReadAttemptRef = useRef(0);
+
+  function rememberReadingAnchor() {
+    const list = messageListRef.current;
+    if (!list) return;
+    readingAnchorRef.current = captureConversationReadingAnchors(list);
+  }
+
+  function restoreReadingAnchor() {
+    const list = messageListRef.current;
+    const currentLocation = locationRef.current;
+    if (!list || (currentLocation && positionedRequestRef.current !== currentLocation.requestId)) return;
+    if (restoreConversationReadingAnchor(list, readingAnchorRef.current)) {
+      restoredScrollTopRef.current = list.scrollTop;
+    }
+    rememberReadingAnchor();
+  }
+
+  useLayoutEffect(() => {
+    const element = positionedElementRef.current;
+    if (element) delete element.dataset.locationTarget;
+    positionedElementRef.current = null;
+    positionedRequestRef.current = null;
+    setPositionedRequest(null);
+  }, [activeAgent.id, location?.requestId]);
 
   useLayoutEffect(() => {
     const list = messageListRef.current;
-    if (!list) return;
+    const content = messageContentRef.current;
+    const anchor = location?.anchor;
+    if (!list || !content || location?.kind !== "ready" || !anchor) return;
+    const position = () => {
+      if (locationRef.current !== location || messageListRef.current !== list) return;
+      const previous = positionedElementRef.current;
+      if (previous && list.contains(previous) && previous.dataset.conversationAnchor === anchor) return;
+      if (previous) delete previous.dataset.locationTarget;
+      positionedElementRef.current = null;
+      const element = revealConversationAnchor(list, anchor);
+      if (!element) return;
+      const initial = positionedRequestRef.current !== location.requestId;
+      if (initial ? !positionConversationAnchor(list, element) : element.getBoundingClientRect().height <= 0) return;
+      element.dataset.locationTarget = "true";
+      positionedElementRef.current = element;
+      if (!initial) {
+        // Detail hydration can replace the DOM node without changing its source
+        // or request. Keep the reading offset and restore lost, not moved, focus.
+        restoreReadingAnchor();
+        const { activeElement, body } = list.ownerDocument;
+        if (!activeElement?.isConnected || activeElement === body || activeElement === previous) {
+          element.tabIndex = -1;
+          element.focus({ preventScroll: true });
+        }
+        return;
+      }
+      positionedRequestRef.current = location.requestId;
+      setPositionedRequest(location.requestId);
+      stickToBottomRef.current = false;
+      rememberReadingAnchor();
+    };
+    position();
+    const observer = new ResizeObserver(position);
+    observer.observe(content);
+    const frame = window.requestAnimationFrame(position);
+    return () => { observer.disconnect(); window.cancelAnimationFrame(frame); };
+  }, [location, conversation?.model]);
 
-    if (stickToBottomRef.current) {
-      scrollToConversationBottom();
-      onConversationRead();
-    }
-  }, [timelineVersion, syncStatus, onConversationRead]);
+  // Whole-page eviction can replace membership without changing the total
+  // height. Restore by canonical identity on commit, not only on resize.
+  useLayoutEffect(() => {
+    const list = messageListRef.current;
+    if (!list || stickToBottomRef.current) return;
+    // Input intent gates following the bottom, not preserving the latest
+    // user-selected offset across pagination or same-turn hydration.
+    restoreReadingAnchor();
+  }, [conversation?.model.view, location?.requestId]);
+
+  useLayoutEffect(() => {
+    const list = messageListRef.current;
+    const content = messageContentRef.current;
+    if (!list || !content) return;
+    restoredScrollTopRef.current = null;
+    const observer = new ResizeObserver(() => {
+      if (stickToBottomRef.current && !userScrollIntentRef.current) {
+        scrollToConversationBottom();
+      } else if (!stickToBottomRef.current) {
+        restoreReadingAnchor();
+      }
+      setShowJumpToLatest(!stickToBottomRef.current);
+      rememberReadingAnchor();
+    });
+    observer.observe(content);
+    observer.observe(list);
+    return () => { observer.disconnect(); };
+  }, [activeAgent.id]);
+
+  useEffect(() => {
+    if (initialReadAttemptedRef.current) return;
+    if (!conversationReady || browsing || location) return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let tries = 0;
+    const attempt = () => {
+      if (cancelled || initialReadAttemptedRef.current) return;
+      const list = messageListRef.current;
+      if (document.visibilityState === "visible" && list && isScrolledNearBottom(list)) {
+        if (onConversationRead()) {
+          initialReadAttemptedRef.current = true;
+          return;
+        }
+      }
+      tries += 1;
+      if (tries < READ_ATTEMPT_MAX_TRIES) {
+        timer = setTimeout(attempt, READ_ATTEMPT_RETRY_MS);
+      }
+    };
+    attempt();
+    return () => {
+      cancelled = true;
+      if (timer != null) clearTimeout(timer);
+    };
+  }, [activeAgent.id, conversationReady, onConversationRead, browsing, location]);
+
+  // A conversation that stays open and pinned to the latest viewport should
+  // never keep showing unread for a message it already rendered. The initial
+  // read covers reloads; this covers content that arrives afterwards without
+  // any scroll or visibility change.
+  useEffect(() => {
+    if (conversationUnreadCount <= 0) return;
+    if (!conversationReady || browsing || location) return;
+    if (document.visibilityState !== "visible") return;
+    const list = messageListRef.current;
+    if (!list || !isScrolledNearBottom(list)) return;
+    const now = Date.now();
+    if (now - lastContentReadAttemptRef.current < CONTENT_READ_ATTEMPT_MIN_INTERVAL_MS) return;
+    lastContentReadAttemptRef.current = now;
+    onConversationRead();
+  }, [
+    activeAgent.id,
+    conversationContentVersion,
+    conversationUnreadCount,
+    conversationReady,
+    browsing,
+    location,
+    onConversationRead,
+  ]);
 
   useEffect(() => {
     const markReadIfVisible = () => {
       const list = messageListRef.current;
       if (
         document.visibilityState === "visible" &&
+        !browsing &&
         list &&
         isScrolledNearBottom(list)
       ) {
         onConversationRead();
       }
     };
-    markReadIfVisible();
     document.addEventListener("visibilitychange", markReadIfVisible);
     return () => document.removeEventListener("visibilitychange", markReadIfVisible);
-  }, [activeAgent.id, timelineVersion, syncStatus, onConversationRead]);
-
-  useReconciledVirtualMeasurements({
-    virtualizer: rowVirtualizer,
-    scrollElementRef: messageListRef,
-    contentElementRef: virtualWrapperRef,
-    layoutRevision: timelineLayoutVersion,
-    stickToBottomRef,
-    pendingAnchorRef: preserveScrollRef,
-    anchorIndexByKey: timelineTurnIndexById,
-    scrollToBottom: scrollToConversationBottom,
-  });
-
-  useEffect(() => {
-    if (timelineTurns.length === 0) return;
-    const wrapper = virtualWrapperRef.current;
-    const list = messageListRef.current;
-    if (!wrapper || !list) return;
-    const observer = new ResizeObserver(() => {
-      if (stickToBottomRef.current) {
-        list.scrollTop = list.scrollHeight;
-      }
-    });
-    observer.observe(wrapper);
-    return () => observer.disconnect();
-  }, [timelineTurns.length]);
-
-  useLayoutEffect(() => {
-    if (!targetTimelineItemId) return;
-    const list = messageListRef.current;
-    if (!list) return;
-    stickToBottomRef.current = false;
-
-    // Target item already in DOM — scroll directly.
-    const target = list.querySelector<HTMLElement>(`[data-timeline-item-id="${cssEscape(targetTimelineItemId)}"]`);
-    if (target) {
-      target.scrollIntoView({ block: "center" });
-      return;
-    }
-
-    // Target item is virtualized out of view — scroll its turn into view first.
-    const turnIndex = timelineTurns.findIndex((turn) => turn.items.some((item) => item.id === targetTimelineItemId));
-    if (turnIndex < 0) return;
-    rowVirtualizer.scrollToIndex(turnIndex, { align: "center" });
-    const timer = setTimeout(() => {
-      list.querySelector<HTMLElement>(`[data-timeline-item-id="${cssEscape(targetTimelineItemId)}"]`)?.scrollIntoView({ block: "center" });
-    }, 0);
-    return () => clearTimeout(timer);
-  }, [targetTimelineItemId, timelineVersion]);
+  }, [activeAgent.id, onConversationRead, browsing]);
 
   async function sendDraftPrompt() {
     if (!canSendPrompt) return;
@@ -655,24 +812,20 @@ export function AgentPage({
     }
   }
 
-  async function handleComposerKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
-    if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) return;
-    event.preventDefault();
-    await sendDraftPrompt();
-  }
-
   function handlePromptChange(value: string) {
     setPrompt(value);
     writeStoredComposerDraft(activeAgent.id, value);
   }
 
-  async function handleAttachmentFiles(files: FileList | null) {
+  // Shared by the file input, composer drop, and clipboard paste.
+  async function handleAttachmentFiles(files: FileList | File[] | null) {
     if (!files || files.length === 0) return;
     const next: OperatorPromptAttachment[] = [];
     for (const file of Array.from(files)) {
       next.push({
         kind: attachmentKindForFile(file),
-        name: file.name,
+        // Pasted clipboard files can carry an empty name; undefined falls back to the kind-label chip.
+        name: file.name || undefined,
         mediaType: file.type,
         dataBase64: await fileToBase64(file),
       });
@@ -722,9 +875,36 @@ export function AgentPage({
     await handleAttachmentFiles(event.dataTransfer?.files ?? null);
   }
 
+  function handleComposerPaste(event: ClipboardEvent<HTMLTextAreaElement>) {
+    if (sendingPrompt) return;
+    const files = composerPasteFiles(event.clipboardData);
+    // Text-only pastes keep the browser default insertion.
+    if (files.length === 0) return;
+    event.preventDefault();
+    void handleAttachmentFiles(files);
+  }
+
+  function handleDisclosureClick(event: MouseEvent<HTMLDivElement>) {
+    const list = messageListRef.current;
+    const target = event.target instanceof Element
+      ? event.target.closest<HTMLElement>(".conversation-detail-toggle, .conversation-detail-older, summary")
+      : null;
+    if (!list || !target) return;
+    // Opening evidence is a reading action: keep its trigger in place even if
+    // the reader was following the bottom before clicking it.
+    stickToBottomRef.current = false;
+    readingAnchorRef.current = [{ element: target, offset: target.getBoundingClientRect().top - list.getBoundingClientRect().top }];
+    setShowJumpToLatest(true);
+  }
+
   function handleMessageListScroll() {
     const list = messageListRef.current;
     if (!list) return;
+    // Ignore only our own correction. A real subsequent scroll (including
+    // momentum in the same frame) must update the anchor and paginate.
+    if (restoredScrollTopRef.current !== null && Math.abs(list.scrollTop - restoredScrollTopRef.current) < 1) return;
+    restoredScrollTopRef.current = null;
+    rememberReadingAnchor();
     if (userScrollIntentRef.current) {
       // Continued scrolling while intent is active (e.g. momentum after a
       // trackpad flick) keeps the intent window open so programmatic bottom
@@ -742,41 +922,95 @@ export function AgentPage({
       stickToBottomRef.current = true;
       return;
     }
-    stickToBottomRef.current = nearBottom;
-    if (stickToBottomRef.current) onConversationRead();
-  }
-
-  async function handleLoadOlderEvents() {
-    if (historyLoadAction === "none") return;
-    const list = messageListRef.current;
-    if (list) {
-      const contentOffset = virtualWrapperRef.current?.offsetTop ?? 0;
-      const virtualScrollTop = Math.max(0, list.scrollTop - contentOffset);
-      const anchorItem = rowVirtualizer.getVirtualItemForOffset(virtualScrollTop);
-      preserveScrollRef.current =
-        list.scrollTop > TOP_SCROLL_THRESHOLD && anchorItem
-          ? captureScrollAnchor([anchorItem], virtualScrollTop)
-          : null;
+    // Layout and result hydration can emit scroll events without user input.
+    // Only an intentional scroll changes whether subsequent updates follow.
+    if (!userScrollIntentRef.current) return;
+    if (browsing) {
       stickToBottomRef.current = false;
-    }
-    if (historyLoadAction === "expand-local") {
-      setVisibleTimelineItemLimit((limit) => limit + HISTORY_PAGE_VISIBLE_INCREMENT);
+      setShowJumpToLatest(true);
+      if (list.scrollTop < 128 && conversation?.model.hasMoreHistory
+        && conversation.model.historyState.kind === "idle") {
+        conversation.onLoadOlderHistory();
+      }
+      if (nearBottom && conversation?.hasNewerHistory
+        && conversation.newerHistoryState?.kind !== "loading"
+        && conversation.newerHistoryState?.kind !== "error") {
+        conversation.onLoadNewerHistory?.();
+      }
       return;
     }
-    try {
-      await onLoadOlderEvents();
-      setVisibleTimelineItemLimit((limit) => limit + HISTORY_PAGE_VISIBLE_INCREMENT);
-    } catch {
-      preserveScrollRef.current = null;
-    }
+    stickToBottomRef.current = nearBottom;
+    setShowJumpToLatest(!nearBottom);
+    if (stickToBottomRef.current) onConversationRead();
   }
 
   function toggleModelPicker() {
     const opening = !modelPickerOpen;
-    if (opening) setReasoningPopoverOpen(false);
+    if (opening) setOptionPopover(null);
     setModelPickerOpen(opening);
-    if (opening && !modelCatalogLoading && modelCatalog.options.length === 0) {
+    if (opening && !isAcpDriver && !modelCatalogLoading && modelCatalog.options.length === 0) {
       void onRefreshModels();
+    }
+  }
+
+  function closeModelPickerAndFocusTrigger() {
+    setModelPickerOpen(false);
+    modelPickerRef.current?.querySelector<HTMLButtonElement>(".model-button")?.focus();
+  }
+
+  async function handleRefreshAcpModels() {
+    if (!onRefreshAcpModels || acpModelRefreshing) return;
+    setAcpModelRefreshError(null);
+    setAcpModelRefreshing(true);
+    try {
+      await onRefreshAcpModels();
+    } catch (error) {
+      setAcpModelRefreshError(
+        error instanceof Error && error.message.trim()
+          ? error.message
+          : t("modelUi.acpRefreshFailed"),
+      );
+    } finally {
+      setAcpModelRefreshing(false);
+    }
+  }
+
+  async function handleSelectAcpModel(id: string | null) {
+    if (!onSetAcpModel || acpModelSaving || acpThinkingSaving) return;
+    if (id !== null && !acpModel?.choices.some((choice) => choice.id === id)) return;
+    if (acpOverride && id !== null && id === acpSelectedId) {
+      closeModelPickerAndFocusTrigger();
+      return;
+    }
+    setAcpModelSaveError(false);
+    setAcpModelSaving(true);
+    try {
+      await onSetAcpModel(id);
+      setAcpSavedSelection({ previous: acpRequestKey, id });
+      if (modelMenuRef.current?.contains(document.activeElement)) closeModelPickerAndFocusTrigger();
+      else setModelPickerOpen(false);
+    } catch {
+      setAcpModelSaveError(true);
+    } finally {
+      setAcpModelSaving(false);
+    }
+  }
+
+  async function handleSelectAcpThinkingLevel(nextValue: string) {
+    if (!onSetAcpThinkingLevel || acpThinkingSaving || acpModelSaving) return;
+    const value = nextValue === ACP_THINKING_DEFAULT_VALUE ? null : nextValue;
+    if (value !== null && !acpThinkingChoices.some((choice) => choice.value === value)) return;
+    if (!acpThinkingOverride && !acpThinkingFailure && value === null) return;
+    if (acpThinkingOverride && value !== null && value === acpThinkingPickerValue) return;
+    setAcpThinkingSaveError(false);
+    setAcpThinkingSaving(true);
+    try {
+      await onSetAcpThinkingLevel(value);
+      setAcpSavedThinkingSelection({ previous: acpThinkingRequestKey, value });
+    } catch {
+      setAcpThinkingSaveError(true);
+    } finally {
+      setAcpThinkingSaving(false);
     }
   }
 
@@ -790,7 +1024,8 @@ export function AgentPage({
 
     setChangingModel(option.routeRef);
     try {
-      await onSetModel(option.routeRef, option.supportsReasoningEffort && reasoningEffort !== "auto" ? reasoningEffort : undefined);
+      await onSetModel(option.routeRef, option.supportsReasoningEffort && reasoningEffort !== "auto" ? reasoningEffort : undefined, option.routeRef === selectedModelRoute ? activeAgent.modelServiceTierOverride : undefined);
+      rememberModel(option.routeRef);
       setModelPickerOpen(false);
     } catch {
       // Store exposes the user-facing error.
@@ -812,13 +1047,26 @@ export function AgentPage({
     }
   }
 
+  async function handleServiceTierChange(value: string) {
+    if (changingModel || !hasServiceTier) return;
+    setOptionPopover(null);
+    setChangingModel("service_tier:" + value);
+    try {
+      await onSetModel(selectedModelRoute, activeAgent.modelReasoningEffort, value === "inherit" ? undefined : value);
+    } catch {
+      // Store exposes the error and retains the previous selection.
+    } finally {
+      setChangingModel(null);
+    }
+  }
+
   async function handleReasoningChange(effort: string) {
     setSelectedReasoningEffort(effort);
-    setReasoningPopoverOpen(false);
+    setOptionPopover(null);
     if (changingModel || !activeModelSupportsReasoning) return;
     setChangingModel("reasoning:" + effort);
     try {
-      await onSetModel(activeAgent.model, effort !== "auto" ? effort : undefined);
+      await onSetModel(selectedModelRoute, effort !== "auto" ? effort : undefined, activeAgent.modelServiceTierOverride);
     } catch {
       // Store exposes the user-facing error.
     } finally {
@@ -830,110 +1078,181 @@ export function AgentPage({
     <section className="page agent-page" aria-label={t("agent.conversationAria")}>
       <div className="agent-workbench">
         <section className="conversation-pane">
-          <div className="message-list" ref={messageListRef} onScroll={handleMessageListScroll}>
-            {historyLoadAction !== "none" ? (
-              <div className="history-loader">
-                <Button type="button" size="sm" variant="secondary" disabled={loadingNetworkHistory} onClick={handleLoadOlderEvents}>
-                  {loadingNetworkHistory ? t("agent.loadingEarlier") : t("agent.loadEarlier")}
-                </Button>
+          <div className="conversation-header">
+            {parentAgentId ? (
+              <div className="conversation-parent-status" role="note">
+                <strong>{t("agentAccess.subagent")}</strong>
+                {parentAgentName && parentAgentName !== parentAgentId ? (
+                  <span title={parentAgentId}> · {parentAgentName}</span>
+                ) : null}
+                {" · "}
+                <a
+                  href={pathForRoute("agent", parentAgentId)}
+                  onClick={(event) => {
+                    if (!onBackToParent || !isPlainLeftClick(event)) return;
+                    event.preventDefault();
+                    onBackToParent();
+                  }}
+                >
+                  {t("agentAccess.backToParent")}
+                </a>
+                {parentTaskId ? <span> · {t("agentAccess.parentTask")}: <code>{parentTaskId}</code></span> : null}
               </div>
             ) : null}
-            {historyError ? (
-              <div className="history-status" role="alert">
-                {historyError}
+            {conversation?.accessRefreshNotice ? (
+              <div className="conversation-sync-status">
+                <div className="conversation-status-banner" role="status">
+                  <Info size={14} aria-hidden="true" />
+                  <span title={conversation.accessRefreshNotice}>
+                    {conversation.accessRefreshNotice}
+                  </span>
+                  {conversation.onRetryAccess ? (
+                    <button type="button" onClick={conversation.onRetryAccess}>
+                      <RefreshCw size={13} aria-hidden="true" />
+                      {t("agentPage.retry")}
+                    </button>
+                  ) : null}
+                </div>
               </div>
-            ) : null}
-            {historyTruncated && onAcknowledgeTruncation ? (
-              <div className="history-status truncation-notice" role="status">
-                <span>{t("app.truncationNotice")}</span>
-                <Button type="button" size="sm" variant="secondary" onClick={onAcknowledgeTruncation}>
-                  {t("app.truncationAcknowledge")}
-                </Button>
-              </div>
-            ) : null}
-            {syncError ? (
-              <SyncRecoveryStatus
-                error={syncError}
-                retryAttempt={syncRetryAttempt}
-                onRetry={onRetrySync}
-              />
-            ) : null}
-            {timelineTurns.length > 0 ? (
-              <div
-                ref={virtualWrapperRef}
-                className="message-list-virtual-wrapper"
-                style={{ height: rowVirtualizer.getTotalSize(), position: "relative" }}
-              >
-                {rowVirtualizer.getVirtualItems().map((vi) => {
-                  const turn = timelineTurns[vi.index];
-                  if (!turn) return null;
-                  return (
-                    <div
-                      key={vi.key}
-                      className="message-list-virtual-item"
-                      data-index={vi.index}
-                      ref={rowVirtualizer.measureElement}
-                      style={{
-                        position: "absolute",
-                        top: 0,
-                        left: 0,
-                        width: "100%",
-                        transform: `translateY(${vi.start}px)`,
-                      }}
+            ) : conversation ? <ConversationSyncStatus model={conversation.model} onRetry={conversation.onRetry} backgroundAccessCheck={conversation.backgroundAccessCheck} /> : <div className="conversation-sync-status" />}
+          </div>
+          <div className="message-list" ref={messageListRef} onScroll={handleMessageListScroll} onClickCapture={handleDisclosureClick}>
+            <div className="message-list-content" ref={messageContentRef}>
+              {location ? (
+                <div className={`conversation-location-status is-${location.kind}`} role={location.kind === "error" ? "alert" : "status"} aria-live="polite">
+                  <span>{t(location.kind === "source_only" ? "agentPage.location.sourceOnly"
+                    : location.kind === "error" ? location.reason === "legacy" ? "agentPage.location.legacyUnavailable"
+                      : location.reason === "unsupported" ? "agentPage.location.unsupported"
+                        : location.reason === "runtime" ? "agentPage.location.runtimeUnavailable" : "agentPage.location.failed"
+                    : location.kind === "ready" && positionedRequest === location.requestId ? "agentPage.location.located"
+                    : "agentPage.location.loading")}</span>
+                  {location.error ? <span>{location.error}</span> : null}
+                  {location.kind === "error" && !location.reason ? (
+                    <Button type="button" size="sm" variant="secondary" onClick={conversation?.onRetryLocation}>
+                      {t("agentPage.location.retry")}
+                    </Button>
+                  ) : null}
+                </div>
+              ) : null}
+              {conversation !== undefined ? (
+                conversation.model.hasMoreHistory ||
+                conversation.model.historyState.kind === "loading" ||
+                conversation.model.historyState.kind === "error" ? (
+                  <div className="history-loader">
+                    {conversation.model.historyState.kind === "error" ? <span role="alert">{t("agentPage.location.olderFailed")}</span> : null}
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="secondary"
+                      disabled={conversation.model.historyState.kind === "loading"}
+                      onClick={() => { rememberReadingAnchor(); conversation.onLoadOlderHistory(); }}
                     >
-                      <TimelineTurnGroup
-                        displayLevel={displayLevel}
-                        onOpenInspector={onOpenInspector}
-                        onInspectActivity={onInspectActivity}
-                        selectedActivityId={selectedActivityId}
-                        targetTimelineItemId={targetTimelineItemId}
-                        turn={turn}
-                      />
-                    </div>
-                  );
-                })}
-              </div>
-            ) : null}
-            {timeline.length === 0 ? (
-              detailLoading ||
-              (contentStatus === "unknown" && syncStatus !== "error") ||
-              (contentStatus === "available" && (syncStatus === "refreshing" || syncStatus === "recovering")) ? (
+                      {conversation.model.historyState.kind === "loading"
+                        ? t("agent.loadingEarlier")
+                        : t("agent.loadEarlier")}
+                    </Button>
+                  </div>
+                ) : null
+              ) : null}
+              {historyTruncated && onAcknowledgeTruncation ? (
+                <div className="history-status truncation-notice" role="status">
+                  <span>{t("app.truncationNotice")}</span>
+                  <Button type="button" size="sm" variant="secondary" onClick={onAcknowledgeTruncation}>
+                    {t("app.truncationAcknowledge")}
+                  </Button>
+                </div>
+              ) : null}
+              {syncError ? (
+                <SyncRecoveryStatus
+                  error={syncError}
+                  retryAttempt={syncRetryAttempt}
+                  onRetry={onRetrySync}
+                />
+              ) : null}
+              {conversation ? (
+                <ConversationTimeline
+                  model={conversation.model}
+                  locatedAnchor={location?.kind === "ready" ? location.anchor : undefined}
+                  revealTarget={location?.kind === "ready" && location.anchor && positionedRequest !== location.requestId
+                    ? { anchor: location.anchor, turnId: location.turnId } : undefined}
+                  onOpenWorkItemId={conversation.onOpenWorkItemId}
+                  onOpenTask={onOpenTask}
+                  toolDetails={conversation.toolDetails}
+                  selectedActivityId={conversation.selectedActivityId}
+                  onLoadToolDetail={conversation.onLoadToolDetail}
+                  onInspectActivity={conversation.onInspectActivity}
+                  onLoadMessageText={conversation.onLoadMessageText}
+                  onLoadBrief={conversation.onLoadBrief}
+                  onLoadDetail={conversation.onLoadDetail}
+                  onLoadOlderActivities={conversation.onLoadOlderActivities}
+                  onRetry={conversation.onRetry}
+                  onPreviewTurnDeletion={conversation.onPreviewTurnDeletion}
+                  onDeleteTurnContent={conversation.onDeleteTurnContent}
+                  briefRecord={conversation.briefRecord}
+                  briefLoadState={conversation.briefLoadState}
+                  detailLoadState={conversation.detailLoadState}
+                />
+              ) : (
                 <div className="conversation-loading" role="status" aria-label={t("common.loading")}>
                   <LoaderCircle size={24} className="spin" />
                   <span>{t("common.syncing")}</span>
                 </div>
-              ) : contentStatus === "confirmed-empty" ? (
-              <EmptyState
-                className="conversation-empty"
-                icon="↵"
-                title={t("agent.noActivity")}
-                description={
-                  displayLevel === "info"
-                    ? t("agent.conversationEmpty")
-                    : t("agent.noEventsYet")
-                }
-              />
-              ) : null
-            ) : null}
-            {timeline.length > 0 && (syncStatus === "refreshing" || syncStatus === "recovering") ? (
-              <div className={`history-status${syncStatus === "recovering" ? " history-status--recovering" : ""}`} role="status">
-                {syncStatus === "refreshing" ? t("common.refreshing") : t("common.recovering")}
-              </div>
+              )}
+              {conversation?.hasNewerHistory || conversation?.newerHistoryState?.kind === "loading" || conversation?.newerHistoryState?.kind === "error" ? (
+                <div className="history-loader">
+                  {conversation.newerHistoryState?.kind === "error" ? <span role="alert">{t("agentPage.location.newerFailed")}</span> : null}
+                  <Button type="button" size="sm" variant="secondary" disabled={conversation.newerHistoryState?.kind === "loading"}
+                    onClick={() => { rememberReadingAnchor(); conversation.onLoadNewerHistory?.(); }}>
+                    {t(conversation.newerHistoryState?.kind === "loading" ? "agentPage.location.loadingNewer" : "agentPage.location.loadNewer")}
+                  </Button>
+                </div>
+              ) : null}
+            </div>
+          </div>
+          <div className={browsing ? "conversation-jump-anchor is-browsing" : "conversation-jump-anchor"}>
+            {showJumpToLatest || browsing ? (
+              <button type="button" className="conversation-jump" onClick={() => {
+                if (location || browsing) conversation?.onReturnToLatest?.();
+                browsingRef.current = false;
+                scrollToConversationBottom();
+              }}>
+                <ArrowDown size={14} />{t("agentPage.backToLatest")}
+              </button>
             ) : null}
           </div>
 
-          {isWorking ? (
-            <div className="working-indicator-slot">
-              <WorkingIndicator
-                activities={workingActivities}
-                agent={activeAgent}
-                displayLevel={displayLevel}
-                onInspectActivity={onInspectActivity}
-                onOpenOverview={onOpenInspector}
-              />
+          <CurrentWorkBar key={activeAgent.id} agent={activeAgent}
+            conversation={conversation?.model} onOpenWorkItem={onOpenWorkItem} onOpenTask={onOpenTask} />
+          <ProviderCooldownNotice wait={activeAgent.providerCooldownWait}
+            needsReview={activeAgent.providerNeedsReview && !activeAgent.currentRunId}
+            stopping={abortingRun || !activeAgent.currentRunId}
+            onStop={() => void stopCurrentRun()}
+            onInterject={() => composerTextareaRef.current?.focus()} />
+          {sendDisabledReason
+            ? <ComposerInputNotice reason={sendDisabledReason} onStart={onStartAgent} />
+            : null}
+          {isAcpDriver && (acpSwitchFailed || (acpModelSaveError && !acpMenuVisible)) ? (
+            <div className="composer-status acp-model-error">
+              <span role="alert">{t(acpSwitchFailed ? "modelUi.acpSwitchFailed" : "modelUi.acpSaveFailed")}</span>
+              <Button type="button" size="sm" variant="ghost" onClick={() => setModelPickerOpen(true)}>{t("modelUi.acpChooseAgain")}</Button>
             </div>
           ) : null}
-
+          {isAcpDriver && acpThinkingFailure ? (
+            <div className="composer-status acp-model-error">
+              <span role="alert">
+                {acpThinkingSaveError ? `${acpThinkingFailure} ${t("modelUi.acpThinkingSaveFailed")}` : acpThinkingFailure}
+              </span>
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                disabled={!onSetAcpThinkingLevel || acpThinkingSaving || acpModelSaving}
+                onClick={() => void handleSelectAcpThinkingLevel(ACP_THINKING_DEFAULT_VALUE)}
+              >
+                {t("agent.clearOverride")}
+              </Button>
+            </div>
+          ) : null}
           <form
             className={composerDragActive ? "composer composer--drag" : "composer"}
             aria-label={t("agent.sendInputAria", { id: activeAgent.id })}
@@ -948,14 +1267,15 @@ export function AgentPage({
                 <span>{t("agent.dropImageHint")}</span>
               </div>
             ) : null}
-            <textarea
+            <ComposerTextarea
               ref={composerTextareaRef}
-              rows={2}
+              agents={agents}
               placeholder={t("agent.sendInputPlaceholder", { id: activeAgent.id })}
               value={prompt}
               disabled={sendingPrompt}
-              onChange={(event) => handlePromptChange(event.target.value)}
-              onKeyDown={handleComposerKeyDown}
+              onChange={handlePromptChange}
+              onSend={sendDraftPrompt}
+              onPaste={handleComposerPaste}
             />
             <input
               ref={fileInputRef}
@@ -998,7 +1318,8 @@ export function AgentPage({
                   type="button"
                   size="icon"
                   variant="ghost"
-                  aria-label="Attach files"
+                  aria-label={t("agentPage.attachFiles")}
+                  title={t("agentPage.attachFiles")}
                   disabled={sendingPrompt}
                   onClick={() => fileInputRef.current?.click()}
                 >
@@ -1006,59 +1327,111 @@ export function AgentPage({
                 </Button>
                 <div className="model-picker" ref={modelPickerRef}>
                   <Button
-                    className="model-button"
+                    className={`model-button${(isAcpDriver ? acpOverride : activeAgent.modelSource === "agent_override") ? " is-override" : ""}`}
                     type="button"
                     variant="secondary"
                     aria-expanded={modelPickerOpen}
-                    aria-label={activeModelTitle}
-                    title={activeModelTitle}
+                    aria-haspopup="dialog"
+                    aria-label={isAcpDriver ? acpTriggerLabel : activeModelTitle}
+                    title={isAcpDriver ? acpTriggerLabel : activeModelTitle}
                     onClick={toggleModelPicker}
                   >
-                    <span className="model-button-label">{shortModelLabel(activeAgent.model)}</span>
+                    {(isAcpDriver ? acpOverride : activeAgent.modelSource === "agent_override") ? <span className="model-override-dot" aria-hidden="true" /> : null}
+                    <span className="model-button-label">{isAcpDriver ? acpTriggerLabel : shortModelLabel(activeAgent.model)}</span>
                     <span aria-hidden="true">⌄</span>
                   </Button>
-                  {activeModelSupportsReasoning ? (
-                    <div className="thinking-picker">
-                      <Button
-                        className="thinking-button"
-                        type="button"
-                        variant="ghost"
-                        aria-expanded={reasoningPopoverOpen}
-                        aria-label={t("agent.thinkingAria", { level: activeReasoningBadge ?? "auto" })}
-                        title={t("agent.thinkingLevelValue", { level: activeReasoningBadge ?? "auto" })}
-                        onClick={() => setReasoningPopoverOpen((prev) => !prev)}
-                      >
-                        <svg className="thinking-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                          <path d="M8 1.5L6 6H2.5L5.5 8.5L4 13L8 10L12 13L10.5 8.5L13.5 6H10L8 1.5Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" fill="none"/>
+                  {!isAcpDriver && hasServiceTier ? (
+                    <ComposerOptionPicker
+                      kind="speed"
+                      title={t("agent.speedMode")}
+                      label={speedLabel}
+                      triggerLabel={t("agent.speedAria", { speed: speedLabel })}
+                      icon={speedValue === "fast" || speedValue === "ultrafast" ? <Zap className="composer-option-icon" size={14} aria-hidden="true" /> : <Gauge size={14} aria-hidden="true" />}
+                      value={speedValue}
+                      options={[
+                        { value: "inherit", label: t("agent.speedAuto") },
+                        ...serviceTierValues.map((value) => ({ value, label: serviceTierLabel(value) })),
+                      ]}
+                      description={`${t("agent.speedAutoHint")} ${speedValue === "ultrafast" ? t("agent.ultrafastUsageHint") : t("agent.fastUsageHint")}`}
+                      disabled={changingModel !== null}
+                      open={optionPopover === "speed"}
+                      onOpenChange={(open) => { if (open) setModelPickerOpen(false); setOptionPopover(open ? "speed" : null); }}
+                      onChange={(value) => void handleServiceTierChange(value)}
+                    />
+                  ) : null}
+                  {!isAcpDriver && activeModelSupportsReasoning ? (
+                    <ComposerOptionPicker
+                      kind="thinking"
+                      title={t("agent.thinkingLevel")}
+                      label={reasoningEffortLabel(activeReasoningBadge ?? "auto", t)}
+                      triggerLabel={t("agent.thinkingAria", { level: reasoningEffortLabel(activeReasoningBadge ?? "auto", t) })}
+                      icon={(
+                        <svg className="composer-option-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                          <path d="M8 1.5L6 6H2.5L5.5 8.5L4 13L8 10L12 13L10.5 8.5L13.5 6H10L8 1.5Z" stroke="currentColor" strokeWidth="1.3" strokeLinejoin="round" fill="none" />
                         </svg>
-                        <small>{titleCase(activeReasoningBadge ?? "auto")}</small>
-                      </Button>
-                      {reasoningPopoverOpen ? (
-                        <div className="thinking-popover" role="dialog" aria-label={t("agent.thinkingLevel")}>
-                          <div className="reasoning-options">
-                            {["auto", ...(activeModelOption?.reasoningEffortOptions ?? [])].map((effort) => (
-                              <button
-                                className={`${(activeReasoningBadge ?? "auto") === effort ? "is-active" : ""} ${changingModel === "reasoning:" + effort ? "is-saving" : ""}`}
-                                key={effort}
-                                type="button"
-                                disabled={changingModel !== null}
-                                onClick={() => void handleReasoningChange(effort)}
-                              >
-                                {titleCase(effort)}
-                              </button>
-                            ))}
-                          </div>
-                        </div>
-                      ) : null}
-                    </div>
+                      )}
+                      value={activeReasoningBadge ?? "auto"}
+                      options={["auto", ...(activeModelOption?.reasoningEffortOptions ?? [])].map((effort) => ({ value: effort, label: reasoningEffortLabel(effort, t) }))}
+                      disabled={changingModel !== null}
+                      open={optionPopover === "thinking"}
+                      onOpenChange={(open) => { if (open) setModelPickerOpen(false); setOptionPopover(open ? "thinking" : null); }}
+                      onChange={(effort) => void handleReasoningChange(effort)}
+                    />
+                  ) : null}
+                  {isAcpDriver && acpThinkingChoices.length > 0 ? (
+                    <ComposerOptionPicker
+                      kind="thinking"
+                      title={t("agent.thinkingLevel")}
+                      label={acpThinkingLabel}
+                      triggerLabel={t("agent.thinkingAria", { level: acpThinkingLabel })}
+                      icon={(
+                        <svg className="composer-option-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                          <path d="M8 1.5L6 6H2.5L5.5 8.5L4 13L8 10L12 13L10.5 8.5L13.5 6H10L8 1.5Z" stroke="currentColor" strokeWidth="1.3" strokeLinejoin="round" fill="none" />
+                        </svg>
+                      )}
+                      value={acpThinkingPickerValue}
+                      options={[
+                        {
+                          value: ACP_THINKING_DEFAULT_VALUE,
+                          label: acpThinkingDefaultDisplay
+                            ? t("modelUi.acpThinkingDefaultWithValue", { level: acpThinkingDefaultDisplay })
+                            : t("modelUi.acpThinkingDefault"),
+                        },
+                        ...acpThinkingChoices.map((choice) => ({ value: choice.value, label: choice.name })),
+                      ]}
+                      description={acpThinkingDescription}
+                      isOverride={acpThinkingOverride}
+                      disabled={!onSetAcpThinkingLevel || acpThinkingSaving || acpModelSaving}
+                      open={optionPopover === "thinking"}
+                      onOpenChange={(open) => { if (open) setModelPickerOpen(false); setOptionPopover(open ? "thinking" : null); }}
+                      onChange={(level) => void handleSelectAcpThinkingLevel(level)}
+                    />
                   ) : null}
                   {modelPickerOpen && modelMenuStyle ? (
                     createPortal(
-                      <div className="model-menu" role="dialog" aria-label={t("agent.switchModelAria")} style={modelMenuStyle}>
+                      <div className="model-menu" ref={modelMenuRef} tabIndex={isAcpDriver ? -1 : undefined} onKeyDown={(event) => { if (event.key === "Escape") { event.stopPropagation(); closeModelPickerAndFocusTrigger(); } }} role="dialog" aria-label={t("agent.switchModelAria")} style={modelMenuStyle}>
+                      {isAcpDriver ? (
+                        <AcpModelOptions
+                          choices={acpModel?.choices ?? []}
+                          choicesSource={acpModel?.choices_source ?? undefined}
+                          override={Boolean(acpOverride)}
+                          selectedId={acpSelectedId}
+                          defaultModelLabel={acpDefaultLabel}
+                          running={Boolean(activeAgent.currentRunId)}
+                          disabled={!onSetAcpModel || acpModelSaving || acpThinkingSaving}
+                          saveError={acpModelSaveError}
+                          canRefresh={Boolean(acpModel?.can_refresh_choices && onRefreshAcpModels)}
+                          refreshing={acpModelRefreshing}
+                          refreshError={acpModelRefreshError}
+                          onRefresh={() => void handleRefreshAcpModels()}
+                          onSelect={(id) => void handleSelectAcpModel(id)}
+                        />
+                      ) : (
+                      <>
                       <div className="model-menu-header">
                         <div>
                           <strong>{t("agent.switchModel")}</strong>
-                          <span>{t("agent.switchModelHint")}</span>
+                          <span>{t("modelUi.scopeHint")}</span>
                         </div>
                         <Button type="button" size="sm" variant="ghost" disabled={modelCatalogLoading} onClick={() => void onRefreshModels()}>
                           {modelCatalogLoading ? t("common.loading") : t("common.refresh")}
@@ -1074,6 +1447,7 @@ export function AgentPage({
                           {modelCatalogError}
                         </div>
                       ) : null}
+                      {activeAgent.currentRunId ? <p className="model-next-selection" role="status" title={activeAgent.modelSelection}>{t("modelUi.nextRunSelection", { model: selectionLabel })}</p> : null}
                       <button
                         className={`model-option ${activeAgent.modelSource !== "agent_override" ? "is-active" : ""}`}
                         type="button"
@@ -1082,62 +1456,13 @@ export function AgentPage({
                       >
                         <span>
                           <strong>{t("agent.runtimeDefault")}</strong>
-                          <small>{t("agent.clearOverride")}</small>
+                          <small>{activeAgent.runtimeDefaultModel ?? t("agent.clearOverride")}</small>
                         </span>
                         {changingModel === "runtime-default" ? <em>{t("common.saving")}</em> : null}
                       </button>
-                      <div className="model-picker-grid">
-                        <div className="model-picker-section model-picker-providers" aria-label={t("agent.providersAria")}>
-                          <span>
-                            <b>{t("agent.step1")}</b>
-                            Provider
-                          </span>
-                          <div className="model-provider-list">
-                            {groupedModelOptions.map((group) => (
-                              <button
-                                className={`model-provider-option ${group.provider === currentProvider ? "is-active" : ""}`}
-                                key={group.provider}
-                                type="button"
-                                onClick={() => setSelectedProvider(group.provider)}
-                              >
-                                <strong>{group.provider}</strong>
-                                <small>
-                                  {group.availableCount}/{group.models.length} {t("agent.available")}
-                                </small>
-                              </button>
-                            ))}
-                          </div>
-                        </div>
-                        <div className="model-picker-section model-picker-models" aria-label={t("agent.providerModelsAria", { provider: currentProvider })}>
-                          <span>
-                            <b>{t("agent.step2")}</b>
-                            {currentProvider} models
-                          </span>
-                          <div className="model-options" role="listbox" aria-label={t("agent.providerModelsAria", { provider: currentProvider })}>
-                            {currentProviderModels.map((option) => (
-                              <button
-                                className={`model-option ${option.routeRef === activeAgent.model ? "is-active" : ""}`}
-                                key={option.routeRef}
-                                type="button"
-                                disabled={!option.available || changingModel !== null}
-                                title={option.unavailableReason ?? option.availabilityWarning ?? option.model}
-                                onClick={() => void handleSelectModel(option)}
-                              >
-                                <span>
-                                  <strong>{option.displayName}</strong>
-                                  <small>{option.model}</small>
-                                </span>
-                                <span className="model-option-meta">
-                                  {option.supportsReasoningEffort ? <small>{t("agent.reasoningMeta")}</small> : null}
-                                  {option.availabilityWarning ? <small>{t("agent.availabilityWarningMeta")}</small> : null}
-                                  {!option.available ? <small>{t("agent.unavailableMeta")}</small> : null}
-                                  {changingModel === option.routeRef ? <em>{t("common.saving")}</em> : null}
-                                </span>
-                              </button>
-                            ))}
-                          </div>
-                        </div>
-                      </div>
+                      <ModelList options={modelCatalog.options} value={activeAgent.modelSelection ?? activeAgent.model} autoFocus disabled={changingModel !== null}
+                        onSelect={(option) => void handleSelectModel(option)} />
+                      <a className="model-browser-more" href="/settings?tab=providers">{t("modelUi.manageServices")}</a>
                       {!modelCatalogLoading && modelCatalog.options.length === 0 ? (
                         <EmptyState
                           className="model-picker-empty"
@@ -1146,6 +1471,8 @@ export function AgentPage({
                           description={t("agent.modelRefreshDesc")}
                         />
                       ) : null}
+                      </>
+                      )}
                       </div>,
                       document.body,
                     )
@@ -1178,6 +1505,21 @@ export function AgentPage({
   );
 }
 
+export function reasoningEffortLabel(effort: string, t: (key: string, options?: Record<string, unknown>) => string): string {
+  const normalized = effort.trim().toLowerCase();
+  if (
+    normalized === "auto" ||
+    normalized === "low" ||
+    normalized === "medium" ||
+    normalized === "high" ||
+    normalized === "xhigh" ||
+    normalized === "max"
+  ) {
+    return t(`agentPage.reasoningEffort.${normalized}`);
+  }
+  return effort.charAt(0).toUpperCase() + effort.slice(1);
+}
+
 function shortModelLabel(model: string): string {
   const parts = model.split("/");
   return parts[parts.length - 1] || model;
@@ -1196,24 +1538,6 @@ function modelButtonTitle(model: string, reasoningEffort: string | undefined, is
   return details.join(" · ");
 }
 
-function groupModelOptionsByProvider(options: RuntimeModelOption[]): Array<{ provider: string; availableCount: number; models: RuntimeModelOption[] }> {
-  const groups = new Map<string, RuntimeModelOption[]>();
-  for (const option of options) {
-    const provider = option.endpoint === "default"
-      ? option.providerFamily
-      : `${option.providerFamily} / ${option.endpoint}`;
-    const models = groups.get(provider) ?? [];
-    models.push(option);
-    groups.set(provider, models);
-  }
-  return Array.from(groups.entries())
-    .map(([provider, models]) => ({
-      provider,
-      availableCount: models.filter((model) => model.available).length,
-      models: models.sort((left, right) => Number(right.available) - Number(left.available) || left.displayName.localeCompare(right.displayName)),
-    }))
-    .sort((left, right) => Number(right.availableCount > 0) - Number(left.availableCount > 0) || left.provider.localeCompare(right.provider));
-}
 
 function titleCase(value: string): string {
   return value.charAt(0).toUpperCase() + value.slice(1);
@@ -1273,29 +1597,6 @@ function clearUserScrollIntent(
   intentRef.current = false;
 }
 
-function defaultTimelineItemLimit(displayLevel: DisplayLevel): number {
-  if (displayLevel === "debug") return DEFAULT_DEBUG_TIMELINE_ITEM_LIMIT;
-  if (displayLevel === "verbose") return DEFAULT_VERBOSE_TIMELINE_ITEM_LIMIT;
-  return DEFAULT_INFO_TIMELINE_ITEM_LIMIT;
-}
-
-export function timelineForDisplayLevel(
-  sourceTimeline: AgentTimelineItem[],
-  displayLevel: DisplayLevel,
-  itemLimit: number,
-): AgentTimelineItem[] {
-  return filterTimelineByDisplayLevel(sourceTimeline, displayLevel, { itemLimit });
-}
-
-function isAgentWorking(agent: AgentSummary, sendingPrompt: boolean, t: TFunction): boolean {
-  return sendingPrompt || deriveAgentDisplayStatus(agent, t).tone === "running";
-}
-
-function cssEscape(value: string): string {
-  if (typeof CSS !== "undefined" && CSS.escape) return CSS.escape(value);
-  return value.replace(/["\\]/g, "\\$&");
-}
-
 export function SyncRecoveryStatus({
   error,
   retryAttempt,
@@ -1317,4 +1618,3 @@ export function SyncRecoveryStatus({
     </div>
   );
 }
-

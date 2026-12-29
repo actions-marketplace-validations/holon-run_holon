@@ -33,6 +33,24 @@ constraints, and conservative fallbacks. The migration must preserve that
 behavior while making the built-in data independently versioned and
 validated.
 
+## Implementation boundary
+
+`holon-model-catalog` loads and validates the embedded catalog and the
+reviewed models.dev data. It resolves model metadata and budget policy from
+the snapshots, discovered metadata, and explicit overrides supplied by the
+application. The application layers configured endpoint and transport
+capabilities onto that policy and assembles the provider route.
+
+`holon-config` provides the resolved model catalog and route settings.
+`holon-model-routing` uses that view to assemble providers and project model
+availability for the application. Runtime owns dispatch admission and
+turn-scoped provider selection.
+
+The supplemental catalog and endpoint associations are checked into the
+catalog package so Cargo builds from an archive use the same inputs as a
+source checkout. The application CLI owns fetches and writes. The repository
+refresh workflow passes the path of the reviewed supplement explicitly.
+
 ## Decisions
 
 ### 1. Keep four fact layers separate
@@ -140,6 +158,11 @@ overwritten during catalog construction. Snapshot-owned objects reject unknown
 fields. Shared model metadata and capability objects intentionally keep their
 existing forward-compatible deserialization contract; adding strictness there
 would also change discovery-cache and runtime-configuration behavior.
+
+Nullable route-policy fields distinguish three states: an omitted field inherits
+the model value, explicit `null` clears it to unknown, and a concrete value
+overrides it. Snapshot generation omits inherited nullable fields and preserves
+explicit clears; round-trip validation must retain all three states.
 
 The runtime parses and validates the artifact before constructing the existing
 `BuiltInModelCatalog` indexes. Public catalog and resolution APIs remain

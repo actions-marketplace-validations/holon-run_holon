@@ -4,8 +4,9 @@ import type { MouseEvent, ReactNode } from "react";
 import { formatToolExecutionDetail } from "../inspector/ActivityInspectorPanel";
 import { compactModelRouteDisplay } from "../../lib/model-route-ref";
 import { useRuntimeStore } from "../../runtime/runtime-store";
+import { pathForRoute } from "../../app/routes";
 import { parseWorkspaceImageRef, WorkspaceImage } from "../../components/MarkdownContent";
-import type { RuntimeToolExecutionRecord } from "../../runtime/types";
+import type { ResolvedFileLocation, RuntimeToolExecutionRecord } from "../../runtime/types";
 
 // Utility helpers (mirrors the private helpers in ActivityInspectorPanel)
 
@@ -182,21 +183,79 @@ export function LinkField({ label, href, text }: { label: string; href: string; 
   );
 }
 
-/** Renders a workspace:// image URI as an actual preview when possible. */
+/** Renders a file reference as an actual preview when possible. */
 export function ImagePreview({ uri, alt }: { uri: string; alt?: string }) {
   const ref = parseWorkspaceImageRef(uri);
-  if (!ref) {
-    return <SimpleField label="Image" value={uri} />;
+  if (ref) {
+    return (
+      <section className="tool-detail-field">
+        <h3 className="tool-detail-field-label">Image preview</h3>
+        <div className="tool-detail-image-preview">
+          <WorkspaceImage
+            workspaceId={ref.workspaceId}
+            path={ref.path}
+            executionRootId={ref.executionRootId}
+            alt={alt ?? ref.path}
+          />
+        </div>
+      </section>
+    );
+  }
+  if (uri.startsWith("/")) {
+    return <AbsoluteImagePreview path={uri} alt={alt} />;
+  }
+  return <SimpleField label="Image" value={uri} />;
+}
+
+function AbsoluteImagePreview({ path, alt }: { path: string; alt?: string }) {
+  const resolveFileReferences = useRuntimeStore((state) => state.resolveFileReferences);
+  const [state, setState] = useState<
+    { status: "loading" } |
+    { status: "resolved"; location: ResolvedFileLocation } |
+    { status: "error"; message: string }
+  >({ status: "loading" });
+
+  useEffect(() => {
+    let cancelled = false;
+    setState({ status: "loading" });
+    void resolveFileReferences([{ type: "absolute_path", absolutePath: path }])
+      .then((response) => {
+        if (cancelled) return;
+        const result = response.results[0];
+        if (!result || result.status !== "resolved") {
+          setState({
+            status: "error",
+            message: result?.status === "unresolved" ? result.message : "image path could not be resolved",
+          });
+          return;
+        }
+        setState({ status: "resolved", location: result.location });
+      })
+      .catch((error) => {
+        if (!cancelled) {
+          setState({ status: "error", message: error instanceof Error ? error.message : String(error) });
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [path, resolveFileReferences]);
+
+  if (state.status === "error") {
+    return <SimpleField label="Image" value={`${path} (${state.message})`} />;
+  }
+  if (state.status === "loading") {
+    return <SimpleField label="Image preview" value={`Resolving ${path}`} />;
   }
   return (
     <section className="tool-detail-field">
       <h3 className="tool-detail-field-label">Image preview</h3>
       <div className="tool-detail-image-preview">
         <WorkspaceImage
-          workspaceId={ref.workspaceId}
-          path={ref.path}
-          executionRootId={ref.executionRootId}
-          alt={alt ?? ref.path}
+          workspaceId={state.location.workspaceId}
+          path={state.location.path}
+          executionRootId={state.location.executionRootId}
+          alt={alt ?? path}
         />
       </div>
     </section>
@@ -501,11 +560,13 @@ function ViewImageRenderer({ record }: { record: RuntimeToolExecutionRecord }) {
     : [];
   const summary = textField(result?.summary_text) || record.summary;
 
-  // Consume the canonical reference recorded when the tool ran. Never
-  // reconstruct one from the render-time active workspace: the agent may
-  // have switched workspaces since, and absolute local paths (e.g. /tmp
-  // screenshots) are not workspace-relative anyway.
-  const imageUri = workspaceUri ?? (displayPath?.startsWith("workspace://") ? displayPath : undefined);
+  // Consume the canonical absolute path recorded when the tool ran. Keep the
+  // legacy workspace URI fallback for historical tool results.
+  const imageUri = workspaceUri || (
+    displayPath && (displayPath.startsWith("/") || displayPath.startsWith("workspace://"))
+      ? displayPath
+      : undefined
+  );
 
   return (
     <>
@@ -687,7 +748,7 @@ function UseWorkspaceRenderer({
   onBrowseFiles,
 }: {
   record: RuntimeToolExecutionRecord;
-  onBrowseFiles?: (workspaceId: string, executionRootId?: string) => void;
+  onBrowseFiles?: (location: import("../../runtime/types").WorkspaceFileLocation) => void;
 }) {
   const { t } = useTranslation();
   const output = unwrapToolOutput(record.output ?? record.result);
@@ -707,7 +768,7 @@ function UseWorkspaceRenderer({
   const browse = canBrowse
     ? (e: MouseEvent) => {
         e.preventDefault();
-        onBrowseFiles!(workspaceId, executionRootId || undefined);
+        onBrowseFiles!({ workspaceId, path: workspaceAnchor || "", executionRootId: executionRootId || undefined });
       }
     : undefined;
 
@@ -958,20 +1019,43 @@ function SpawnAgentRenderer({ record }: { record: RuntimeToolExecutionRecord }) 
   const { t } = useTranslation();
   const input = isRecord(record.input) ? record.input : {};
   const output = unwrapToolOutput(record.output ?? record.result);
-  const agentId = nestedText(output, ["agent_id"]);
-  const childAgentId = nestedText(output, ["child_agent_id"]);
+  const targetInput = isRecord(nestedValue(input, ["target"])) ? nestedValue(input, ["target"]) : undefined;
+  const agentId = nestedText(output, ["agent_id"]) ?? nestedText(targetInput, ["agent_id"]);
+  const childAgentId = nestedText(output, ["child_agent_id"]) ?? nestedText(output, ["target_agent_id"]);
+  const targetAgentId = childAgentId ?? agentId;
+  const resolvedName = useRuntimeStore((state) => {
+    if (!targetAgentId) return undefined;
+    const live = state.bootstrap.agents.find((agent) => agent.id === targetAgentId)
+      ?? state.sessionsByAgentId[targetAgentId]?.detail?.agent;
+    if (live?.name) return live.name;
+    for (const group of Object.values(state.foldedSubagentsByRootId)) {
+      const folded = group.items.find((item) => item.agentId === targetAgentId);
+      if (folded?.name) return folded.name;
+    }
+    return undefined;
+  });
+  const requestedName = nestedText(targetInput, ["name"]) ?? nestedText(input, ["name"]) ?? nestedText(output, ["name"]);
+  const displayName = resolvedName ?? requestedName;
   const supervisionTaskId = nestedText(output, ["supervision_task_id"]);
   const taskHandle = isRecord(nestedValue(output, ["task_handle"])) ? nestedValue(output, ["task_handle"]) : undefined;
-  const taskId = nestedText(taskHandle, ["task_id"]);
+  const taskId = nestedText(taskHandle, ["task_id"]) ?? nestedText(output, ["task_id"]);
   const preset = nestedText(input, ["preset"]);
-  const template = nestedText(input, ["template"]);
-  const workspaceMode = nestedText(input, ["workspace_mode"]);
+  const template = nestedText(input, ["template"]) ?? nestedText(targetInput, ["template"]);
+  const workspaceMode = nestedText(input, ["workspace_mode"]) ?? nestedText(targetInput, ["workspace_mode"]);
   const initialMessage = nestedText(input, ["initial_message"]);
 
   return (
     <>
+      {displayName ? <SimpleField label={t("agent.nameLabel")} value={displayName} /> : null}
       <SimpleField label="Agent ID" value={agentId} />
       {childAgentId ? <SimpleField label="Child agent" value={childAgentId} /> : null}
+      {targetAgentId ? (
+        <p className="inspector-muted">
+          <a className="task-conversation-open" href={pathForRoute("agent", targetAgentId)}>
+            {t("inspector.openConversation")}
+          </a>
+        </p>
+      ) : null}
       {taskId || supervisionTaskId ? <SimpleField label="Task ID" value={taskId ?? supervisionTaskId} /> : null}
       {preset ? <SimpleField label="Preset" value={preset} /> : null}
       {template ? <SimpleField label="Template" value={template} /> : null}
@@ -1188,7 +1272,7 @@ export function ToolExecutionContent({
   onBrowseFiles,
 }: {
   record: RuntimeToolExecutionRecord;
-  onBrowseFiles?: (workspaceId: string, executionRootId?: string) => void;
+  onBrowseFiles?: (location: import("../../runtime/types").WorkspaceFileLocation) => void;
 }) {
   const { t } = useTranslation();
   const error = extractToolError(record);
@@ -1223,6 +1307,7 @@ export function ToolExecutionContent({
     case "GetAgent":
       return wrapFailed(<GetAgentRenderer record={record} />, record, error, failed, t);
     case "SpawnAgent":
+    case "InvokeAgent":
       return wrapFailed(<SpawnAgentRenderer record={record} />, record, error, failed, t);
     case "WaitFor":
       return wrapFailed(<WaitForRenderer record={record} />, record, error, failed, t);

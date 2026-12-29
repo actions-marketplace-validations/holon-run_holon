@@ -15,10 +15,14 @@ use holon::{
 use tempfile::tempdir;
 use tokio::time::{sleep, Duration};
 
+#[path = "support/worktree_owner_diagnostics.rs"]
+mod owner_diagnostics;
+
 fn test_config() -> AppConfig {
     let home_dir = tempdir().unwrap().keep();
     AppConfig {
         default_agent_id: "default".into(),
+        default_agent_explicitly_configured: false,
         http_addr: "127.0.0.1:0".into(),
         callback_base_url: "http://127.0.0.1:0".into(),
         user_home_dir: None,
@@ -40,6 +44,7 @@ fn test_config() -> AppConfig {
         auth: Default::default(),
         api_cors: Default::default(),
         api_projection: Default::default(),
+        local_apps: Default::default(),
         config_file_path: home_dir.join("config.json"),
         stored_config: Default::default(),
         default_model: holon::config::ModelRouteRef::parse_compatible(
@@ -53,6 +58,9 @@ fn test_config() -> AppConfig {
         runtime_max_output_tokens: 8192,
         default_tool_output_tokens: 8_000,
         max_tool_output_tokens: 64_000,
+        command_task_output_retention_bytes: 8 * 1024 * 1024,
+        command_task_output_quota_bytes: 64 * 1024 * 1024,
+        daemon_disk_monitor: Default::default(),
         disable_provider_fallback: false,
         tui_alternate_screen: holon::config::AltScreenMode::Auto,
         validated_model_overrides: std::collections::HashMap::new(),
@@ -80,12 +88,29 @@ fn git(path: &Path, args: &[&str]) -> Result<String> {
 }
 
 fn init_git_repo(path: &Path) -> Result<String> {
+    // `git init` is idempotent, so a mistaken call on a real checkout would
+    // rewrite its user identity, overwrite README.md, and add a stray commit.
+    if path.join(".git").exists() {
+        anyhow::bail!(
+            "init_git_repo refuses to reuse an existing git repository at {}",
+            path.display()
+        );
+    }
     git(path, &["init"])?;
-    git(path, &["config", "user.email", "holon@example.com"])?;
-    git(path, &["config", "user.name", "Holon Test"])?;
     std::fs::write(path.join("README.md"), "holon\n")?;
     git(path, &["add", "README.md"])?;
-    git(path, &["commit", "-m", "init"])?;
+    git(
+        path,
+        &[
+            "-c",
+            "user.name=Holon Test",
+            "-c",
+            "user.email=holon@example.com",
+            "commit",
+            "-m",
+            "init",
+        ],
+    )?;
     git(path, &["rev-parse", "--abbrev-ref", "HEAD"])
 }
 
@@ -113,6 +138,7 @@ impl AgentProvider for ParallelWorktreeProvider {
         sleep(Duration::from_millis(delay as u64)).await;
 
         Ok(ProviderTurnResponse {
+            normalized_token_usage: None,
             blocks: vec![holon::provider::ModelBlock::Text {
                 text: format!("Completed worktree task {}", id),
             }],
@@ -159,17 +185,21 @@ async fn attach_default_workspace(host: &RuntimeHost) -> Result<()> {
 
 #[tokio::test]
 async fn wt202_summarize_candidate_worktree_results_for_review() -> Result<()> {
+    let mut trace = owner_diagnostics::FailureTrace::install("wt202");
     let config = test_config();
     let workspace = config.workspace_dir.clone();
     std::fs::create_dir_all(&workspace)?;
     init_git_repo(&workspace)?;
 
     let host = RuntimeHost::new_with_provider(config, Arc::new(ParallelWorktreeProvider::new()))?;
+    trace.stage("setup_attach_workspace");
     attach_default_workspace(&host).await?;
+    trace.stage("setup_open_runtime");
     let runtime = host.default_runtime().await?;
 
     // Create multiple worktree tasks concurrently
-    let _task1 = runtime
+    trace.stage("schedule_1");
+    let task1 = runtime
         .schedule_child_agent_task(
             "Implement approach A in worktree".into(),
             "Implement the first approach".into(),
@@ -177,8 +207,10 @@ async fn wt202_summarize_candidate_worktree_results_for_review() -> Result<()> {
             holon::types::ChildAgentWorkspaceMode::Worktree,
         )
         .await?;
+    trace.task(1, &task1.id);
 
-    let _task2 = runtime
+    trace.stage("schedule_2");
+    let task2 = runtime
         .schedule_child_agent_task(
             "Implement approach B in worktree".into(),
             "Implement the second approach".into(),
@@ -186,8 +218,10 @@ async fn wt202_summarize_candidate_worktree_results_for_review() -> Result<()> {
             holon::types::ChildAgentWorkspaceMode::Worktree,
         )
         .await?;
+    trace.task(2, &task2.id);
 
-    let _task3 = runtime
+    trace.stage("schedule_3");
+    let task3 = runtime
         .schedule_child_agent_task(
             "Implement approach C in worktree".into(),
             "Implement the third approach".into(),
@@ -195,11 +229,14 @@ async fn wt202_summarize_candidate_worktree_results_for_review() -> Result<()> {
             holon::types::ChildAgentWorkspaceMode::Worktree,
         )
         .await?;
+    trace.task(3, &task3.id);
 
     // Wait for all tasks to complete
+    trace.stage("active_poll");
     wait_until_async(|| async { Ok(runtime.active_tasks(10).await?.is_empty()) }).await?;
 
     // Generate summary of candidate worktree results
+    trace.stage("summary");
     let summary = runtime.summarize_worktree_tasks().await?;
 
     // Verify summary contains all expected sections
@@ -241,6 +278,7 @@ async fn wt202_summarize_candidate_worktree_results_for_review() -> Result<()> {
     // It should help the operator quickly decide which worktree attempt to inspect
     println!("\n=== Generated Worktree Task Summary ===\n");
     println!("{}", summary);
+    trace.pass();
     println!("\n=== End Summary ===\n");
 
     Ok(())

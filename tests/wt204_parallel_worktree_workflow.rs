@@ -19,6 +19,7 @@ fn test_config() -> AppConfig {
     let home_dir = tempdir().unwrap().keep();
     AppConfig {
         default_agent_id: "default".into(),
+        default_agent_explicitly_configured: false,
         http_addr: "127.0.0.1:0".into(),
         callback_base_url: "http://127.0.0.1:0".into(),
         user_home_dir: None,
@@ -40,6 +41,7 @@ fn test_config() -> AppConfig {
         auth: Default::default(),
         api_cors: Default::default(),
         api_projection: Default::default(),
+        local_apps: Default::default(),
         config_file_path: home_dir.join("config.json"),
         stored_config: Default::default(),
         default_model: holon::config::ModelRouteRef::parse_compatible(
@@ -53,6 +55,9 @@ fn test_config() -> AppConfig {
         runtime_max_output_tokens: 8192,
         default_tool_output_tokens: 8_000,
         max_tool_output_tokens: 64_000,
+        command_task_output_retention_bytes: 8 * 1024 * 1024,
+        command_task_output_quota_bytes: 64 * 1024 * 1024,
+        daemon_disk_monitor: Default::default(),
         disable_provider_fallback: false,
         tui_alternate_screen: holon::config::AltScreenMode::Auto,
         validated_model_overrides: std::collections::HashMap::new(),
@@ -80,12 +85,29 @@ fn git(path: &Path, args: &[&str]) -> Result<String> {
 }
 
 fn init_git_repo(path: &Path) -> Result<()> {
+    // `git init` is idempotent, so a mistaken call on a real checkout would
+    // rewrite its user identity, overwrite README.md, and add a stray commit.
+    if path.join(".git").exists() {
+        anyhow::bail!(
+            "init_git_repo refuses to reuse an existing git repository at {}",
+            path.display()
+        );
+    }
     git(path, &["init"])?;
-    git(path, &["config", "user.email", "holon@example.com"])?;
-    git(path, &["config", "user.name", "Holon Test"])?;
     std::fs::write(path.join("README.md"), "holon\n")?;
     git(path, &["add", "README.md"])?;
-    git(path, &["commit", "-m", "init"])?;
+    git(
+        path,
+        &[
+            "-c",
+            "user.name=Holon Test",
+            "-c",
+            "user.email=holon@example.com",
+            "commit",
+            "-m",
+            "init",
+        ],
+    )?;
     Ok(())
 }
 
@@ -122,6 +144,7 @@ impl AgentProvider for DelayedProvider {
             .unwrap_or("worktree attempt");
 
         Ok(ProviderTurnResponse {
+            normalized_token_usage: None,
             blocks: vec![ModelBlock::Text {
                 text: format!("Completed candidate worktree attempt for: {}", prompt),
             }],
@@ -147,6 +170,16 @@ fn expected_worktree_path(workspace: &Path, task_id: &str) -> PathBuf {
     ))
 }
 
+fn is_terminal_task_status(status: &TaskStatus) -> bool {
+    matches!(
+        status,
+        TaskStatus::Completed
+            | TaskStatus::Failed
+            | TaskStatus::Cancelled
+            | TaskStatus::Interrupted
+    )
+}
+
 async fn wait_for_worktree(
     runtime: &holon::runtime::RuntimeHandle,
     task: &TaskRecord,
@@ -157,7 +190,7 @@ async fn wait_for_worktree(
     let deadline = Instant::now() + Duration::from_secs(30);
 
     loop {
-        let events = storage.read_recent_events(200)?;
+        let events = storage.read_recent_events(usize::MAX)?;
         if let Some(event) = events.iter().find(|event| {
             event.kind == "worktree_created_for_task"
                 && event.data["task_id"].as_str() == Some(task_id.as_str())
@@ -241,26 +274,53 @@ async fn wt204_parallel_worktree_workflow_demo_is_reviewable_end_to_end() -> Res
         worktree_paths.insert(task.id.clone(), worktree_path);
     }
 
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        let records = runtime.latest_task_records().await?;
-        let all_completed = tasks.iter().all(|task| {
+    let all_tasks_completed = |records: &[TaskRecord]| {
+        tasks.iter().all(|task| {
             records
                 .iter()
                 .any(|record| record.id == task.id && record.status == TaskStatus::Completed)
-        });
-        if all_completed {
+        })
+    };
+    let all_tasks_terminal = |records: &[TaskRecord]| {
+        tasks.iter().all(|task| {
+            records
+                .iter()
+                .any(|record| record.id == task.id && is_terminal_task_status(&record.status))
+        })
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut records = runtime.latest_task_records().await?;
+    loop {
+        if all_tasks_completed(&records) {
             break;
         }
         if Instant::now() >= deadline {
+            // A finished task's terminal record can land only after the
+            // completion wait times out (#4122): poll the records once more
+            // over a bounded settle window so the observation race heals
+            // itself. Stop early once every task reached a terminal state so
+            // genuine failures are reported without extra delay.
+            let settle_deadline = Instant::now() + Duration::from_secs(5);
+            while !all_tasks_completed(&records) {
+                if all_tasks_terminal(&records) || Instant::now() >= settle_deadline {
+                    break;
+                }
+                sleep(Duration::from_millis(100)).await;
+                records = runtime.latest_task_records().await?;
+            }
+            if all_tasks_completed(&records) {
+                break;
+            }
             let task_states = tasks
                 .iter()
                 .map(|task| {
                     let status = records
                         .iter()
                         .find(|record| record.id == task.id)
-                        .map(|record| format!("{:?}", record.status))
-                        .unwrap_or_else(|| "missing".into());
+                        .map(|record| format!("{:?}, detail={:?}", record.status, record.detail))
+                        // Distinguish "terminal record not visible" from a
+                        // task that reached a non-completed terminal state.
+                        .unwrap_or_else(|| "no terminal record".into());
                     format!("{}={}", task.id, status)
                 })
                 .collect::<Vec<_>>()
@@ -278,26 +338,12 @@ async fn wt204_parallel_worktree_workflow_demo_is_reviewable_end_to_end() -> Res
                 else {
                     continue;
                 };
-                let child = host.get_or_create_agent(child_agent_id).await?;
-                let state = child.agent_state().await?;
-                let closure = child.current_closure().await?;
-                let child_events = child
-                    .storage()
-                    .read_recent_events(12)?
-                    .into_iter()
-                    .map(|event| format!("{}={}", event.kind, event.data))
-                    .collect::<Vec<_>>()
-                    .join(" | ");
-                child_states.push(format!(
-                    "{}(turn={}, pending={}, run={:?}, current_work_item={:?}, closure={:?}, events=[{}])",
-                    child_agent_id,
-                    state.turn_index,
-                    state.pending,
-                    state.current_run_id,
-                    state.current_work_item_id,
-                    closure,
-                    child_events
-                ));
+                // Diagnostics must not reload a terminal child racing with deletion.
+                let snapshot = (|| -> Result<_> {
+                    let storage = host.agent_storage(child_agent_id)?;
+                    Ok((storage.read_agent()?, storage.read_recent_events(12)?))
+                })();
+                child_states.push(format!("{child_agent_id}: {snapshot:?}"));
             }
             let recent_events = runtime
                 .storage()
@@ -312,6 +358,7 @@ async fn wt204_parallel_worktree_workflow_demo_is_reviewable_end_to_end() -> Res
             ));
         }
         sleep(Duration::from_millis(100)).await;
+        records = runtime.latest_task_records().await?;
     }
 
     let summary = runtime.summarize_worktree_tasks().await?;

@@ -13,6 +13,8 @@ would be noisy or misleading if duplicated inside each RFC.
 
 ## Current notes
 
+- [Agent loop 与输入处理的简化方案](agent-loop-and-input-simplification.md)
+- [agent-runtime-state-acceptance](agent-runtime-state-acceptance.md)
 - [control-plane-and-delegation](control-plane-and-delegation.md)
 - [event-and-operator-transport](event-and-operator-transport.md)
 - [event-timeline-projection-audit](event-timeline-projection-audit.md)
@@ -22,6 +24,7 @@ would be noisy or misleading if duplicated inside each RFC.
 - [recent-turns-context-spine](recent-turns-context-spine.md)
 - [runtime-database-storage-migration](runtime-database-storage-migration.md)
 - [runtime-scheduler-contract](runtime-scheduler-contract.md)
+- [Subagent 清理与运行体回收实施计划](subagent-reclamation-plan.md)
 - [tool-contracts](tool-contracts.md)
 - [work-items-and-waiting-plane](work-items-and-waiting-plane.md)
 

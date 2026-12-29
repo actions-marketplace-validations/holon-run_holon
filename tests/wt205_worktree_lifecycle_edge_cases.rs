@@ -19,6 +19,7 @@ fn test_config() -> AppConfig {
     let home_dir = tempdir().unwrap().keep();
     AppConfig {
         default_agent_id: "default".into(),
+        default_agent_explicitly_configured: false,
         http_addr: "127.0.0.1:0".into(),
         callback_base_url: "http://127.0.0.1:0".into(),
         user_home_dir: None,
@@ -40,6 +41,7 @@ fn test_config() -> AppConfig {
         auth: Default::default(),
         api_cors: Default::default(),
         api_projection: Default::default(),
+        local_apps: Default::default(),
         config_file_path: home_dir.join("config.json"),
         stored_config: Default::default(),
         default_model: holon::config::ModelRouteRef::parse_compatible(
@@ -53,6 +55,9 @@ fn test_config() -> AppConfig {
         runtime_max_output_tokens: 8192,
         default_tool_output_tokens: 8_000,
         max_tool_output_tokens: 64_000,
+        command_task_output_retention_bytes: 8 * 1024 * 1024,
+        command_task_output_quota_bytes: 64 * 1024 * 1024,
+        daemon_disk_monitor: Default::default(),
         disable_provider_fallback: false,
         tui_alternate_screen: holon::config::AltScreenMode::Auto,
         validated_model_overrides: std::collections::HashMap::new(),
@@ -80,12 +85,29 @@ fn git(path: &Path, args: &[&str]) -> Result<String> {
 }
 
 fn init_git_repo(path: &Path) -> Result<()> {
+    // `git init` is idempotent, so a mistaken call on a real checkout would
+    // rewrite its user identity, overwrite README.md, and add a stray commit.
+    if path.join(".git").exists() {
+        anyhow::bail!(
+            "init_git_repo refuses to reuse an existing git repository at {}",
+            path.display()
+        );
+    }
     git(path, &["init"])?;
-    git(path, &["config", "user.email", "holon@example.com"])?;
-    git(path, &["config", "user.name", "Holon Test"])?;
     std::fs::write(path.join("README.md"), "holon\n")?;
     git(path, &["add", "README.md"])?;
-    git(path, &["commit", "-m", "init"])?;
+    git(
+        path,
+        &[
+            "-c",
+            "user.name=Holon Test",
+            "-c",
+            "user.email=holon@example.com",
+            "commit",
+            "-m",
+            "init",
+        ],
+    )?;
     Ok(())
 }
 
@@ -217,6 +239,7 @@ impl AgentProvider for DelayedSuccessProvider {
             })
             .unwrap_or("worktree attempt");
         Ok(ProviderTurnResponse {
+            normalized_token_usage: None,
             blocks: vec![ModelBlock::Text {
                 text: format!("Completed worktree attempt for: {}", prompt),
             }],

@@ -170,6 +170,15 @@ response whose items are unknown or unsupported remains
 failure evidence and is included in the provider attempt timeline; it does not
 change the classification.
 
+For non-streaming Chat Completions, `output_truncated + retryable` means that
+the selected choice ended with `length` and an otherwise structurally valid
+tool batch contained JSON arguments that ended before decoding completed.
+Reject the whole batch. Within the existing attempt budget, the same provider
+and model may regenerate once with a request-only hint, provided it fits
+without changing the original output limit. `invalid_response` otherwise
+defaults to fail-fast; #2902 is a per-attempt exception for certain transient
+protocol violations.
+
 ### 5.3 Cross-Lineage Fallback Defers To The Next Turn
 
 When the active lineage cannot complete a provider request after its retry
@@ -232,15 +241,457 @@ Suggested recovery context:
 
 ```text
 Runtime recovery: the previous turn stopped after the active provider failed.
-Continue from the persisted transcript, current work item, and workspace state.
+Continue the validated source task from persisted evidence and workspace state.
+Current focus is not the authority for choosing the recovery task.
 Do not assume hidden provider continuation state is still available. Do not
 repeat completed tool work unless current evidence shows it is necessary.
 ```
 
-Automatic fallback/recovery should be bounded. A repeated failure should stop
-and surface the failure to the operator instead of creating an infinite recovery
-loop. Holon must also prevent fallback loops where each new turn retries the
+Automatic cross-turn recovery has a durable limit of eight enqueued successors
+per agent and root input, independent of provider admission. The original input
+does not spend this budget. Settlement and successor admission account for the
+same budget atomically; exhausting it settles the source turn without creating
+another successor and records `provider_recovery_budget_exhausted`. Existing
+stricter limits still apply. The first settlement to reach a budget persists a
+bounded baseline from the provable predecessor chain (at most 64 hops), including
+historical successors with an explicit matching root. A missing proof stops the
+walk and records a reason with the partial baseline. Migration does not scan
+historical messages. Legacy directives without a root use the directive's source
+message as the inherited budget key, without rewriting historical messages.
+Holon must also prevent fallback loops where each new turn retries the
 same failed primary model instead of promoting the next candidate.
+
+#### Shared availability and request admission
+
+Availability facts are shared within one runtime database, not by WorkItem
+focus. Quota uses the existing account identity; transport has separate records
+and cannot masquerade as an exhausted account. Connection scopes come from
+configured endpoint/transport/proxy identity, while ambiguous or request/read
+timeouts use the narrower route/model scope. Neither implies a host-wide breaker.
+
+API-key transports without an account identity use a coarse hash of provider,
+configured endpoint URL and resolved credential. Models sharing that credential
+share admission, but another credential or endpoint does not inherit its quota
+facts. This is not proof of account-wide equality; Codex keeps its existing
+account identity. Raw credentials never enter incident or episode records.
+
+When no quota identity exists (including legal `auth:none` routes), a 429
+belongs to a separate route-throttle scope hashed from the configured provider,
+endpoint, transport, proxy path and model route. It is neither an invented
+account nor a transport outage. Credentialed routes retain their existing quota
+scope instead. This supplemental scope does not change the legacy effective-chain
+fingerprint: upgrading an unfinished root cannot reset its budget, cursor,
+operator grant or deadline. Actual configuration changes retain existing chain
+identity semantics.
+
+HTTP 402 is a typed `payment_required` candidate failure and remains fail-fast:
+it never retries the same HTTP candidate in the current request. Its independent
+scope hashes the configured endpoint/transport/proxy path, model route, and
+existing credential identity. It does not assert an account-wide quota failure
+or make other models, credentials, or plan endpoints unavailable. This supplemental
+scope also stays outside the legacy effective-chain fingerprint.
+Both ordinary and probe leases persist the failure; it is never a
+`non_recovery_response` and cannot resolve an episode or replenish its budget.
+Local backoff uses the hard-quota scale (15 minutes initially, capped at six
+hours, with the existing deterministic jitter), without borrowing quota semantics.
+An absolute server deadline remains a lower bound. Expiry permits a fenced,
+budgeted probe, not an unconditional transition to healthy.
+
+HTTP 401/403 and persistent contract rejections (HTTP 400 and other
+client errors) are likewise typed deterministic failures
+(`auth_failure`, `contract_failure`) and remain fail-fast. An auth failure
+isolates the credential itself: its cooldown scope is the existing quota
+identity when one exists, and otherwise the route-throttle scope; models
+sharing the dead credential share that cooldown, while a different credential
+or endpoint stays available. A contract failure isolates one candidate through
+a supplemental candidate scope, hashed like the payment scope and equally
+outside the legacy effective-chain fingerprint. Neither outcome is a
+`non_recovery_response`: both keep their episode unresolved, record their
+failed scope, and never replenish a budget or reset a cursor. Local backoff
+uses the same hard-quota scale as payment (15 minutes initially, capped at six
+hours). Operator policy probes treat these cooldowns exactly like payment
+cooldowns: the deadline is authoritative and a probe is a fenced, budgeted
+exception, never a bypass. A chain whose every candidate holds a deterministic
+cooldown parks at the earliest cooldown deadline instead of creating empty
+model turns, and lineage fallback accounting includes these failure kinds so
+an exhausted chain terminates explicitly instead of deferring forever.
+
+Adapter-internal correctable dispatches share one exception family: the
+dispatch declares before dispatch which rejection the adapter will correct
+in-turn, and that rejection is settled as a non-candidate-fatal outcome.
+Three forms exist today. A continuation-form dispatch with a prepared
+lossless replay re-sends the same inference on the same candidate, so its
+contract rejection must not cool down or consume it ahead of that replay.
+An auxiliary remote-compaction probe is skipped gracefully when its
+endpoint answers 404/405/410/501 or rejects non-persisted item ids, so its
+rejection must not cool down or consume the candidate ahead of the main
+inference dispatch that follows in the same turn. An authenticated dispatch
+backed by a refreshable OAuth credential profile forces a token refresh and
+re-sends the same inference, so its auth rejection must not cool down or
+consume the candidate ahead of that resend; the forced refresh happens at
+most once per send, keeping the path bounded. Auth failures without a
+refreshable credential stay fenced: re-sending with a static, dead
+credential cannot fix anything.
+
+An unavailable scope moves from cooling to a leased probe, not directly to
+healthy when its deadline passes. One database transaction reserves every
+applicable scope or none; each reservation binds its revision and probe token.
+The final dispatch guard must recheck these fences and atomically charge the
+durable recovery budget. Local preflight failure releases undispatched leases
+without recording a provider failure. Restart cannot renew a lease or budget.
+Only a complete response with current fences clears the scopes it proves;
+late success/failure cannot overwrite a newer incident or success. A healthy
+success is not an incident transition and does not invalidate another healthy
+reservation. A concurrent failure still opens a new fenced incident.
+
+Quota, route-throttle and transport deadlines compose by taking the maximum for a candidate.
+The chain recheck uses the minimum candidate deadline, subject to the episode
+floor. A cooling primary must not prevent selection of a healthy fallback.
+Absolute server `Retry-After` deadlines also apply to 5xx transport failures,
+independently of quota throttle metadata; restart and operator input cannot
+shorten them.
+When no candidate qualifies, admission parks before creating a model turn;
+durable non-model settlement and inbound storage continue normally.
+
+Automatic recovery includes the initial request in a persistent three-dispatch
+budget, with at most one dispatch per failed network, rate-limit, or payment
+candidate scope.
+`rate_limited` records the admitted quota or route-throttle scope and never
+resolves an episode, including when it is the first failure. Subsequent protocol
+or other failures cannot replenish that episode. Operator grants deduplicate
+route-throttle scopes just as they deduplicate quota scopes, without blocking a
+healthy fallback sharing the same connection. Schema migration preserves all
+historical request IDs, outcomes, scopes, epochs, revisions and settlement times.
+Exhaustion with untried candidates is distinct from chain cooling. Expiry
+allows one bounded probe epoch, not a fresh sweep on every wake. Runtime-authenticated
+new operator messages can grant one target-bound, idempotent bounded episode;
+they do not clear shared incidents or override a server not-before.
+Fallback after a provider failure still creates a new turn and preserves all
+existing source, owner, lifecycle, and side-effect gates. A typed candidate
+cooldown before IO is different: the runtime may replan that unsent inference
+within the same turn, without replaying input or completed tools. Each candidate
+is checked at most once in that local replan, using the same recovery root and
+epoch. Each replacement obtains its own scope reservation and final dispatch
+charge; it never borrows the rejected candidate's guard.
+
+This local replan rebuilds the provider, tool surface, native search selection,
+and context policy for the selected route. Continuation projection uses the
+complete canonical tool-call/result history and the replacement's budget.
+Opaque reasoning, provider-owned tool state, or custom tool encodings cannot
+cross this boundary: if the completed rounds cannot be represented portably,
+the runtime stops explicitly rather than dropping blocks or replaying tools.
+Provider window IDs and remote compaction state are never transferred.
+
+Real HTTP attempts before a local cooldown rejection remain part of the same
+logical provider round after reselection. Their timeline and token usage are
+retained in order on final success or failure, without recording the local
+rejection as HTTP. The original requested route and final active/winning route
+remain distinct; typed cancellation still terminates the run rather than
+becoming a provider failure.
+
+The durable budget binds the validated root execution's source, owner, admitted
+fences, and effective-chain fingerprint. Request IDs are consumed atomically
+with the final admission-fence check; a duplicate is a denial, not permission
+to replay an unknown dispatch. Local construction and rejected reservations
+consume no request. A non-network error does not replenish an already active
+recovery sequence. Complete usable responses end that sequence; other failures
+outside a recovery sequence keep their existing policies.
+
+`holon-storage` owns the durable incident rows and probe lease operations.
+The runtime owns transient backoff in memory, shared by agents on the same
+runtime DB handle and keyed by the existing scope and failure generation.
+For `TransientQuota` and `Transport` (including connection failures, timeouts
+and 5xx), a fresh instance does not inherit local pacing. It still observes
+the durable server floor and live lease, and an unresolved incident still
+requires an atomic, revision-fenced probe. A failed probe starts new local
+pacing. Explicit hard quota, payment, credential and contract policies retain
+their durable recovery rules. A 429 alone does not establish hard quota.
+
+The combined `next_retry_at` remains audit and downgrade evidence. Recognizable
+transient copies are not active cooldown diagnostics after restart. Ambiguous
+older rows retain conservative bounded behavior; rollback may restore the old
+wait. Neither restart nor jitter can move a 429 server deadline past fifteen
+minutes from the original failure. Other server hints retain their policy.
+Startup may shorten a copied queue wait only with matching typed provenance,
+scope, incident version, recovery binding, episode revision and exact deadlines.
+Independent epoch and budget floors survive. This is a scheduling recheck,
+not a send, replay grant, lease renewal or budget reset. Preparation stays
+read-only; normal fenced dispatch and replay checks remain mandatory.
+
+The runtime supplies the same serialized quota identity used by existing
+incidents, including its confidence. The recovery budget remains in the
+runtime and composes lease reservation and validation with dispatch charging
+in the same SQLite transaction.
+
+Ordinary reads and replayed ingress do not start another budget epoch or extend
+its floor. A due explicit recheck uses the episode revision CAS, preserving the
+cursor, request history, and side-effect boundary. An operator grant cannot be
+renewed by reopening its root message or advancing an automatic probe epoch.
+Its policy override can skip local cooldown only, never a server not-before or
+an existing probe lease. Budget settlement does not itself clear availability
+incidents or authorize execution; canonical source and owner checks still apply.
+
+An automatic episode's candidate cursor also preserves an unfinished probe
+frontier across epochs and restart. If a later, untried candidate is unavailable,
+selection must not wrap to a failed prefix merely because its probe deadline
+elapsed: repeated prefix failures can otherwise renew the episode floor and
+starve that later candidate under shared cooldowns. A prefix confirmed healthy
+by another request remains usable. Once the forward candidates have been tried,
+the next sweep may wrap normally. This changes no server deadline, probe lease,
+dispatch budget, or canonical execution fence.
+
+An epoch with no dispatched requests is an availability pause, not a failed
+epoch: it neither increments the episode's failure count nor restarts its
+failure floor. Its next recheck follows the earliest future candidate deadline,
+including shared cooldowns and probe leases. An unexplained reservation denial
+or absence of an authoritative deadline is an explicit stop, not an invented
+`Cooling(now)` followed by empty turns. Epochs with actual dispatched requests
+retain their failure floor; repeated parking within an epoch does not restart
+that floor.
+
+Candidate exhaustion is distinct from a missing availability deadline. If all
+effective candidates were attempted and the current epoch contains a settled
+recovery failure with no unresolved requests or successful settlement, expiry of
+the scope cooldowns does not terminate recovery: selection parks using the
+existing failed-epoch floor. Excluded candidates and cumulative request counts
+are not evidence of exhaustion. Zero-send epochs, unknown dispatch outcomes,
+and canonical execution denials cannot use this failed-epoch exit.
+Selection runs after canonical eligibility planning but before the execution
+claim commits, so the settlement check does not require the planned attempt to
+already exist. The atomic before-send gate still validates execution authority.
+
+Runtime model requests carry an explicit dispatch guard through transport
+lowering. Local prompt, payload, header, and HTTP-request construction complete
+before the guard charges IO; SDK retries and redirects cannot silently bypass
+it. Canonical execution fences, admission fences, and budget charging share one
+writer transaction. An unknown HTTP outcome remains charged.
+The guard's rejection is a typed local execution/admission outcome, not a
+provider failure. It bypasses provider retry, fallback classification and
+cross-turn recovery even when an earlier real HTTP failure remains in the
+diagnostic chain. The rejected send consumes no request or candidate cursor;
+earlier requests and unknown outcomes are never refunded or erased.
+Dispatch diagnostics distinguish canonical source, owner, generation, authority
+and recovery-root failures from availability/budget refusals.
+
+Candidate selection only previews availability; it does not reserve a sending
+permit or hold a probe while constructing a request. After HTTP construction,
+the final dispatch guard atomically validates canonical execution, episode,
+duplicate request, budget and failed-scope fences, checks current availability,
+reserves any probe and charges the dispatch in one writer transaction. There
+is no earlier permit to expire and no stale-permit readmission loop.
+
+Only typed `ScopeCooling` permits the runtime-level local replan above. A
+concurrent cooldown or probe holder yields its authoritative absolute deadline,
+without IO, request charge or inferred provider failure. The admitted lease
+belongs to response settlement or Drop; unknown outcomes are never refunded.
+Execution, owner, cancellation, storage, unknown admission, episode and budget
+refusals remain fail closed. Candidate selection distinguishes normal
+unavailability from replan errors: only a normal no-healthy-candidate result may
+enter the same-turn wait below. Replan validation, storage or audit failures
+terminate with their actual source chain, even if the active admission was
+already replaced; they must not fall back to waiting on the old admission.
+The latest typed dispatch denial wins over older diagnostic causes, including
+anyhow typed context; a foreign error's source is considered only when no such
+typed context exists. An older cooldown never overrides a newer safety refusal.
+A candidate cooldown alone does not park the
+entire source; exhausted chain selection persists one absolute parking deadline,
+subject to the recovery episode floor. Diagnostics distinguish an unsent local
+candidate rejection, an actual HTTP attempt, and final chain parking.
+
+First-send `ScopeCooling` may check remaining legal candidates before parking
+because there are no completed turn rounds to transfer. If none qualifies, only
+a replay-safe source may persist parking, at the earliest eligible candidate
+deadline subject to the episode floor. Already completed HTTP or tool work
+cannot become source parking: keep the exact live continuation, or stop
+explicitly when it cannot be recovered safely. No cross-restart continuation
+snapshot or replay permission is added.
+
+Recoverable availability refusals must not enter the non-retryable local-failure
+TaskResult settlement. A committed provider pause retains the original result,
+canonical owner and source for one eventual consumption; a failed pause commit
+cannot announce automatic recovery. Genuine fail-closed outcomes still retain
+the input for diagnosis. Historical paused results are not migrated or rearmed.
+When a zero-send queue pause follows an exact-wait claim, retry must retain the
+valid waiter and WorkItem, not reinterpret the result using its task creator.
+The resolved wait is not reactivated or consumed twice. Cancelled, expired or
+replaced waits and spent-request or side-effect boundaries cannot use this
+path. Existing claim and dispatch fences still apply; cross-restart equality
+of execution-chain identifiers is not an acceptance requirement.
+Manual diagnosis uses `holon debug scheduler-recovery --agent <id> --json`;
+any maintenance apply remains an explicit offline maintenance operation
+(stopped daemon, exclusive maintenance lock, explicit `--apply`, and backup
+policy), not an automatic runtime transition or a caller-gated CLI check.
+
+When a continuation cannot select an independent healthy candidate (including
+provider-native history), typed `ScopeCooling` may instead wait within the
+current execution. This requires a confirmed unsent request, no in-flight or
+unknown outcome, and unchanged canonical authority. Release only undispatched
+claims; retain the immutable round request, native blocks, tool results, model,
+attempt and recovery root. Never replay the source or rerun a tool. A deadline
+is the earliest recheck, not a promise of IO: re-read shared availability and
+pass all original execution, source, owner, cancellation, episode and budget
+guards before sending. Waiting cannot refund prior requests, charge new ones,
+advance candidate cursors, renew epochs or extend an episode's failure floor.
+Extended cooldowns use their authoritative absolute deadline; expired or
+repeated local denials cannot create a busy loop. Explicit stop cancels the wait.
+Operator interjections use an independent input broadcast and return to the
+original round's budgeted input boundary without replaying its tools. A final
+dispatch input-version fence rejects continuations prepared before newer
+operator input, including input arriving during OAuth refresh or compaction.
+The fence does not charge a request or bypass authority and budget checks.
+Charge only time asleep for provider cooldown against one 30-second budget
+per turn, across wakes, extensions, rounds and candidate changes. Recheck
+admission at the boundary. If the remaining wait cannot fit, do not sleep:
+prefer a legal same-turn alternative; otherwise park only a replay-safe
+source. Confirm durable parking and interrupted settlement before advertising
+automatic recovery. The existing queue deadline wakes recovery even across
+restart. Unsafe continuation or failed persistence requires operator attention,
+not automatic re-entry.
+
+For shared rate limiting the server deadline **including** any added jitter
+is bounded by the original failure time plus 15 minutes, including when
+reading old incidents and their dependent parking deadlines. Never anchor this
+to a read or a restart. A probe that replaces or resolves a legacy incident
+must preserve its old-to-bounded deadlines atomically so a later agent can
+repair both padded retry and unpadded operator parking for its chain. Only
+exact copies qualify. Independent local hard quota and non-429 policy are
+unchanged. Expiry permits a leased, budgeted probe, not unconditional IO.
+Only a new failure starts another window. Audit the scope kind, original and
+effective timing and decision, not the credential, headers or response body.
+
+The cooling wrapper admits interjections only after the first round. At
+round one it leaves queued operator input for the next eligible input boundary
+or a later turn; it does not create a second execution or adopt a parked source.
+
+This wait is an active execution substate, not source parking, completion or
+a scheduler wake. Expose its current turn/attempt/model, start time, earliest
+recheck and safe shared-cooldown cause through a queryable snapshot and
+state-change events. Emit entry, deadline/cause changes and exit, not per-second
+heartbeats or model-generated briefs. Refresh/reconnect must recover current
+state; terminal execution and restart must not leave stale waiting projections.
+Distinguish resumption, cancellation and fence rejection. The cause describes
+an earlier shared failure, not a new HTTP failure by this turn; publish only
+captured classification/status/time/Retry-After and local incident correlation,
+never raw errors, requests, response bodies or diagnostic URLs. Missing
+historical details must remain explicitly unavailable.
+
+`Superseded` is a reserved cooldown-wait end outcome, not a currently emitted
+event. Terminal state cleanup must not be interpreted as such an event; the
+current queryable execution snapshot remains authoritative.
+
+Turn-local waiting retains execution memory and ownership. It adds no durable
+exact-round checkpoint or cross-daemon-restart continuation permission: existing
+recovery and side-effect replay fences remain unchanged. Releasing execution
+while preserving an exact native round across restart is a separate contract.
+
+Docker acceptance separates two interjection contracts: `T3772I` interrupts
+an actual turn-local cooldown wait while preserving native tool context and
+single delivery; `R3773I` races fresh input against an independently parked
+recovery source while preserving its owner, absolute deadline, lineage and
+single consumption. The legacy `I3754` post-tool-parking oracle remains a
+distinct historical case, not a synonym for either replacement. Neither new
+case may manufacture parking by reverting the active-wait contract or changing
+canonical availability, ownership or recovery fingerprints.
+
+`R3773I` parks recovery `R` before scheduler claim, so `R` remains `Queued`,
+not `Interrupted`. Its fresh root `F0` is authenticated operator input with
+no causation parent. Both `F0` and `F1` explicitly bind an independent real
+WorkItem `W`, created through the authenticated control API while the source
+HTTP request is held, then set to `needs_input` to prevent autonomous dispatch.
+The fresh turn belongs to `W`; the original source and recovery keep their
+original owner. This preserves the existing rule that a later successful turn
+with the same owner supersedes older queued recovery, rather than weakening
+that rule to satisfy the fixture.
+Only after the stub holds `F0`'s real HTTP response may
+`F1` interject into that fresh turn. Fresh execution consumes exactly
+`{F0, F1}`; recovery consumes exactly `{R, S}`, where `S` is its original
+source. Neither interjection provenance nor authority may be upgraded.
+The runner derives a usable fresh-provider window from actual incidents
+and the original parking deadline `D`, failing closed if there is too
+little time. Fresh completion must precede `D`, recovery dispatch must not
+precede `D`, and the parked owner, fingerprint and deadline must not change.
+This does not cover the separate admission-after-grant `Interrupted` race.
+
+An operator interjection never adopts a source that canonical state marks
+`Interrupted`. Such a source stays in the live queue for its own recovery
+replay; the interjection drain skips it and still admits later queued inputs, so
+a parked source cannot starve fresh operator input. Any other divergent or
+unknown canonical status remains a fail-closed conflict rather than an
+idempotent reconciliation.
+
+An unrecoverable guard/canonical contradiction while the attempt still owns
+its lane settles a WorkItem to `NeedsRepair`, not `Interrupted`/`Runnable`.
+Lifecycle and conversation attempts pause. Availability refusals can retain the
+original source for its existing provider deadline, then replay the interrupted
+canonical lineage without replacing its root or budget. A dispatch rejection
+is only a pending disposition, not confirmation that recovery has committed.
+For a replay-safe pause, the existing queue terminal transaction validates the
+original parking and open attempt, commits interruption, retains the source and
+pending projection, and publishes `provider_dispatch_paused` with a nonterminal
+acknowledgement. It does not create a failure Brief, `runtime_error`, or current
+runtime-failure summary. The audit event retains the dispatch descriptor,
+source/attempt identity and absolute deadline; request-level `retryable` remains
+distinct from runtime resume responsibility.
+The parking deadline still gates admission; restart is not required. Live queue
+restoration is a post-commit projection, also reconciled when success is
+established by readback. It must not overwrite a newer control-plane Stop.
+The synchronous pause commit and its live state/source queue projection share
+one agent lock, so concurrent enqueue cannot observe either a stale pre-commit
+baseline or the retained pending count without the retained source. Release the
+lock before cache updates, event publication, and scheduler notification.
+Each settlement OCC attempt derives the acknowledgement and both
+`provider_dispatch_paused` / `queue_entry_settled` dispositions from the same
+agent-state baseline. A committed Stop selects `suspended_by_control`: the input
+and admission deadline remain retained, but explicit Start is required. Otherwise
+the disposition is `waiting`, describing retry eligibility rather than
+unconditional execution; source, owner, wait and budget fences still apply.
+Readback verifies the acknowledgement chosen by the final attempt, not an
+earlier waiting proposal. A subsequent Stop does not rewrite historical evidence.
+Missing or changed parking, failed settlement, exhausted budget, unknown IO or
+a crossed tool side-effect boundary cannot promise safe automatic source replay.
+These remain failures or repair blockers; no acknowledgement of automatic
+recovery may escape an uncommitted transaction.
+An aborted fallback settlement or ordinary interruption does not gain this
+automatic reentry. Infrastructure
+errors keep their storage classification and retryability while still bypassing
+provider fallback. Settlement retains the source and unresolved
+task-result responsibility; it cannot replace a newer attempt, clear a business
+blocker, or claim that zero dispatch fulfilled a task result.
+An exact-wait local stop retains either its direct runtime-owned TaskResult
+grant or a synthetic recovery grant. The direct source must be the original
+result; a synthetic source requires its internal-followup marker, exact result
+identity and charged recovery root. Both require the resolved wait and canonical
+owner/turn witness; neither path consumes the result.
+Adapters settle each complete HTTP response before auth refresh, lossless
+replay, or remote compaction can dispatch another request. A known ordinary
+protocol/auxiliary result may end a healthy sequence, but never replenishes
+an active recovery episode. Scarce probes skip optional compaction until an
+actual usable model response arrives; an auxiliary failure cannot retroactively
+discard or masquerade as that model response.
+The auxiliary purpose is enforced by final atomic admission, not its read-only
+preview: a concurrent incident or probe holder skips optional compaction with
+no HTTP, probe reservation or request charge. Execution and integrity denials
+still propagate.
+
+Provider queue parking is separate from business waits. The scheduler checks
+canonical eligibility before consulting provider admission, retains the queued
+source when parked, and can continue reducer-only bookkeeping behind it. Its
+deadline participates in the existing run-loop recheck, without consuming a task
+result or moving its owner. A cancelled pre-dispatch build holds no probe;
+an in-flight unknown result retains its lease until controlled expiry.
+When an exact wait resolution advances the WorkItem source revision, the
+scheduler finalizes that transition before creating the provider guard and
+commits the same aligned admission plan. Dispatch still checks the canonical
+fences exactly. A changed wait or owner snapshot requires replanning the whole
+admission plan rather than relaxing fences.
+An unrelated AgentState conflict may refresh that baseline with the same guard.
+
+Local context planning failures are not provider attempt failures. A recovery
+whose pinned minimum cannot fit terminates through the canonical aborted
+queue/turn settlement without dispatching another request or enqueueing another
+fallback. Its typed validation diagnostic preserves the effective budget and
+required minimum; it does not create or clear shared provider incidents. See
+[over-budget failure](./context-candidate-budget-planner.md#8-over-budget-failure).
 
 ### 5.6 Recovery Selection Is Message-Bound
 
@@ -255,6 +706,78 @@ all use the same snapshot. `AgentState.pending_fallback_model` remains readable
 for state-schema compatibility, but it is not a model-routing source and new
 execution paths do not write it.
 
+For configured HTTP routes, canonical provider admission interprets the validated
+directive as a preferred candidate, not permission to bypass availability,
+capability, lease, budget, or owner fences. The target must belong to the
+effective chain, including an agent override and the configured fallback policy.
+Recovery never changes the persisted override or implicitly adds the default
+model to an override's chain. An unavailable target may be replaced by another
+eligible candidate; exhaustion parks before creating a model turn.
+
+The admitted route remains the execution authority and is frozen into the same
+turn-local snapshot used by context, tools, lineage, and the actual HTTP request.
+`recovery_turn_started` records the requested route separately from its effective
+`fallback_model_ref` and `admitted_model_ref`, with a bounded `reselection_reason`
+only when the requested and admitted routes differ. Queueing a directive does
+not promise that its target will still be admissible at dispatch time.
+
+### 5.7 Recovery Task And Owner Are Source-Bound
+
+The directive identifies the direct failed source Turn, not whichever Turn was
+most recent in an owner-filtered history window. Resolve it against durable
+same-agent message, Turn terminal, and predecessor execution records before
+admission. The recovery attempt inherits the predecessor's complete binding,
+including Conversation identity or explicit AgentLifecycle ownership. An
+absent source WorkItem must not fall back to the current focus.
+
+If a resolved exact-wait continuation ends in a provider failure before fulfilling
+its source, terminal settlement retains that wait's canonical `Waiting` reference
+when no newer wait or source revision supersedes it. Recovery must prove the same
+durable resolved wait, trigger, predecessor lineage and generation. An independent
+business blocker remains intact; it cannot consume the failed continuation or
+authorize ordinary blocked, paused or repair-needed work.
+
+An unrelated fresh input must not batch or consume a recovery-paused result,
+even under the same owner. Both candidate selection and transactional snapshot
+admission preserve that boundary. Explicit admission of the result's own source
+or explicit rearm remains distinct; replay of its already charged interrupted
+root does not create another recovery charge.
+
+A scanner-queued recovery message is immutable and may predate the exact wait's
+registration. Its durable join is the same-agent, same-owner task wait naming
+that message as its trigger, whether the wait is `Triggered` or `Resolved`.
+An explicit `wait_id` must agree; a conflicting ref cannot use the trigger join
+as a fallback. Initial admission, failed-continuation recovery, daemon startup
+classification and interrupted claim replay use this same identity. Startup
+validates against its own canonical claim in the same transaction; another
+activation's live claim remains in flight. Replay must still reject cancelled,
+expired or superseded waits, stopped agents, closed owners and stale or consumed
+results; resolving a wait does not remove its expiry fence.
+The same join and replay lineage apply to an agent-lifecycle exact wait without
+a WorkItem; absence of a WorkItem does not revoke the explicit promise or give
+an ordinary unbound followup re-entry authority.
+Repeated daemon startup validates these runtime-owned successors through the
+exact source-to-wait join and canonical lineage, not an agent-message delivery
+that their source never created. Ordinary lifecycle delivery fences still apply.
+
+For repeated fallback, follow validated predecessor links to the original task
+input with a bounded, cycle-checked traversal. Intermediate recovery messages
+and unrelated later operator messages cannot replace that input. Preserve its
+original origin and trust: lifecycle or external input does not become operator
+input merely because the runtime is recovering it.
+
+The original task body and source relation are pinned context truth independent
+of the recent-history window, WorkItemScoped reprojection, and compact anchors.
+Hydrate the direct source Turn through the existing history path; its tool
+evidence remains subject to ordinary context budgeting. This does not merge all
+other-owner history or create a second recovery-history store.
+
+Missing or conflicting source facts, terminal/binding mismatches, and invalid
+lineage fail closed with a visible reason and source references. If the pinned
+minimum cannot fit, use the existing explicit context-budget failure path;
+never call a provider with a silently truncated or missing recovery task.
+Diagnostic records carry identifiers and reasons, not additional task bodies.
+
 Recovery audit lifecycle is explicit:
 
 - `recovery_enqueued` means the recovery message and queue entry are durable.
@@ -266,6 +789,20 @@ Recovery audit lifecycle is explicit:
 
 An unrelated, failed, empty, or no-op turn does not supersede recovery. A
 recovery that is already dequeued is never cancelled by this reconciliation.
+
+### Result ownership at chain exit
+
+For `deferred_to_fallback` and `provider_failed_needs_recovery`, only a
+committed successor keeps responsibility for the failed consumer's admissions.
+A proposed successor suppressed by the Queue budget is not a handoff. If an
+enqueued successor terminates before handoff, its final non-replayable Queue
+transition follows the recorded successor edges back to the still-bound
+consumers. The producer's parent Turn is not a substitute for this evidence.
+
+Queue checks the final mutation, canonical attempts and attached Turns in
+the same transaction as settlement. It does not reclaim transferred, paused,
+scheduled or replayable admissions. See [Result recovery](task-result-recovery-budget.md#scanner-convergence)
+for the distinction between terminal settlement and an independent recheck.
 
 ## 6. Provider State Rules
 
@@ -373,8 +910,12 @@ queued wake is admitted. The recovery directive must bind to a durable
 same-agent source message, matching provider-failure terminal Turn, and
 terminal execution attempt; the recovery attempt records that predecessor.
 `Paused`, `NeedsRepair`, `Terminal`, and already `InFlight` WorkItems remain
-ineligible. Missing, malformed, or unbound recovery directives fail closed
-rather than falling back to ordinary internal-follow-up scheduling.
+ineligible. Conversation and AgentLifecycle recovery are also typed recovery
+admissions: they inherit their validated predecessor binding and carry no
+WorkItem revision or generation fences. Missing, malformed, or source-conflicting
+directives fail closed rather than falling back to ordinary internal-follow-up
+scheduling. These rules do not broaden ordinary timer, task, or external wake
+authority.
 
 ## 8. Runtime State Model
 

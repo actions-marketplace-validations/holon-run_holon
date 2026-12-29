@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import i18next from "i18next";
 
 import { parseSkillMarkdown } from "./parseSkillMarkdown";
+import { PageHeading } from "../../components/ui/PageHeading";
 import { Button } from "../../components/ui/Button";
 import { Card, CardContent, CardHeader } from "../../components/ui/Card";
 import { EmptyState } from "../../components/ui/EmptyState";
@@ -23,6 +24,7 @@ interface SkillsPageProps {
   onAddSkill: (input: AddSkillInput) => Promise<boolean>;
   onRemoveSkill: (name: string) => Promise<boolean>;
   onOpenSkill: (skillId: string) => void;
+  embedded?: boolean;
 }
 
 type AddSourceType = Extract<AddSkillInput["kind"], "local" | "remote">;
@@ -38,6 +40,7 @@ export function SkillsPage({
   onAddSkill,
   onRemoveSkill,
   onOpenSkill,
+  embedded = false,
 }: SkillsPageProps) {
   const { t } = useTranslation();
   const skills = catalog.catalog;
@@ -81,13 +84,14 @@ export function SkillsPage({
   }
 
   return (
-    <div className="skills-inner scroll-surface">
-      <section className="skills-hero context-card">
-        <div className="skills-hero-copy">
-          <span className="eyebrow">{t("skillsPage.skillLibrary")}</span>
-          <h1>{t("skillsPage.title")}</h1>
-        </div>
-        <div className="skills-actions" aria-label={t("skillsPage.skillLibrary")}>
+    <div
+      className={
+        embedded
+          ? "skills-inner settings-embedded-section"
+          : "skills-inner workspace-page workspace-page-content scroll-surface"
+      }
+    >
+      <PageHeading title={t("skillsPage.title")} actions={<>
           <Button type="button" variant="outline" disabled={loading} onClick={() => void updateSkill()}>
             <RefreshCw size={14} style={{ marginRight: 4 }} />
             {loading ? t("skillsPage.updating") : t("skillsPage.updateAll")}
@@ -95,8 +99,7 @@ export function SkillsPage({
           <Button type="button" variant="outline" disabled={loading} onClick={onRefresh}>
             {loading ? t("common.refreshing") : t("common.refresh")}
           </Button>
-        </div>
-      </section>
+      </>} />
 
       <section className="skills-summary" aria-label={t("skillsPage.librarySummary")}>
         {stats.map((stat) => (
@@ -141,9 +144,11 @@ export function SkillsPage({
               {t("skillsPage.showingSkills", { visible: visibleSkills.length, total: skills.length })}
             </p>
           </div>
-          <StatusBadge className="state-chip" kind="connection" value={catalog.source} />
+          <StatusBadge className="state-chip" kind="connection" value={catalog.source} showLabel />
         </CardHeader>
         <CardContent>
+          <details className="library-install">
+            <summary>{t("skillsPage.installSkill")}</summary>
           <form className="skills-add-form" onSubmit={(event) => void handleAddSkill(event)}>
             <label>
               <span>{t("skillsPage.installSkill")}</span>
@@ -192,6 +197,8 @@ export function SkillsPage({
           <p className="skills-add-help">
             {t("skillsPage.addHelp")}
           </p>
+
+          </details>
 
           <div className="skills-toolbar" role="search">
             <label className="skills-search">
@@ -251,6 +258,11 @@ export function SkillsPage({
   );
 }
 
+function sanitizeSkillDescription(description: string | undefined): string {
+  const trimmed = description?.trim() ?? "";
+  return /^[>|][+-]?$/.test(trimmed) ? "" : trimmed;
+}
+
 function SkillRow({
   skill,
   loading,
@@ -265,14 +277,15 @@ function SkillRow({
   onOpen: (skillId: string) => void;
 }) {
   const { t } = useTranslation();
+  const cleanDescription = sanitizeSkillDescription(skill.description);
   return (
     <li className="skills-row">
       <button type="button" className="skills-row-open" onClick={() => onOpen(skill.skillId)}>
         <div>
           <strong>{skill.name}</strong>
-          <StatusBadge className="state-chip" kind="connection" value={skill.scope} />
+          <StatusBadge className="state-chip" kind="connection" value={skill.scope} showLabel />
         </div>
-        <p>{skill.description || t("skillsPage.noDescription")}</p>
+        <p>{cleanDescription || t("skillsPage.noDescription")}</p>
       </button>
       <div className="skills-row-actions">
         <Button type="button" size="sm" variant="outline" disabled={loading || normalizedSkillScope(skill.scope) !== "user"} onClick={() => onUpdate(skill.name)}>
@@ -312,12 +325,12 @@ export function SkillDetailPage({
         <span className="breadcrumb-sep" aria-hidden="true">/</span>
         <span className="breadcrumb-current">{skill?.name ?? skillId}</span>
       </nav>
-      <div className="skills-inner skill-detail-page scroll-surface">
+      <div className="skills-inner skill-detail-page workspace-page workspace-page-content scroll-surface">
       <section className="skills-hero context-card">
         <div className="skills-hero-copy">
           <span className="eyebrow">{t("skillsPage.skillDetail")}</span>
           <h1>{skill?.name ?? skillId}</h1>
-          {skill?.description ? <p>{skill.description}</p> : null}
+          {sanitizeSkillDescription(skill?.description) ? <p>{sanitizeSkillDescription(skill?.description)}</p> : null}
         </div>
         <div className="skills-actions" aria-label={t("skillsPage.skillDetail")}>
           <Button type="button" variant="outline" disabled={loading} onClick={onRefresh}>

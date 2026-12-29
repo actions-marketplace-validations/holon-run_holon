@@ -1,0 +1,633 @@
+//! Turn execution module: drives the provider conversation loop, context
+//! projection, checkpointing, tool execution, and completion handling.
+//!
+//! Public entrypoints are [`RuntimeHandle::run_agent_loop`] and
+//! [`RuntimeHandle::persist_turn_aborted_record`].
+
+mod completion;
+mod context_management;
+mod execution;
+mod input_budget;
+pub(super) mod inputs;
+mod provider_attempt;
+mod round_admission;
+
+#[cfg(holon_lib_test_shard = "a")]
+#[cfg(test)]
+mod resident_wait_tests;
+#[cfg(holon_lib_test_shard = "a")]
+#[cfg(test)]
+mod tests;
+
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::config::ModelRouteRef;
+use crate::types::{
+    AuditEvent, BriefKind, Citation, MessageEnvelope, TurnNoBriefReason, TurnRecord,
+    TurnTerminalKind, TurnTerminalRecord, TurnTerminalSummary, TurnTriggerSummary,
+};
+
+use super::{message_dispatch::message_text, RuntimeHandle};
+
+use holon_context::turn_local_projection::TurnRoundRecord;
+
+fn turn_optional_id_matches(candidate: Option<&str>, turn_id: &str) -> bool {
+    candidate.is_some_and(|candidate| {
+        let candidate = candidate.trim();
+        !candidate.is_empty() && candidate == turn_id
+    })
+}
+#[cfg(test)]
+pub(super) use holon_context::turn_local_projection::{
+    estimate_tool_specs_tokens, CONTINUATION_BUDGET_SAFETY_MARGIN_TOKENS,
+};
+
+pub(super) fn context_history_preparation(
+    _agent_id: &str,
+    _model: &ModelRouteRef,
+) -> crate::context::ContextHistoryPreparation {
+    let window = context_management::configured_work_item_scoped_window_messages();
+    crate::context::ContextHistoryPreparation {
+        work_item_scoped_window: window.limit,
+        window_source: window.source.as_str(),
+    }
+}
+
+pub(crate) struct AgentLoopOutcome {
+    pub(super) final_text: String,
+    pub(super) final_citations: Vec<Citation>,
+    pub(super) final_text_source_assistant_round_id: Option<String>,
+    pub(super) turn_index: u64,
+    pub(super) terminal: TurnTerminalRecord,
+    pub(super) should_sleep: bool,
+    pub(super) sleep_duration_ms: Option<u64>,
+    pub(super) allow_sleep_runnable_work_override: bool,
+    pub(super) terminal_kind: TurnTerminalKind,
+    pub(super) provider_recovery_message: Option<MessageEnvelope>,
+    pub(super) prepared_work_item_completion:
+        Option<Box<crate::runtime::PreparedWorkItemCompletion>>,
+    pub(super) prepared_wait_for: Option<Box<crate::runtime::PreparedWaitForSettlement>>,
+    pub(super) terminal_tool_executions: Vec<crate::types::ToolExecutionRecord>,
+}
+
+#[derive(Debug)]
+pub(crate) struct TurnTerminalTransition {
+    pub(super) terminal: TurnTerminalRecord,
+    pub(super) turn_record: inputs::BuiltTurnRecord,
+    pub(super) provider_recovery_message: Option<MessageEnvelope>,
+    pub(super) prepared_work_item_completion:
+        Option<Box<crate::runtime::PreparedWorkItemCompletion>>,
+    pub(super) prepared_wait_for: Option<Box<crate::runtime::PreparedWaitForSettlement>>,
+    pub(super) terminal_tool_executions: Vec<crate::types::ToolExecutionRecord>,
+}
+
+impl TurnTerminalTransition {
+    pub(super) fn try_clone(&self) -> Result<Self> {
+        Ok(Self {
+            terminal: self.terminal.clone(),
+            turn_record: self.turn_record.try_clone()?,
+            provider_recovery_message: self.provider_recovery_message.clone(),
+            prepared_work_item_completion: self.prepared_work_item_completion.clone(),
+            prepared_wait_for: self.prepared_wait_for.clone(),
+            terminal_tool_executions: self.terminal_tool_executions.clone(),
+        })
+    }
+
+    pub(super) fn normalize_brief_settlement(&mut self) -> Result<()> {
+        if !self.turn_record.produced_brief_ids.is_empty() {
+            self.terminal.no_brief_reason = None;
+        }
+        self.turn_record.set_terminal(&self.terminal)
+    }
+}
+
+pub(crate) struct LoopControlOptions {
+    pub(super) max_tool_rounds: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(super) struct ProviderRecoveryDirective {
+    pub(super) fallback_model_ref: ModelRouteRef,
+    #[serde(default)]
+    pub(super) fallback_attempt: usize,
+    #[serde(default)]
+    pub(super) root_message_id: String,
+    pub(super) source_turn_id: String,
+    pub(super) source_message_id: String,
+    pub(super) source_terminal_kind: TurnTerminalKind,
+    pub(super) source_round: usize,
+}
+
+impl ProviderRecoveryDirective {
+    pub(in crate::runtime) fn budget_root(&self) -> Option<&str> {
+        [&self.root_message_id, &self.source_message_id]
+            .into_iter()
+            .find(|id| !id.is_empty())
+            .map(String::as_str)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct TurnModelSelection {
+    pub(super) recovery: Option<ProviderRecoveryDirective>,
+    pub(super) admitted_model: Option<ModelRouteRef>,
+}
+
+impl TurnModelSelection {
+    pub(super) fn fallback_model(&self) -> Option<&ModelRouteRef> {
+        self.admitted_model.as_ref().or_else(|| {
+            self.recovery
+                .as_ref()
+                .map(|directive| &directive.fallback_model_ref)
+        })
+    }
+}
+
+const MAX_OUTPUT_RECOVERY_ATTEMPTS: usize = 2;
+const ROUND_TEXT_PREVIEW_LIMIT: usize = 600;
+const OPERATOR_INTERJECTION_HEADER: &str =
+    "[Operator message received while this turn was in progress]";
+pub(super) use holon_context::checkpoint_prompts::truncate_preview;
+
+fn render_metadata_value<T: Serialize>(value: &T) -> String {
+    match serde_json::to_value(value) {
+        Ok(Value::String(label)) => label,
+        Ok(Value::Null) => "none".into(),
+        Ok(value) => value.to_string(),
+        Err(_) => "unavailable".into(),
+    }
+}
+
+fn render_operator_interjection_text(message: &MessageEnvelope) -> String {
+    format!(
+        "{OPERATOR_INTERJECTION_HEADER}\nmessage_id={}\norigin={}\nauthority_class={}\ndelivery_surface={}\nadmission_context={}\n\n{}",
+        message.id,
+        render_metadata_value(&message.origin),
+        render_metadata_value(&message.authority_class),
+        render_metadata_value(&message.delivery_surface),
+        render_metadata_value(&message.admission_context),
+        message_text(&message.body).trim(),
+    )
+}
+
+impl RuntimeHandle {
+    /// Construct the exact Turn candidate before entering the compound writer.
+    /// Replay terminal evidence is frozen by the caller from its prepared view.
+    pub(super) fn build_started_turn_record(
+        state: &crate::types::AgentState,
+        message: Option<&MessageEnvelope>,
+        prior_replay_terminal: Option<TurnTerminalSummary>,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<TurnRecord> {
+        let turn_id = state
+            .current_turn_id
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("started turn has no identity"))?;
+        let binding = state.current_execution_binding.as_ref();
+        let mut record = TurnRecord::new(&state.id, turn_id, state.turn_index);
+        record.created_at = at;
+        record.run_id = state.current_run_id.clone();
+        record.current_work_item_id = binding
+            .map(|binding| binding.work_item_id.clone())
+            .unwrap_or_else(|| {
+                state
+                    .current_turn_work_item_id
+                    .clone()
+                    .or_else(|| state.current_work_item_id.clone())
+            });
+        record.owner = Some(
+            binding
+                .and_then(|binding| binding.owner.clone())
+                .or_else(|| {
+                    record.current_work_item_id.as_ref().map(|work_item_id| {
+                        crate::types::TurnOwner::WorkItem {
+                            work_item_id: work_item_id.clone(),
+                        }
+                    })
+                })
+                .unwrap_or_else(|| crate::types::TurnOwner::AgentLifecycle {
+                    agent_id: state.id.clone(),
+                }),
+        );
+        record.attribution = record.effective_attribution();
+        if let Some(message) = message {
+            record.trigger = Some(TurnTriggerSummary::from_message(message));
+            record.input_message_ids = vec![message.id.clone()];
+            if let Some(source_turn_id) = message
+                .source_refs
+                .get("replay_source_turn_id")
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty() && *id != turn_id)
+            {
+                record.replay = Some(crate::types::TurnReplayProvenance {
+                    source_message_id: message.id.clone(),
+                    source_turn_id: source_turn_id.to_owned(),
+                    reason: "interrupted_queue_claim_reentry".into(),
+                    prior_terminal: prior_replay_terminal,
+                });
+            }
+        }
+        Ok(record)
+    }
+
+    pub(super) async fn begin_reducer_only_turn(
+        &self,
+        message: &MessageEnvelope,
+        dispatch_prior_closure: Option<&crate::types::ClosureDecision>,
+    ) -> Result<(String, u64)> {
+        let (operator_binding_id, operator_reply_route_id) =
+            Self::operator_transport_from_message(message);
+        if let Some(prior_closure) = dispatch_prior_closure {
+            self.begin_dispatch_turn(
+                message,
+                operator_binding_id.as_deref(),
+                operator_reply_route_id.as_deref(),
+                None,
+                prior_closure,
+            )
+            .await
+        } else {
+            self.begin_interactive_turn_with_provenance(
+                Some(message),
+                operator_binding_id.as_deref(),
+                operator_reply_route_id.as_deref(),
+                None,
+            )
+            .await
+        }
+    }
+
+    pub(super) async fn build_reducer_only_terminal_transition(
+        &self,
+        reason: impl Into<String>,
+        produced_brief: bool,
+    ) -> Result<TurnTerminalTransition> {
+        self.build_reducer_only_terminal_for_dispatch(reason, produced_brief, None)
+            .await
+    }
+
+    pub(super) async fn build_reducer_only_terminal_for_dispatch(
+        &self,
+        reason: impl Into<String>,
+        produced_brief: bool,
+        dispatch: Option<&(String, u64)>,
+    ) -> Result<TurnTerminalTransition> {
+        let reason = reason.into();
+        let no_brief_reason = reason
+            .strip_prefix("reducer_only/")
+            .unwrap_or(&reason)
+            .to_string();
+        let terminal = {
+            let guard = self.inner.agent.lock().await;
+            let (turn_id, turn_index) = dispatch.cloned().unwrap_or_else(|| {
+                (
+                    guard
+                        .state
+                        .current_turn_id
+                        .clone()
+                        .filter(|turn_id| !turn_id.trim().is_empty())
+                        .unwrap_or_else(crate::ids::turn_id),
+                    guard.state.turn_index,
+                )
+            });
+            TurnTerminalRecord {
+                turn_id,
+                turn_index,
+                kind: TurnTerminalKind::Completed,
+                reason: Some(reason.clone()),
+                last_assistant_message: None,
+                no_brief_reason: (!produced_brief).then_some(TurnNoBriefReason::ReducerOnly {
+                    reason: no_brief_reason,
+                }),
+                checkpoint: None,
+                completed_at: self.now(),
+                duration_ms: 0,
+            }
+        };
+        Ok(TurnTerminalTransition {
+            turn_record: self.build_turn_record(&terminal).await?,
+            terminal,
+            prepared_work_item_completion: None,
+            prepared_wait_for: None,
+            provider_recovery_message: None,
+            terminal_tool_executions: Vec::new(),
+        })
+    }
+
+    pub(super) async fn build_turn_record(
+        &self,
+        terminal: &TurnTerminalRecord,
+    ) -> Result<inputs::BuiltTurnRecord> {
+        let turn_id = terminal.turn_id.trim();
+        if turn_id.is_empty() {
+            return Err(anyhow::anyhow!(
+                "cannot build turn record for terminal without turn_id"
+            ));
+        }
+        let read =
+            crate::runtime_db::retry_reader_checkout(|| self.prepare_turn_record_read(turn_id))
+                .await?;
+        Self::build_turn_record_from_inputs(read, terminal)
+    }
+
+    fn build_turn_record_from_inputs(
+        read: inputs::TurnRecordInputs,
+        terminal: &TurnTerminalRecord,
+    ) -> Result<inputs::BuiltTurnRecord> {
+        let turn_id = terminal.turn_id.trim();
+        // StartedTurn's named owner preparation guarantees the complete
+        // all-status Wait relation. This assembler never hydrates a miss.
+        let (
+            agent_id,
+            run_id,
+            current_work_item_id,
+            owner,
+            source_message_id,
+            waiting_condition_ids,
+        ) = {
+            let state = read.work.state.as_ref();
+            let current_work_item_id = state
+                .current_execution_binding
+                .as_ref()
+                .map(|binding| binding.work_item_id.clone())
+                .unwrap_or_else(|| {
+                    state
+                        .current_turn_work_item_id
+                        .clone()
+                        .or_else(|| state.current_work_item_id.clone())
+                });
+            let owner = state
+                .current_execution_binding
+                .as_ref()
+                .and_then(|binding| binding.owner.clone())
+                .or_else(|| {
+                    current_work_item_id.as_ref().map(|work_item_id| {
+                        crate::types::TurnOwner::WorkItem {
+                            work_item_id: work_item_id.clone(),
+                        }
+                    })
+                })
+                .unwrap_or_else(|| crate::types::TurnOwner::AgentLifecycle {
+                    agent_id: state.id.clone(),
+                });
+            let source_message_id = state
+                .current_execution_binding
+                .as_ref()
+                .map(|binding| binding.source_message_id.clone());
+            let waiting_condition_ids = read
+                .work
+                .work
+                .waits_for_turn(turn_id)?
+                .into_iter()
+                .map(|condition| condition.id.clone())
+                .collect::<Vec<_>>();
+            (
+                state.id.clone(),
+                state.current_run_id.clone(),
+                current_work_item_id,
+                owner,
+                source_message_id,
+                waiting_condition_ids,
+            )
+        };
+        let input_messages = read.messages()?;
+        let briefs = read.briefs()?;
+        let tools = read.tools()?;
+
+        let existing = read.turn(turn_id)?;
+        let mut record = if let Some(existing) = existing {
+            // Admission identity remains fixed even when execution changes focus.
+            existing.clone()
+        } else {
+            let mut record = TurnRecord::new(agent_id, turn_id, terminal.turn_index);
+            record.run_id = run_id;
+            record.current_work_item_id = current_work_item_id;
+            record.owner = Some(owner);
+            record.trigger = input_messages
+                .first()
+                .map(|message| TurnTriggerSummary::from_message(message));
+            record
+        };
+        // Interjections are attached at admission without rewriting immutable messages.
+        // Preserve those durable identities when assembling the terminal record.
+        for message in &input_messages {
+            if !record.input_message_ids.contains(&message.id) {
+                record.input_message_ids.push(message.id.clone());
+            }
+        }
+        record.tool_execution_ids = tools
+            .iter()
+            .filter(|tool| {
+                tool.status != crate::types::ToolExecutionStatus::Pending
+                    && turn_optional_id_matches(tool.turn_id.as_deref(), turn_id)
+            })
+            .map(|tool| tool.id.clone())
+            .collect();
+        record.produced_brief_ids = briefs
+            .iter()
+            .filter(|brief| turn_optional_id_matches(brief.turn_id.as_deref(), turn_id))
+            .map(|brief| brief.id.clone())
+            .collect();
+        record.completed_work_item_ids = briefs
+            .iter()
+            .filter(|brief| {
+                brief.kind == BriefKind::Result
+                    && turn_optional_id_matches(brief.turn_id.as_deref(), turn_id)
+            })
+            .filter_map(|brief| brief.work_item_id.as_ref())
+            .cloned()
+            .collect();
+        record.completed_work_item_ids.sort_unstable();
+        record.completed_work_item_ids.dedup();
+        record.waiting_condition_ids = waiting_condition_ids;
+        record.terminal = Some(TurnTerminalSummary::from_terminal(terminal));
+        // A started Turn already froze replay identity at admission.
+        // A later Message hint cannot amend that immutable decision.
+        if existing.is_none() && record.replay.is_none() {
+            let replay_source = source_message_id
+                .as_deref()
+                .and_then(|source_message_id| {
+                    input_messages
+                        .iter()
+                        .find(|message| message.id == source_message_id)
+                })
+                .and_then(|message| {
+                    let source_turn_id = message.turn_id.as_deref()?.trim();
+                    (!source_turn_id.is_empty() && source_turn_id != turn_id)
+                        .then_some((*message, source_turn_id))
+                });
+            if let Some((message, source_turn_id)) = replay_source {
+                let prior_terminal = read
+                    .turn(source_turn_id)?
+                    .and_then(|turn| turn.terminal.as_ref());
+                record.replay = Some(crate::types::TurnReplayProvenance {
+                    source_message_id: message.id.clone(),
+                    source_turn_id: source_turn_id.to_string(),
+                    reason: "interrupted_queue_claim_reentry".into(),
+                    prior_terminal: prior_terminal.cloned(),
+                });
+            }
+        }
+
+        read.own(record)
+    }
+
+    #[cfg(test)]
+    pub(super) async fn persist_turn_record(&self, terminal: &TurnTerminalRecord) -> Result<()> {
+        let record = self.build_turn_record(terminal).await?;
+        self.persist_built_turn_record(&record)
+    }
+
+    pub(super) async fn persist_terminal_transition(
+        &self,
+        transition: &TurnTerminalTransition,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            transition.prepared_work_item_completion.is_none(),
+            "prepared WorkItem completion requires the canonical queue terminal settlement"
+        );
+        anyhow::ensure!(
+            transition.prepared_wait_for.is_none(),
+            "prepared WaitFor settlement requires the canonical queue terminal settlement"
+        );
+        self.commit_terminal_transition(transition, Vec::new())
+            .await
+            .map(|_| ())
+    }
+
+    #[cfg(test)]
+    pub(super) fn persist_built_turn_record(&self, record: &TurnRecord) -> Result<()> {
+        self.inner.storage.append_turn(&record)?;
+        self.inner
+            .storage
+            .append_event(&Self::turn_record_audit_event(record))?;
+        Ok(())
+    }
+
+    pub(super) fn turn_record_audit_event(record: &TurnRecord) -> AuditEvent {
+        AuditEvent::legacy(
+            "turn_record",
+            serde_json::json!({
+                "turn_id": record.turn_id,
+                "turn_index": record.turn_index,
+                "agent_id": record.agent_id,
+                "run_id": record.run_id,
+                "current_work_item_id": record.current_work_item_id,
+                "tool_execution_ids": record.tool_execution_ids,
+                "produced_brief_ids": record.produced_brief_ids,
+                "completed_work_item_ids": record.completed_work_item_ids,
+                "waiting_condition_ids": record.waiting_condition_ids,
+                "terminal": record.terminal,
+                "replay": record.replay,
+                "created_at": record.created_at,
+            }),
+        )
+    }
+
+    #[inline(never)]
+    pub(super) fn persist_turn_aborted_record<'a>(
+        &'a self,
+        run_id: &'a str,
+        reason: &'a str,
+        last_assistant_message: Option<String>,
+        duration_ms: u64,
+        persist: bool,
+    ) -> std::pin::Pin<Box<impl std::future::Future<Output = Result<TurnTerminalRecord>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let record = self
+                .build_turn_aborted_record(reason, last_assistant_message, duration_ms)
+                .await;
+            if persist {
+                let transition = TurnTerminalTransition {
+                    turn_record: self.build_turn_record(&record).await?,
+                    terminal: record.clone(),
+                    prepared_work_item_completion: None,
+                    prepared_wait_for: None,
+                    provider_recovery_message: None,
+                    terminal_tool_executions: Vec::new(),
+                };
+                self.commit_terminal_transition(
+                    &transition,
+                    vec![AuditEvent::legacy(
+                        "turn_terminal_aborted",
+                        serde_json::json!({
+                            "run_id": run_id,
+                            "reason": reason,
+                            "turn_id": record.turn_id.clone(),
+                            "turn_index": record.turn_index,
+                            "kind": record.kind,
+                            "completed_at": record.completed_at,
+                            "duration_ms": record.duration_ms,
+                        }),
+                    )],
+                )
+                .await?;
+            }
+            Ok(record)
+        })
+    }
+
+    pub(super) async fn build_turn_aborted_record(
+        &self,
+        reason: &str,
+        last_assistant_message: Option<String>,
+        duration_ms: u64,
+    ) -> TurnTerminalRecord {
+        self.build_turn_terminal_record(
+            TurnTerminalKind::Aborted,
+            TurnNoBriefReason::Aborted,
+            reason,
+            last_assistant_message,
+            duration_ms,
+        )
+        .await
+    }
+
+    pub(super) async fn build_turn_interrupted_record(
+        &self,
+        reason: &str,
+        last_assistant_message: Option<String>,
+        duration_ms: u64,
+    ) -> TurnTerminalRecord {
+        self.build_turn_terminal_record(
+            TurnTerminalKind::Interrupted,
+            TurnNoBriefReason::Interrupted,
+            reason,
+            last_assistant_message,
+            duration_ms,
+        )
+        .await
+    }
+
+    async fn build_turn_terminal_record(
+        &self,
+        kind: TurnTerminalKind,
+        no_brief_reason: TurnNoBriefReason,
+        reason: &str,
+        last_assistant_message: Option<String>,
+        duration_ms: u64,
+    ) -> TurnTerminalRecord {
+        let guard = self.inner.agent.lock().await;
+        let turn_id = guard
+            .state
+            .current_turn_id
+            .clone()
+            .filter(|turn_id| !turn_id.trim().is_empty())
+            .unwrap_or_else(crate::ids::turn_id);
+        TurnTerminalRecord {
+            turn_id,
+            turn_index: guard.state.turn_index,
+            kind,
+            reason: Some(reason.to_string()),
+            last_assistant_message,
+            no_brief_reason: Some(no_brief_reason),
+            checkpoint: None,
+            completed_at: self.now(),
+            duration_ms,
+        }
+    }
+}

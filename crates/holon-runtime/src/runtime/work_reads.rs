@@ -1,0 +1,333 @@
+//! Selected Work reads. Preparation and canonical writes stay at named owners.
+use std::sync::Arc;
+
+use anyhow::{ensure, Result};
+use chrono::{DateTime, Utc};
+
+use super::{
+    resident_work::{
+        CanonicalWorkRecord, CapturedWork, WorkCaptureRequest, WorkFamily, WorkKey, WorkReadError,
+    },
+    state_mutation::RuntimeMutation,
+    RuntimeHandle,
+};
+use crate::types::{
+    AgentState, WaitConditionRecord, WaitConditionStatus, WorkItemRecord, WorkItemState,
+};
+
+/// Durable Work history.
+pub struct OwnedWorkItemsRead {
+    records: Vec<WorkItemRecord>,
+}
+
+impl std::fmt::Debug for OwnedWorkItemsRead {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.records, formatter)
+    }
+}
+
+impl std::ops::Deref for OwnedWorkItemsRead {
+    type Target = [WorkItemRecord];
+
+    fn deref(&self) -> &Self::Target {
+        &self.records
+    }
+}
+
+impl serde::Serialize for OwnedWorkItemsRead {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serde::Serialize::serialize(&self.records, serializer)
+    }
+}
+
+impl RuntimeHandle {
+    pub(super) fn read_work_items_with_material(
+        &self,
+        read: impl FnOnce() -> Result<Vec<WorkItemRecord>>,
+    ) -> Result<OwnedWorkItemsRead> {
+        Ok(OwnedWorkItemsRead { records: read()? })
+    }
+}
+
+/// Recheck readers require the complete live set, not optional history bodies.
+pub(super) fn live_work_request() -> WorkCaptureRequest {
+    let mut request = WorkCaptureRequest::current();
+    request.nonopen_limit = 0;
+    request
+}
+
+/// The same published root's State and selected records, never a RuntimeAgent
+/// guard, storage handle or complete resident map. Deliberately not Clone.
+pub(crate) struct WorkReadSnapshot {
+    pub state: Arc<AgentState>,
+    pub work: CapturedWork,
+}
+impl RuntimeMutation {
+    pub(super) fn capture_work_read(
+        &self,
+        request: &WorkCaptureRequest,
+    ) -> Result<WorkReadSnapshot> {
+        let (_, state, work) = self.capture_work_with_state(request)?;
+        ensure!(
+            state.id == work.scope.agent_id,
+            "Work read State scope differs"
+        );
+        Ok(WorkReadSnapshot { state, work })
+    }
+}
+impl RuntimeHandle {
+    /// Ordinary readers never prepare a missing key or expand a window here.
+    /// Planning callers already holding the owner use capture_work_read instead.
+    pub(crate) async fn capture_work_read(
+        &self,
+        request: &WorkCaptureRequest,
+    ) -> Result<WorkReadSnapshot> {
+        let mutation = self.begin_mutation().await?;
+        mutation.capture_work_read(request)
+    }
+}
+impl CapturedWork {
+    pub(crate) fn work_item(&self, id: &str) -> Result<Option<&WorkItemRecord>> {
+        self.lookup_parts(WorkFamily::Work, id)?
+            .map(|record| match &record.record {
+                CanonicalWorkRecord::Work(work) => Ok(work),
+                _ => anyhow::bail!("captured Work key has a different family"),
+            })
+            .transpose()
+    }
+    pub(crate) fn wait_condition(&self, id: &str) -> Result<Option<&WaitConditionRecord>> {
+        self.lookup_parts(WorkFamily::Wait, id)?
+            .map(|record| match &record.record {
+                CanonicalWorkRecord::Wait(wait) => Ok(wait),
+                _ => anyhow::bail!("captured Wait key has a different family"),
+            })
+            .transpose()
+    }
+    pub(crate) fn live_work_items(&self) -> Result<Vec<&WorkItemRecord>> {
+        ensure_live(self)?;
+        self.live_work_ids
+            .iter()
+            .map(|id| {
+                let work = self.work_item(id)?.ok_or_else(|| {
+                    WorkReadError::NeedsPreparation(WorkKey::new(WorkFamily::Work, id))
+                })?;
+                ensure!(
+                    matches!(work.state, WorkItemState::Open | WorkItemState::Completing),
+                    "captured live Work has a non-live state"
+                );
+                Ok(work)
+            })
+            .collect()
+    }
+    /// Original raw-unresolved predicate/order, including Triggered. This is
+    /// not the Open-owner Active-only context work-queue filter.
+    pub(crate) fn unresolved_wait_conditions(&self) -> Result<Vec<&WaitConditionRecord>> {
+        ensure_live(self)?;
+        let mut waits = self
+            .unresolved_wait_ids
+            .iter()
+            .map(|id| {
+                let wait = self.wait_condition(id)?.ok_or_else(|| {
+                    WorkReadError::NeedsPreparation(WorkKey::new(WorkFamily::Wait, id))
+                })?;
+                ensure!(
+                    matches!(
+                        wait.status,
+                        WaitConditionStatus::Active | WaitConditionStatus::Triggered
+                    ),
+                    "captured unresolved Wait has a terminal state"
+                );
+                Ok(wait)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        // Selected IDs are unique; the final ID key makes this a total order.
+        waits.sort_unstable_by(|a, b| {
+            (
+                std::cmp::Reverse(a.updated_at),
+                std::cmp::Reverse(a.created_at),
+                &a.id,
+            )
+                .cmp(&(
+                    std::cmp::Reverse(b.updated_at),
+                    std::cmp::Reverse(b.created_at),
+                    &b.id,
+                ))
+        });
+        Ok(waits)
+    }
+    /// Original Active-only/Open-owner context predicate and canonical order.
+    /// A missing preparation is never interpreted as an absent owner.
+    /// Preserve the original unique Active Timer wait / Open owner predicate.
+    pub(in crate::runtime) fn timer_wait_work_item_id(
+        &self,
+        timer_id: &str,
+    ) -> Result<Option<&str>> {
+        ensure_live(self)?;
+        let mut selected = None;
+        let mut count = 0usize;
+        for id in &self.unresolved_wait_ids {
+            let wait = self
+                .records
+                .iter()
+                .find_map(|record| match &record.record {
+                    CanonicalWorkRecord::Wait(wait) if &wait.id == id => Some(wait),
+                    _ => None,
+                })
+                .ok_or_else(|| {
+                    anyhow::anyhow!("complete Work Timer route lacks selected Wait body")
+                })?;
+            if wait.status != WaitConditionStatus::Active
+                || wait.kind != crate::types::WaitConditionKind::Timer
+                || wait.subject_ref.as_deref() != Some(timer_id)
+            {
+                continue;
+            }
+            if let Some(owner) = wait.work_item_id.as_deref() {
+                let is_open = self.records.iter().any(|record| {
+                    matches!(&record.record, CanonicalWorkRecord::Work(work)
+                        if work.id == owner && work.state == WorkItemState::Open)
+                });
+                if !is_open {
+                    continue;
+                }
+            }
+            count += 1;
+            selected = wait.work_item_id.as_deref();
+        }
+        Ok((count == 1).then_some(selected).flatten())
+    }
+
+    pub(crate) fn context_active_wait_conditions(&self) -> Result<Vec<&WaitConditionRecord>> {
+        self.context_active_wait_conditions_from_unresolved(self.unresolved_wait_conditions()?)
+    }
+
+    fn context_active_wait_conditions_from_unresolved<'a>(
+        &'a self,
+        mut selected: Vec<&'a WaitConditionRecord>,
+    ) -> Result<Vec<&'a WaitConditionRecord>> {
+        let mut kept = 0;
+        for index in 0..selected.len() {
+            let wait = selected[index];
+            if wait.status != WaitConditionStatus::Active {
+                continue;
+            }
+            let live_owner = match wait.work_item_id.as_deref() {
+                Some(id) => self
+                    .work_item(id)?
+                    .is_some_and(|work| work.state == WorkItemState::Open),
+                None => true,
+            };
+            if live_owner {
+                selected[kept] = wait;
+                kept += 1;
+            }
+        }
+        selected.truncate(kept);
+        Ok(selected)
+    }
+    /// Only active WaitConditions own fallback deadlines.
+    pub(crate) fn next_wait_recheck_at(&self) -> Result<Option<DateTime<Utc>>> {
+        Ok(self
+            .unresolved_wait_conditions()?
+            .into_iter()
+            .filter(|wait| wait.status == WaitConditionStatus::Active)
+            .filter_map(WaitConditionRecord::recheck_at)
+            .min())
+    }
+    pub(crate) fn due_wait_recheck(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Option<&WaitConditionRecord>> {
+        Ok(self
+            .unresolved_wait_conditions()?
+            .into_iter()
+            .filter(|wait| {
+                wait.status == WaitConditionStatus::Active
+                    && wait.recheck_at().is_some_and(|at| at <= now)
+            })
+            .min_by_key(|wait| wait.recheck_at()))
+    }
+}
+fn ensure_live(work: &CapturedWork) -> Result<()> {
+    if !work.live_complete {
+        return Err(WorkReadError::IncompleteLive.into());
+    }
+    Ok(())
+}
+
+#[cfg(holon_lib_test_shard = "a")]
+#[cfg(test)]
+#[path = "work_reads_tests.rs"]
+mod tests;
+
+/// The ordinary list query uses the original full-live/128-history policy.
+/// Trigger facts remain an explicit D6 adapter observed under this same owner.
+pub(crate) struct WorkQuerySnapshot {
+    pub state: Arc<AgentState>,
+    pub items: Vec<crate::work_item_scheduling::WorkItemSchedulingProjection>,
+}
+impl WorkReadSnapshot {
+    fn into_query_snapshot(
+        self,
+        items: Vec<crate::work_item_scheduling::WorkItemSchedulingProjection>,
+    ) -> WorkQuerySnapshot {
+        WorkQuerySnapshot {
+            state: self.state,
+            items,
+        }
+    }
+}
+impl RuntimeHandle {
+    pub(crate) async fn capture_work_query_snapshot(&self) -> Result<WorkQuerySnapshot> {
+        let mut mutation = self.begin_mutation().await?;
+        // Accepted list/result query: metadata can invalidate Scheduling while
+        // retaining Work. Restore its original current proof before capture.
+        if mutation.capture_published_root()?.scheduling.is_none() {
+            mutation.prepare_current_scheduler_query(None).await?;
+        }
+        let request = super::context_capture::context_work_capture_request(&mutation.state);
+        let captured = match mutation.capture_work_read(&request) {
+            Ok(captured) => captured,
+            Err(error) if error.downcast_ref::<WorkReadError>().is_some() => {
+                mutation.prepare_owner_work_request(&request).await?;
+                mutation.capture_work_read(&request)?
+            }
+            Err(error) => return Err(error),
+        };
+        let scheduling_request = super::resident_scheduling::SchedulingCaptureRequest::current();
+        let scheduling = match mutation.capture_scheduling_read(&scheduling_request) {
+            Ok(scheduling) => scheduling,
+            Err(error)
+                if error
+                    .downcast_ref::<super::resident_scheduling::SchedulingReadError>()
+                    .is_some() =>
+            {
+                // A retained publication can be a stale narrow window. Repair
+                // it through the owner's full-window preparation, then read the
+                // same request again; a second miss is a publication conflict.
+                mutation
+                    .prepare_owner_scheduling_only_request(&scheduling_request)
+                    .await?;
+                mutation
+                    .capture_scheduling_read(&scheduling_request)
+                    .map_err(|error| {
+                        super::operator_state::normalize_state_publication_error(
+                            error,
+                            &self.inner.runtime_db,
+                        )
+                    })?
+            }
+            Err(error) => return Err(error),
+        };
+        ensure!(
+            scheduling.state == captured.state
+                && scheduling.scheduling.scope == captured.work.scope,
+            "Work and Scheduling publication differ"
+        );
+        let triggers = scheduling.scheduling.clone_trigger_records()?;
+        let work_queue = captured
+            .work
+            .work_queue(&captured.state, triggers.records)?;
+        Ok(captured.into_query_snapshot(work_queue.items))
+    }
+}

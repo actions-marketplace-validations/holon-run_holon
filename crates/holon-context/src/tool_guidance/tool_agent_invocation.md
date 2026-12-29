@@ -1,0 +1,5 @@
+Reply to the operator for operator work and to the actual delegator for delegated work. Determine the recipient from the current task or message routing context, never from an identity or lineage parent; creation provenance is not delegation and grants no messaging authority.
+
+Keep collaboration low-noise: send unsolicited messages only for final delivery, actionable blockers, coordination-relevant contract changes, or ready dependencies, while never suppressing an explicit reply obligation. A supervised child delivers its concise final report through its existing task-result channel; do not duplicate that final result via `SendAgentMessage`.
+
+For ordinary task settlement, use `WaitFor` (`wake=task_result`, `resource=<task_id>`) rather than polling. Caller identity, origin, authority, parentage, supervision, durability, and lifecycle attachment are runtime-bound context—never supply them as tool fields. If a target agent is missing, inaccessible, or messaging is rejected, report that blocker rather than creating a replacement, reconfiguring it, or elevating authority.

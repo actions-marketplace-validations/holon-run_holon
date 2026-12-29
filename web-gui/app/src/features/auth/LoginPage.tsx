@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { clearConversationCaches } from "../../runtime/conversation-cache-lifecycle";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { KeyRound } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
@@ -11,18 +12,61 @@ export function LoginPage() {
   const [token, setToken] = useState("");
   const [error, setError] = useState<string>();
   const [busy, setBusy] = useState(false);
+  const [methodAttempt, setMethodAttempt] = useState(0);
+  const [methodError, setMethodError] = useState(false);
   const [oidc, setOidc] = useState<boolean>();
+  const [pairingTicket, setPairingTicket] = useState(() =>
+    new URLSearchParams(window.location.hash.slice(1)).get("pair"));
+  const pairingStarted = useRef(false);
   const returnTo = useMemo(() => {
     const requested = new URLSearchParams(window.location.search).get("return_to");
-    return requested?.startsWith("/") && !requested.startsWith("//")
-      ? requested
-      : window.location.pathname === "/login"
-        ? "/"
-        : `${window.location.pathname}${window.location.search}${window.location.hash}`;
+    const fallback = new URL(
+      window.location.pathname === "/login" ? "/" : window.location.href,
+      window.location.origin,
+    );
+    try {
+      const destination = new URL(
+        requested?.startsWith("/") && !requested.startsWith("//") ? requested : fallback.href,
+        window.location.origin,
+      );
+      if (destination.origin === window.location.origin) return destination;
+    } catch {
+      // Invalid return targets use the same-origin fallback.
+    }
+    return fallback;
   }, []);
 
   useEffect(() => {
+    if (!pairingTicket || pairingStarted.current) return;
+    pairingStarted.current = true;
+    // A fragment never reaches the HTTP request line; remove it from the
+    // browser history before the asynchronous exchange.
+    window.history.replaceState(null, "", window.location.pathname + window.location.search);
+    const ticket = pairingTicket;
+    void fetch("/api/auth/pairing/redeem", {
+      method: "POST",
+      credentials: "include",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({ ticket }),
+    })
+      .then(async (response) => {
+        if (!response.ok) throw new Error(t("auth.tokenExchangeError"));
+        await clearConversationCaches({ notifySiblingTabs: true });
+        clearStoredRuntimeConnectionToken();
+        window.location.replace(returnTo.href);
+      })
+      .catch((cause) => {
+        setError(cause instanceof Error ? cause.message : t("auth.loginFailed"));
+        setPairingTicket(null);
+      });
+  }, [pairingTicket, returnTo, t]);
+
+  useEffect(() => {
+    if (pairingTicket) return;
+    const controller = new AbortController();
+    setMethodError(false);
     void fetch("/api/auth/method", {
+      signal: controller.signal,
       credentials: "include",
       headers: { Accept: "application/json" },
     })
@@ -32,12 +76,14 @@ export function LoginPage() {
         if (body.mode === "oidc") {
           // OIDC runtimes authenticate via the session cookie; a stored
           // static token would be sent as a stale Bearer header and mask it.
+          await clearConversationCaches();
           clearStoredRuntimeConnectionToken();
         }
         setOidc(body.mode === "oidc");
       })
-      .catch(() => setOidc(true));
-  }, []);
+      .catch(() => { if (!controller.signal.aborted) setMethodError(true); });
+    return () => controller.abort();
+  }, [methodAttempt, pairingTicket]);
 
   useEffect(() => {
     if (oidc !== true) return;
@@ -56,7 +102,16 @@ export function LoginPage() {
         body: JSON.stringify({ credential: token }),
       });
       if (!response.ok) throw new Error(t("auth.tokenExchangeError"));
-      window.location.replace(returnTo || "/");
+      await clearConversationCaches({ notifySiblingTabs: true });
+      clearStoredRuntimeConnectionToken();
+      const destination = returnTo;
+      if (destination.pathname === window.location.pathname && destination.search === window.location.search) {
+        // A same-document URL with a fragment does not reload after cookie exchange.
+        window.history.replaceState(null, "", destination.href);
+        window.location.reload();
+      } else {
+        window.location.replace(destination.href);
+      }
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : t("auth.loginFailed"));
     } finally {
@@ -64,7 +119,7 @@ export function LoginPage() {
     }
   }
 
-  const oidcStart = `/api/auth/oidc/start?return_to=${encodeURIComponent(returnTo || "/")}`;
+  const oidcStart = `/api/auth/oidc/start?return_to=${encodeURIComponent(`${returnTo.pathname}${returnTo.search}${returnTo.hash}`)}`;
   const description =
     oidc === false
       ? t("auth.tokenDescription")
@@ -81,15 +136,14 @@ export function LoginPage() {
         </div>
         <section className="login-card" aria-labelledby="login-title">
           <div className="login-card-header">
-            <span className="login-card-icon" aria-hidden="true">
-              <KeyRound size={20} strokeWidth={2} />
-            </span>
             <div>
-              <p className="login-eyebrow">{t("auth.runtimeAccess")}</p>
               <h1 id="login-title">{t("auth.signInTitle")}</h1>
-              <p className="login-description">{description}</p>
+              <p className="login-description" role="status">{methodError ? t("auth.authMethodError") : description}</p>
             </div>
           </div>
+          {methodError ? (
+            <Button variant="outline" onClick={() => setMethodAttempt((value) => value + 1)}>{t("connection.retry")}</Button>
+          ) : null}
           {oidc === true ? (
             <a className="login-action" href={oidcStart}>
               {t("auth.organizationLogin")}
@@ -125,6 +179,7 @@ export function LoginPage() {
             </form>
           ) : null}
         </section>
+        <div className="login-site"><span>{t("connection.currentServer")}</span><span className="site-address">{window.location.host}</span></div>
       </div>
     </main>
   );

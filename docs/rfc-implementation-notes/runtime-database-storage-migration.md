@@ -1,5 +1,18 @@
 # Runtime Database Storage Migration Implementation Plan
 
+## Current support boundary (2026-10-18)
+
+The Agent Runtime State refactor retires automatic JSON/JSONL storage import.
+New installations initialize SQLite domains directly; existing SQLite databases
+retain schema upgrades, fixed continuity qualification, and restart recovery.
+Legacy-file-only scopes and unfinished imports fail explicitly without reading
+legacy bodies or deleting data. Leftover files in completed SQLite scopes are
+ignored. SQLite JSON columns and current payload formats remain supported.
+
+The original rollout plan below is historical. Its importer, first-import
+checkpoint, and import-retry requirements are no longer implementation targets.
+See [the current runtime-state boundary](../rfcs/agent-runtime-state-and-context-snapshots.md#sqlite-only-upgrade-boundary).
+
 Related handle:
 
 - `rfc-runtime-ledger-files-and-relations`
@@ -298,8 +311,10 @@ Acceptance:
 
 - Parent and child task handles can be inspected from the shared DB.
 - Completed, failed, cancelled, and running task states remain distinguishable.
-- `TaskOutput` can still resolve output refs while lifecycle metadata comes from
-  DB.
+- The retained runtime/HTTP output projection can still resolve output refs
+  while lifecycle metadata comes from DB. The model `TaskOutput` tool and
+  `holon task output` CLI are retired; current callers inspect `TaskStatus` and
+  read runtime-confirmed command files in bounded ranges.
 - Import does not create runnable work from historical terminal task records.
 
 Useful verification:

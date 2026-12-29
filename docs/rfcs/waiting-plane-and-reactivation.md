@@ -127,7 +127,8 @@ The intended relationship is:
 This means waiting should help preserve continuity without turning the work
 item itself into a scheduler primitive.
 
-For the current `WaitFor` contract, ownership resolves in this order:
+For non-task waits, the current `WaitFor` contract resolves ownership in this
+order:
 
 1. an explicitly selected open WorkItem owned by the agent
 2. the WorkItem bound to the current execution
@@ -135,10 +136,11 @@ For the current `WaitFor` contract, ownership resolves in this order:
 4. the current WorkItem focus
 5. the agent lifecycle
 
-A task-result wait must still match the task's captured agent and WorkItem
-owner. Creating or picking a WorkItem after a task starts does not rebind that
-task, and an explicit WorkItem is not an ownership override. Conversely, a
-background task created without any WorkItem binding can be awaited at
+A task-result wait instead uses the task's captured owner when `work_item_id` is
+omitted. An explicit WorkItem is an owner assertion and must match the task; it
+is not an ownership override. Creating or picking a WorkItem after a task starts
+does not rebind that task, and current focus cannot shadow its owner. Conversely,
+a background task created without any WorkItem binding can be awaited at
 agent-lifecycle scope without first creating bookkeeping work.
 
 ## Timer-Backed Waiting
@@ -178,6 +180,20 @@ The runtime therefore preserves these invariants:
 - different timers are never coalesced with each other
 - `fire_count` counts actual timer fires, not queued messages or model turns
 
+UTC deadlines use the shared runtime clock's wall-clock wait contract, not a
+single conversion to a monotonic duration. A wait rechecks UTC after at most
+30 seconds of monotonic waiting and completes only when UTC reaches the
+deadline. Shorter remaining durations are awaited directly; a backward wall
+clock change extends the wait instead of firing early.
+
+After host suspend or a forward wall clock change, an overdue timer is
+discovered within one such slice once the process resumes sustained execution,
+plus normal scheduling overhead. This does not wake a sleeping host or promise
+execution during DarkWake. Repeating timers catch up with one fire, then skip
+elapsed slots to the first future deadline on their original schedule; they do
+not replay every missed interval or reanchor to the late fire time. Cancellation,
+the durable wake fence, and recovery remain governed by the rules below.
+
 The same durable-obligation rule applies to `WaitFor` rechecks:
 
 - an agent-scope wait with `recheck_at` has a runtime-owned deadline executor
@@ -192,6 +208,27 @@ Timer cancellation and execution admission compete through one durable wake
 fence. If cancellation wins, pending wakes for that timer become invalid and
 cannot start a new turn. If execution admission wins, cancellation does not
 interrupt the turn that has already started.
+
+Cancellation also settles dependent waits in the same transaction. An active
+timer wait becomes `cancelled` with terminal reason `timer_cancelled`, including
+any fallback deadline. A triggered wait is cancelled only if its source wake has
+not been admitted; its trigger message and timestamp remain historical evidence.
+Cancellation is not a timer fire: it emits no replacement tick or continuation.
+An open WorkItem whose scheduling blocker belongs to that wait is explicitly
+paused with reason `timer_cancelled` until a new wait or operator action. The
+cancelled wait remains as evidence but has no recheck deadline. Independent
+pauses, already-admitted execution, and the WorkItem's descriptive `blocked_by`
+are not changed.
+
+A `WaitFor` fallback deadline belongs to its active `WaitCondition`, whether
+scoped to an agent lifecycle or a WorkItem. The deadline tick targets only that
+wait and its recorded owner; it is not a general system wake or a scan of
+WorkItem blocker fields.
+
+Timer resource validity is checked again in the wait commit transaction,
+including final-report settlement. If cancellation wins before registration
+commits, neither the wait nor its waiting report may commit. Recovery and
+idempotent cancellation apply the same settlement to legacy orphan waits.
 
 A completed one-shot timer can still own one valid pending wake. A later
 `WaitFor(wake=timer)` registration may consume that wake immediately. A
@@ -335,3 +372,19 @@ should be described explicitly as external trigger tools rather than as generic
 callback utilities.
 
 This gives Holon a cleaner public story for blocked work and future resumption.
+
+## Conversation work status projection
+
+The agent `/state` bootstrap includes a bounded `waits` list (up to 50 unresolved
+records) alongside slim tasks and WorkItems. Each wait exposes only its id,
+WorkItem owner, kind, status, creation timestamp, and explicit task-result source
+ids. Continuation payloads and external callback details remain internal.
+Older servers may omit this additive field.
+
+The conversation footer uses this metadata to separate active execution from
+waiting and from a triggered result awaiting processing. Waiting duration uses
+the wait creation timestamp; task age and turn execution duration stay separate.
+Task presence alone is not evidence that the agent is waiting for that task.
+The selected conversation refreshes its lightweight state while visible, with
+bounded polling as a fallback to conversation changes. A failed refresh keeps the
+last snapshot visibly marked stale instead of presenting completion.

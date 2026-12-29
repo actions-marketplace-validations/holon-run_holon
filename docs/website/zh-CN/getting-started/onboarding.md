@@ -22,6 +22,8 @@ holon onboard
 ```
 
 这会启动交互式 TUI。完成后你就拥有可用的默认模型配置——不需要手动编辑配置文件。
+当 stdin 或 stdout 不是 TTY 时，`holon onboard` 会自动输出与
+`holon onboard --json` 相同的可脚本化 JSON 诊断，而不会进入向导。
 
 ## 引导流程
 
@@ -66,8 +68,8 @@ Holon Agent 可以把 WebSearch 作为内置工具使用。向导提供三种搜
 | 模式 | 行为 |
 |------|----------|
 | **禁用** | 不提供网页搜索能力 |
-| **自动** | 优先使用模型原生搜索（如可用），否则回退到托管 DuckDuckGo |
-| **托管（DuckDuckGo）** | 使用 Holon 内置的 DuckDuckGo 搜索提供商 |
+| **自动** | 优先使用模型原生搜索（如可用），否则回退到托管免 key 回退链（Firecrawl -> Keenable -> DuckDuckGo） |
+| **托管（DuckDuckGo）** | 仅使用 Holon 内置的 DuckDuckGo 搜索提供商 |
 
 搜索配置之后可以用 `holon config set` 修改。
 
@@ -89,9 +91,10 @@ holon config get model.default
 # 启动 daemon 并创建第一个 Agent
 holon daemon start
 holon agent create my-first-agent
+holon tui
 ```
 
-完整流程见[创建你的第一个 Agent](first-agent.md)。
+在 TUI 中向新 Agent 发送第一项任务。完整流程见[创建你的第一个 Agent](first-agent.md)。
 
 ## 凭据修复
 
@@ -124,6 +127,8 @@ holon onboard --json
 - `failed` — 配置尝试失败，需要修复
 
 每部分包含 `summary` 字符串、可选的 `details`，以及带建议 CLI 命令的 `actions`。
+缺少提供商或凭据时，action 会指向 `holon onboard`，因此同一个命令可以安全地
+重复运行，用于修复配置或更换提供商/模型。
 
 ## 配置文件
 
@@ -148,6 +153,6 @@ holon onboard [--json]
 ## 相关阅读
 
 - [创建你的第一个 Agent](first-agent.md) — 从安装到第一条提示的完整流程
-- [配置参考](/reference/configuration.md)（英文）— 配置文件结构与凭据管理
-- [模型参考](/reference/models.md)（英文）— 支持的模型与提供商详情
-- [故障排查](/guides/troubleshooting.md)（英文）— 诊断常见安装问题
+- [配置参考](/zh-CN/reference/configuration.md) — 配置文件结构与凭据管理
+- [模型参考](/zh-CN/reference/models.md)（正文由源码生成，随英文版同步）— 支持的模型与提供商详情
+- [故障排查](/zh-CN/guides/troubleshooting.md) — 诊断常见安装问题

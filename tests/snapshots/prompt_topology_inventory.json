@@ -1,0 +1,1089 @@
+{
+  "checkpoint_prompts": {
+    "checkpoint_resume": {
+      "chars": 754,
+      "estimated_tokens": 191
+    },
+    "compaction_delta_sample": {
+      "chars": 1083,
+      "estimated_tokens": 274
+    },
+    "compaction_full_progress": {
+      "chars": 1396,
+      "estimated_tokens": 353
+    }
+  },
+  "embedded_docs": [
+    {
+      "chars": 27806,
+      "estimated_tokens": 7187,
+      "slug": "cli",
+      "title": "Holon CLI Control-Plane Contract"
+    },
+    {
+      "chars": 2617,
+      "estimated_tokens": 677,
+      "slug": "skills",
+      "title": "Managed Skills Workflow"
+    },
+    {
+      "chars": 1311,
+      "estimated_tokens": 341,
+      "slug": "apps",
+      "title": "Holon Local Apps & SDK Boundary"
+    },
+    {
+      "chars": 10416,
+      "estimated_tokens": 2679,
+      "slug": "agents",
+      "title": "Multi-Agent Delegation, Observation, and Cleanup"
+    },
+    {
+      "chars": 4107,
+      "estimated_tokens": 1077,
+      "slug": "workspace",
+      "title": "Workspace & Worktree Lifecycle"
+    },
+    {
+      "chars": 1557,
+      "estimated_tokens": 411,
+      "slug": "agent-home",
+      "title": "AgentHome Layout & Curation"
+    },
+    {
+      "chars": 2331,
+      "estimated_tokens": 612,
+      "slug": "models",
+      "title": "Model Route Syntax & Inspection"
+    }
+  ],
+  "profiles": [
+    {
+      "apply_patch_surface": null,
+      "profile": "zero-tools",
+      "rendered_system_chars": 13626,
+      "rendered_system_estimated_tokens": 3467,
+      "shared_prefix_chars": 10997,
+      "shared_prefix_estimated_tokens": 2802,
+      "shared_prefix_fingerprint": "97828052c8229000deba5c3cc9fb4c410b85450c2bdbbb4bd2081a10c947070b",
+      "shared_prefix_sections": 7,
+      "system_sections": [
+        {
+          "chars": 180,
+          "estimated_tokens": 46,
+          "id": "identity",
+          "layout": "shared_prefix",
+          "name": "identity",
+          "stability": "stable"
+        },
+        {
+          "chars": 1483,
+          "estimated_tokens": 378,
+          "id": "authority_and_trust",
+          "layout": "shared_prefix",
+          "name": "authority_and_trust",
+          "stability": "stable"
+        },
+        {
+          "chars": 1626,
+          "estimated_tokens": 414,
+          "id": "work_and_verification",
+          "layout": "shared_prefix",
+          "name": "work_and_verification",
+          "stability": "stable"
+        },
+        {
+          "chars": 1236,
+          "estimated_tokens": 317,
+          "id": "agent_home_boundary",
+          "layout": "shared_prefix",
+          "name": "agent_home_boundary",
+          "stability": "stable"
+        },
+        {
+          "chars": 1759,
+          "estimated_tokens": 448,
+          "id": "durable_work_tracking",
+          "layout": "shared_prefix",
+          "name": "durable_work_tracking",
+          "stability": "stable"
+        },
+        {
+          "chars": 1722,
+          "estimated_tokens": 436,
+          "id": "runtime_scheduling_contract",
+          "layout": "shared_prefix",
+          "name": "runtime_scheduling_contract",
+          "stability": "stable"
+        },
+        {
+          "chars": 2817,
+          "estimated_tokens": 720,
+          "id": "delivery_contract",
+          "layout": "shared_prefix",
+          "name": "delivery_contract",
+          "stability": "stable"
+        },
+        {
+          "chars": 443,
+          "estimated_tokens": 112,
+          "id": "workspace_context",
+          "layout": "scoped_suffix",
+          "name": "workspace_context",
+          "stability": "agent_scoped"
+        },
+        {
+          "chars": 558,
+          "estimated_tokens": 141,
+          "id": "agent_contract",
+          "layout": "scoped_suffix",
+          "name": "agent_contract",
+          "stability": "agent_scoped"
+        },
+        {
+          "chars": 1564,
+          "estimated_tokens": 397,
+          "id": "response_language",
+          "layout": "scoped_suffix",
+          "name": "response_language",
+          "stability": "stable"
+        }
+      ],
+      "tool_count": 0,
+      "tool_description_chars": 0,
+      "tool_description_estimated_tokens": 0,
+      "tool_names": []
+    },
+    {
+      "apply_patch_surface": null,
+      "profile": "no-shell-steward",
+      "rendered_system_chars": 22968,
+      "rendered_system_estimated_tokens": 5852,
+      "shared_prefix_chars": 19163,
+      "shared_prefix_estimated_tokens": 4887,
+      "shared_prefix_fingerprint": "7273072809acace559af8c899f93deb02b479e7e9a231d5fa00b8d0d634d911f",
+      "shared_prefix_sections": 14,
+      "system_sections": [
+        {
+          "chars": 180,
+          "estimated_tokens": 46,
+          "id": "identity",
+          "layout": "shared_prefix",
+          "name": "identity",
+          "stability": "stable"
+        },
+        {
+          "chars": 1483,
+          "estimated_tokens": 378,
+          "id": "authority_and_trust",
+          "layout": "shared_prefix",
+          "name": "authority_and_trust",
+          "stability": "stable"
+        },
+        {
+          "chars": 1626,
+          "estimated_tokens": 414,
+          "id": "work_and_verification",
+          "layout": "shared_prefix",
+          "name": "work_and_verification",
+          "stability": "stable"
+        },
+        {
+          "chars": 1236,
+          "estimated_tokens": 317,
+          "id": "agent_home_boundary",
+          "layout": "shared_prefix",
+          "name": "agent_home_boundary",
+          "stability": "stable"
+        },
+        {
+          "chars": 1759,
+          "estimated_tokens": 448,
+          "id": "durable_work_tracking",
+          "layout": "shared_prefix",
+          "name": "durable_work_tracking",
+          "stability": "stable"
+        },
+        {
+          "chars": 1722,
+          "estimated_tokens": 436,
+          "id": "runtime_scheduling_contract",
+          "layout": "shared_prefix",
+          "name": "runtime_scheduling_contract",
+          "stability": "stable"
+        },
+        {
+          "chars": 2817,
+          "estimated_tokens": 720,
+          "id": "delivery_contract",
+          "layout": "shared_prefix",
+          "name": "delivery_contract",
+          "stability": "stable"
+        },
+        {
+          "chars": 1775,
+          "estimated_tokens": 454,
+          "id": "tool_wait_for",
+          "layout": "shared_prefix",
+          "name": "tool_wait_for",
+          "stability": "stable"
+        },
+        {
+          "chars": 943,
+          "estimated_tokens": 238,
+          "id": "tool_timer",
+          "layout": "shared_prefix",
+          "name": "tool_timer",
+          "stability": "stable"
+        },
+        {
+          "chars": 1680,
+          "estimated_tokens": 428,
+          "id": "tool_agent_invocation",
+          "layout": "shared_prefix",
+          "name": "tool_agent_invocation",
+          "stability": "stable"
+        },
+        {
+          "chars": 743,
+          "estimated_tokens": 190,
+          "id": "tool_enqueue",
+          "layout": "shared_prefix",
+          "name": "tool_enqueue",
+          "stability": "stable"
+        },
+        {
+          "chars": 456,
+          "estimated_tokens": 116,
+          "id": "tool_work_item_scheduling",
+          "layout": "shared_prefix",
+          "name": "tool_work_item_scheduling",
+          "stability": "stable"
+        },
+        {
+          "chars": 1600,
+          "estimated_tokens": 409,
+          "id": "tool_work_item_write",
+          "layout": "shared_prefix",
+          "name": "tool_work_item_write",
+          "stability": "stable"
+        },
+        {
+          "chars": 807,
+          "estimated_tokens": 210,
+          "id": "tool_work_item_read",
+          "layout": "shared_prefix",
+          "name": "tool_work_item_read",
+          "stability": "stable"
+        },
+        {
+          "chars": 440,
+          "estimated_tokens": 111,
+          "id": "workspace_context",
+          "layout": "scoped_suffix",
+          "name": "workspace_context",
+          "stability": "agent_scoped"
+        },
+        {
+          "chars": 558,
+          "estimated_tokens": 141,
+          "id": "agent_contract",
+          "layout": "scoped_suffix",
+          "name": "agent_contract",
+          "stability": "agent_scoped"
+        },
+        {
+          "chars": 142,
+          "estimated_tokens": 37,
+          "id": "agent_agents_md",
+          "layout": "scoped_suffix",
+          "name": "agent_agents_md",
+          "stability": "agent_scoped"
+        },
+        {
+          "chars": 322,
+          "estimated_tokens": 83,
+          "id": "agent_memory_operator",
+          "layout": "scoped_suffix",
+          "name": "agent_memory_operator",
+          "stability": "agent_scoped"
+        },
+        {
+          "chars": 640,
+          "estimated_tokens": 163,
+          "id": "skills_usage_contract",
+          "layout": "scoped_suffix",
+          "name": "skills_usage_contract",
+          "stability": "agent_scoped"
+        },
+        {
+          "chars": 1564,
+          "estimated_tokens": 397,
+          "id": "response_language",
+          "layout": "scoped_suffix",
+          "name": "response_language",
+          "stability": "stable"
+        }
+      ],
+      "tool_count": 18,
+      "tool_description_chars": 12099,
+      "tool_description_estimated_tokens": 3090,
+      "tool_names": [
+        "WaitFor",
+        "CreateWorkItem",
+        "PickWorkItem",
+        "GetWorkItem",
+        "ListWorkItems",
+        "UpdateWorkItem",
+        "CompleteWorkItem",
+        "CreateTimer",
+        "ListTimers",
+        "GetTimer",
+        "EditTimerContent",
+        "CancelTimer",
+        "MemorySearch",
+        "MemoryGet",
+        "WebSearch",
+        "WebFetch",
+        "SendAgentMessage",
+        "Enqueue"
+      ]
+    },
+    {
+      "apply_patch_surface": "unified_diff_json",
+      "profile": "coding-shell-patch-json",
+      "rendered_system_chars": 25385,
+      "rendered_system_estimated_tokens": 6499,
+      "shared_prefix_chars": 21918,
+      "shared_prefix_estimated_tokens": 5621,
+      "shared_prefix_fingerprint": "d6d1316c314408f13cb4a0ee8ce2c5e05839f5df2a275aaacf68f8ffef83bd2d",
+      "shared_prefix_sections": 14,
+      "system_sections": [
+        {
+          "chars": 180,
+          "estimated_tokens": 46,
+          "id": "identity",
+          "layout": "shared_prefix",
+          "name": "identity",
+          "stability": "stable"
+        },
+        {
+          "chars": 1483,
+          "estimated_tokens": 378,
+          "id": "authority_and_trust",
+          "layout": "shared_prefix",
+          "name": "authority_and_trust",
+          "stability": "stable"
+        },
+        {
+          "chars": 1626,
+          "estimated_tokens": 414,
+          "id": "work_and_verification",
+          "layout": "shared_prefix",
+          "name": "work_and_verification",
+          "stability": "stable"
+        },
+        {
+          "chars": 1236,
+          "estimated_tokens": 317,
+          "id": "agent_home_boundary",
+          "layout": "shared_prefix",
+          "name": "agent_home_boundary",
+          "stability": "stable"
+        },
+        {
+          "chars": 1759,
+          "estimated_tokens": 448,
+          "id": "durable_work_tracking",
+          "layout": "shared_prefix",
+          "name": "durable_work_tracking",
+          "stability": "stable"
+        },
+        {
+          "chars": 1722,
+          "estimated_tokens": 436,
+          "id": "runtime_scheduling_contract",
+          "layout": "shared_prefix",
+          "name": "runtime_scheduling_contract",
+          "stability": "stable"
+        },
+        {
+          "chars": 2817,
+          "estimated_tokens": 720,
+          "id": "delivery_contract",
+          "layout": "shared_prefix",
+          "name": "delivery_contract",
+          "stability": "stable"
+        },
+        {
+          "chars": 1775,
+          "estimated_tokens": 454,
+          "id": "tool_wait_for",
+          "layout": "shared_prefix",
+          "name": "tool_wait_for",
+          "stability": "stable"
+        },
+        {
+          "chars": 442,
+          "estimated_tokens": 113,
+          "id": "tool_work_item_scheduling",
+          "layout": "shared_prefix",
+          "name": "tool_work_item_scheduling",
+          "stability": "stable"
+        },
+        {
+          "chars": 1523,
+          "estimated_tokens": 389,
+          "id": "tool_work_item_write",
+          "layout": "shared_prefix",
+          "name": "tool_work_item_write",
+          "stability": "stable"
+        },
+        {
+          "chars": 980,
+          "estimated_tokens": 255,
+          "id": "tool_exec_command",
+          "layout": "shared_prefix",
+          "name": "tool_exec_command",
+          "stability": "stable"
+        },
+        {
+          "chars": 3744,
+          "estimated_tokens": 974,
+          "id": "holon_cli_contract",
+          "layout": "shared_prefix",
+          "name": "holon_cli_contract",
+          "stability": "stable"
+        },
+        {
+          "chars": 694,
+          "estimated_tokens": 179,
+          "id": "tool_exec_command_batch",
+          "layout": "shared_prefix",
+          "name": "tool_exec_command_batch",
+          "stability": "stable"
+        },
+        {
+          "chars": 1589,
+          "estimated_tokens": 411,
+          "id": "tool_apply_patch",
+          "layout": "shared_prefix",
+          "name": "tool_apply_patch",
+          "stability": "stable"
+        },
+        {
+          "chars": 443,
+          "estimated_tokens": 112,
+          "id": "workspace_context",
+          "layout": "scoped_suffix",
+          "name": "workspace_context",
+          "stability": "agent_scoped"
+        },
+        {
+          "chars": 558,
+          "estimated_tokens": 141,
+          "id": "agent_contract",
+          "layout": "scoped_suffix",
+          "name": "agent_contract",
+          "stability": "agent_scoped"
+        },
+        {
+          "chars": 146,
+          "estimated_tokens": 38,
+          "id": "workspace_agents_md",
+          "layout": "scoped_suffix",
+          "name": "workspace_agents_md",
+          "stability": "agent_scoped"
+        },
+        {
+          "chars": 640,
+          "estimated_tokens": 163,
+          "id": "skills_usage_contract",
+          "layout": "scoped_suffix",
+          "name": "skills_usage_contract",
+          "stability": "agent_scoped"
+        },
+        {
+          "chars": 1564,
+          "estimated_tokens": 397,
+          "id": "response_language",
+          "layout": "scoped_suffix",
+          "name": "response_language",
+          "stability": "stable"
+        }
+      ],
+      "tool_count": 7,
+      "tool_description_chars": 4174,
+      "tool_description_estimated_tokens": 1078,
+      "tool_names": [
+        "ExecCommand",
+        "ExecCommandBatch",
+        "ApplyPatch",
+        "WaitFor",
+        "CreateWorkItem",
+        "UpdateWorkItem",
+        "CompleteWorkItem"
+      ]
+    },
+    {
+      "apply_patch_surface": "codex_dsl_freeform",
+      "profile": "coding-shell-patch-dsl",
+      "rendered_system_chars": 25224,
+      "rendered_system_estimated_tokens": 6457,
+      "shared_prefix_chars": 21757,
+      "shared_prefix_estimated_tokens": 5579,
+      "shared_prefix_fingerprint": "e5a284bc81dc21ec36f512e1557fe69ecfe3a4c3fea7e4c25d6eec0ef114d271",
+      "shared_prefix_sections": 14,
+      "system_sections": [
+        {
+          "chars": 180,
+          "estimated_tokens": 46,
+          "id": "identity",
+          "layout": "shared_prefix",
+          "name": "identity",
+          "stability": "stable"
+        },
+        {
+          "chars": 1483,
+          "estimated_tokens": 378,
+          "id": "authority_and_trust",
+          "layout": "shared_prefix",
+          "name": "authority_and_trust",
+          "stability": "stable"
+        },
+        {
+          "chars": 1626,
+          "estimated_tokens": 414,
+          "id": "work_and_verification",
+          "layout": "shared_prefix",
+          "name": "work_and_verification",
+          "stability": "stable"
+        },
+        {
+          "chars": 1236,
+          "estimated_tokens": 317,
+          "id": "agent_home_boundary",
+          "layout": "shared_prefix",
+          "name": "agent_home_boundary",
+          "stability": "stable"
+        },
+        {
+          "chars": 1759,
+          "estimated_tokens": 448,
+          "id": "durable_work_tracking",
+          "layout": "shared_prefix",
+          "name": "durable_work_tracking",
+          "stability": "stable"
+        },
+        {
+          "chars": 1722,
+          "estimated_tokens": 436,
+          "id": "runtime_scheduling_contract",
+          "layout": "shared_prefix",
+          "name": "runtime_scheduling_contract",
+          "stability": "stable"
+        },
+        {
+          "chars": 2817,
+          "estimated_tokens": 720,
+          "id": "delivery_contract",
+          "layout": "shared_prefix",
+          "name": "delivery_contract",
+          "stability": "stable"
+        },
+        {
+          "chars": 1775,
+          "estimated_tokens": 454,
+          "id": "tool_wait_for",
+          "layout": "shared_prefix",
+          "name": "tool_wait_for",
+          "stability": "stable"
+        },
+        {
+          "chars": 442,
+          "estimated_tokens": 113,
+          "id": "tool_work_item_scheduling",
+          "layout": "shared_prefix",
+          "name": "tool_work_item_scheduling",
+          "stability": "stable"
+        },
+        {
+          "chars": 1523,
+          "estimated_tokens": 389,
+          "id": "tool_work_item_write",
+          "layout": "shared_prefix",
+          "name": "tool_work_item_write",
+          "stability": "stable"
+        },
+        {
+          "chars": 980,
+          "estimated_tokens": 255,
+          "id": "tool_exec_command",
+          "layout": "shared_prefix",
+          "name": "tool_exec_command",
+          "stability": "stable"
+        },
+        {
+          "chars": 3744,
+          "estimated_tokens": 974,
+          "id": "holon_cli_contract",
+          "layout": "shared_prefix",
+          "name": "holon_cli_contract",
+          "stability": "stable"
+        },
+        {
+          "chars": 694,
+          "estimated_tokens": 179,
+          "id": "tool_exec_command_batch",
+          "layout": "shared_prefix",
+          "name": "tool_exec_command_batch",
+          "stability": "stable"
+        },
+        {
+          "chars": 1428,
+          "estimated_tokens": 369,
+          "id": "tool_apply_patch",
+          "layout": "shared_prefix",
+          "name": "tool_apply_patch",
+          "stability": "stable"
+        },
+        {
+          "chars": 443,
+          "estimated_tokens": 112,
+          "id": "workspace_context",
+          "layout": "scoped_suffix",
+          "name": "workspace_context",
+          "stability": "agent_scoped"
+        },
+        {
+          "chars": 558,
+          "estimated_tokens": 141,
+          "id": "agent_contract",
+          "layout": "scoped_suffix",
+          "name": "agent_contract",
+          "stability": "agent_scoped"
+        },
+        {
+          "chars": 146,
+          "estimated_tokens": 38,
+          "id": "workspace_agents_md",
+          "layout": "scoped_suffix",
+          "name": "workspace_agents_md",
+          "stability": "agent_scoped"
+        },
+        {
+          "chars": 640,
+          "estimated_tokens": 163,
+          "id": "skills_usage_contract",
+          "layout": "scoped_suffix",
+          "name": "skills_usage_contract",
+          "stability": "agent_scoped"
+        },
+        {
+          "chars": 1564,
+          "estimated_tokens": 397,
+          "id": "response_language",
+          "layout": "scoped_suffix",
+          "name": "response_language",
+          "stability": "stable"
+        }
+      ],
+      "tool_count": 7,
+      "tool_description_chars": 4174,
+      "tool_description_estimated_tokens": 1078,
+      "tool_names": [
+        "ExecCommand",
+        "ExecCommandBatch",
+        "ApplyPatch",
+        "WaitFor",
+        "CreateWorkItem",
+        "UpdateWorkItem",
+        "CompleteWorkItem"
+      ]
+    },
+    {
+      "apply_patch_surface": "unified_diff_json",
+      "profile": "delegated-child",
+      "rendered_system_chars": 24569,
+      "rendered_system_estimated_tokens": 6286,
+      "shared_prefix_chars": 20880,
+      "shared_prefix_estimated_tokens": 5353,
+      "shared_prefix_fingerprint": "912213226c00b8d9c1961f50c4600b05da4bbbe3126ae3b4f17806aadf374620",
+      "shared_prefix_sections": 12,
+      "system_sections": [
+        {
+          "chars": 180,
+          "estimated_tokens": 46,
+          "id": "identity",
+          "layout": "shared_prefix",
+          "name": "identity",
+          "stability": "stable"
+        },
+        {
+          "chars": 1483,
+          "estimated_tokens": 378,
+          "id": "authority_and_trust",
+          "layout": "shared_prefix",
+          "name": "authority_and_trust",
+          "stability": "stable"
+        },
+        {
+          "chars": 1626,
+          "estimated_tokens": 414,
+          "id": "work_and_verification",
+          "layout": "shared_prefix",
+          "name": "work_and_verification",
+          "stability": "stable"
+        },
+        {
+          "chars": 1236,
+          "estimated_tokens": 317,
+          "id": "agent_home_boundary",
+          "layout": "shared_prefix",
+          "name": "agent_home_boundary",
+          "stability": "stable"
+        },
+        {
+          "chars": 1759,
+          "estimated_tokens": 448,
+          "id": "durable_work_tracking",
+          "layout": "shared_prefix",
+          "name": "durable_work_tracking",
+          "stability": "stable"
+        },
+        {
+          "chars": 1722,
+          "estimated_tokens": 436,
+          "id": "runtime_scheduling_contract",
+          "layout": "shared_prefix",
+          "name": "runtime_scheduling_contract",
+          "stability": "stable"
+        },
+        {
+          "chars": 2817,
+          "estimated_tokens": 720,
+          "id": "delivery_contract",
+          "layout": "shared_prefix",
+          "name": "delivery_contract",
+          "stability": "stable"
+        },
+        {
+          "chars": 1775,
+          "estimated_tokens": 454,
+          "id": "tool_wait_for",
+          "layout": "shared_prefix",
+          "name": "tool_wait_for",
+          "stability": "stable"
+        },
+        {
+          "chars": 1680,
+          "estimated_tokens": 428,
+          "id": "tool_agent_invocation",
+          "layout": "shared_prefix",
+          "name": "tool_agent_invocation",
+          "stability": "stable"
+        },
+        {
+          "chars": 980,
+          "estimated_tokens": 255,
+          "id": "tool_exec_command",
+          "layout": "shared_prefix",
+          "name": "tool_exec_command",
+          "stability": "stable"
+        },
+        {
+          "chars": 3744,
+          "estimated_tokens": 974,
+          "id": "holon_cli_contract",
+          "layout": "shared_prefix",
+          "name": "holon_cli_contract",
+          "stability": "stable"
+        },
+        {
+          "chars": 1589,
+          "estimated_tokens": 411,
+          "id": "tool_apply_patch",
+          "layout": "shared_prefix",
+          "name": "tool_apply_patch",
+          "stability": "stable"
+        },
+        {
+          "chars": 443,
+          "estimated_tokens": 112,
+          "id": "workspace_context",
+          "layout": "scoped_suffix",
+          "name": "workspace_context",
+          "stability": "agent_scoped"
+        },
+        {
+          "chars": 558,
+          "estimated_tokens": 141,
+          "id": "agent_contract",
+          "layout": "scoped_suffix",
+          "name": "agent_contract",
+          "stability": "agent_scoped"
+        },
+        {
+          "chars": 1040,
+          "estimated_tokens": 263,
+          "id": "delegated_task",
+          "layout": "scoped_suffix",
+          "name": "delegated_task",
+          "stability": "agent_scoped"
+        },
+        {
+          "chars": 1564,
+          "estimated_tokens": 397,
+          "id": "response_language",
+          "layout": "scoped_suffix",
+          "name": "response_language",
+          "stability": "stable"
+        }
+      ],
+      "tool_count": 4,
+      "tool_description_chars": 3701,
+      "tool_description_estimated_tokens": 953,
+      "tool_names": [
+        "ExecCommand",
+        "ApplyPatch",
+        "WaitFor",
+        "SendAgentMessage"
+      ]
+    },
+    {
+      "apply_patch_surface": "unified_diff_json",
+      "profile": "full-surface",
+      "rendered_system_chars": 29698,
+      "rendered_system_estimated_tokens": 7599,
+      "shared_prefix_chars": 25080,
+      "shared_prefix_estimated_tokens": 6425,
+      "shared_prefix_fingerprint": "748db26233a68888bccc0091e804db0c22dab4c083aaeb3f0dee8c8a49bb874b",
+      "shared_prefix_sections": 15,
+      "system_sections": [
+        {
+          "chars": 180,
+          "estimated_tokens": 46,
+          "id": "identity",
+          "layout": "shared_prefix",
+          "name": "identity",
+          "stability": "stable"
+        },
+        {
+          "chars": 1483,
+          "estimated_tokens": 378,
+          "id": "authority_and_trust",
+          "layout": "shared_prefix",
+          "name": "authority_and_trust",
+          "stability": "stable"
+        },
+        {
+          "chars": 1626,
+          "estimated_tokens": 414,
+          "id": "work_and_verification",
+          "layout": "shared_prefix",
+          "name": "work_and_verification",
+          "stability": "stable"
+        },
+        {
+          "chars": 1236,
+          "estimated_tokens": 317,
+          "id": "agent_home_boundary",
+          "layout": "shared_prefix",
+          "name": "agent_home_boundary",
+          "stability": "stable"
+        },
+        {
+          "chars": 1759,
+          "estimated_tokens": 448,
+          "id": "durable_work_tracking",
+          "layout": "shared_prefix",
+          "name": "durable_work_tracking",
+          "stability": "stable"
+        },
+        {
+          "chars": 1722,
+          "estimated_tokens": 436,
+          "id": "runtime_scheduling_contract",
+          "layout": "shared_prefix",
+          "name": "runtime_scheduling_contract",
+          "stability": "stable"
+        },
+        {
+          "chars": 2817,
+          "estimated_tokens": 720,
+          "id": "delivery_contract",
+          "layout": "shared_prefix",
+          "name": "delivery_contract",
+          "stability": "stable"
+        },
+        {
+          "chars": 1775,
+          "estimated_tokens": 454,
+          "id": "tool_wait_for",
+          "layout": "shared_prefix",
+          "name": "tool_wait_for",
+          "stability": "stable"
+        },
+        {
+          "chars": 3037,
+          "estimated_tokens": 773,
+          "id": "tool_agent_invocation",
+          "layout": "shared_prefix",
+          "name": "tool_agent_invocation",
+          "stability": "stable"
+        },
+        {
+          "chars": 456,
+          "estimated_tokens": 116,
+          "id": "tool_work_item_scheduling",
+          "layout": "shared_prefix",
+          "name": "tool_work_item_scheduling",
+          "stability": "stable"
+        },
+        {
+          "chars": 1607,
+          "estimated_tokens": 411,
+          "id": "tool_work_item_write",
+          "layout": "shared_prefix",
+          "name": "tool_work_item_write",
+          "stability": "stable"
+        },
+        {
+          "chars": 980,
+          "estimated_tokens": 255,
+          "id": "tool_exec_command",
+          "layout": "shared_prefix",
+          "name": "tool_exec_command",
+          "stability": "stable"
+        },
+        {
+          "chars": 3744,
+          "estimated_tokens": 974,
+          "id": "holon_cli_contract",
+          "layout": "shared_prefix",
+          "name": "holon_cli_contract",
+          "stability": "stable"
+        },
+        {
+          "chars": 694,
+          "estimated_tokens": 179,
+          "id": "tool_exec_command_batch",
+          "layout": "shared_prefix",
+          "name": "tool_exec_command_batch",
+          "stability": "stable"
+        },
+        {
+          "chars": 1589,
+          "estimated_tokens": 411,
+          "id": "tool_apply_patch",
+          "layout": "shared_prefix",
+          "name": "tool_apply_patch",
+          "stability": "stable"
+        },
+        {
+          "chars": 443,
+          "estimated_tokens": 112,
+          "id": "workspace_context",
+          "layout": "scoped_suffix",
+          "name": "workspace_context",
+          "stability": "agent_scoped"
+        },
+        {
+          "chars": 558,
+          "estimated_tokens": 141,
+          "id": "agent_contract",
+          "layout": "scoped_suffix",
+          "name": "agent_contract",
+          "stability": "agent_scoped"
+        },
+        {
+          "chars": 268,
+          "estimated_tokens": 69,
+          "id": "user_global_agents_md",
+          "layout": "scoped_suffix",
+          "name": "user_global_agents_md",
+          "stability": "agent_scoped"
+        },
+        {
+          "chars": 142,
+          "estimated_tokens": 37,
+          "id": "agent_agents_md",
+          "layout": "scoped_suffix",
+          "name": "agent_agents_md",
+          "stability": "agent_scoped"
+        },
+        {
+          "chars": 322,
+          "estimated_tokens": 83,
+          "id": "agent_memory_operator",
+          "layout": "scoped_suffix",
+          "name": "agent_memory_operator",
+          "stability": "agent_scoped"
+        },
+        {
+          "chars": 321,
+          "estimated_tokens": 83,
+          "id": "agent_memory_self",
+          "layout": "scoped_suffix",
+          "name": "agent_memory_self",
+          "stability": "agent_scoped"
+        },
+        {
+          "chars": 146,
+          "estimated_tokens": 38,
+          "id": "workspace_agents_md",
+          "layout": "scoped_suffix",
+          "name": "workspace_agents_md",
+          "stability": "agent_scoped"
+        },
+        {
+          "chars": 640,
+          "estimated_tokens": 163,
+          "id": "skills_usage_contract",
+          "layout": "scoped_suffix",
+          "name": "skills_usage_contract",
+          "stability": "agent_scoped"
+        },
+        {
+          "chars": 1564,
+          "estimated_tokens": 397,
+          "id": "response_language",
+          "layout": "scoped_suffix",
+          "name": "response_language",
+          "stability": "stable"
+        }
+      ],
+      "tool_count": 18,
+      "tool_description_chars": 13006,
+      "tool_description_estimated_tokens": 3337,
+      "tool_names": [
+        "AdvisoryDecision",
+        "WaitFor",
+        "SendAgentMessage",
+        "InvokeAgent",
+        "CreateWorkItem",
+        "PickWorkItem",
+        "GenerateImage",
+        "UpdateWorkItem",
+        "CompleteWorkItem",
+        "MemorySearch",
+        "MemoryGet",
+        "ApplyPatch",
+        "ExecCommand",
+        "ExecCommandBatch",
+        "ViewImage",
+        "WebFetch",
+        "WebSearch",
+        "XSearch"
+      ]
+    }
+  ],
+  "source_of_truth": {
+    "checkpoint_prompts": "crates/holon-context/src/checkpoint_prompts.rs",
+    "embedded_docs": "crates/holon-context/src/docs/mod.rs DOCS_TOPICS",
+    "system_sections": "crates/holon-context/src/system_prompt.rs build_system_sections()",
+    "tool_descriptions": "crates/holon-tools/src/tool/tools/mod.rs builtin_tool_definitions()",
+    "tool_guidance": "crates/holon-context/src/tools.rs tool_sections_with_context()"
+  },
+  "version": 1
+}

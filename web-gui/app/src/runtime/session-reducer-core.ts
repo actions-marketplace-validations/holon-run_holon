@@ -36,6 +36,7 @@ import type {
   TimelineStateObjectRef,
   DisplayLevel,
   RuntimeMessageEnvelope,
+  RuntimeMessageRoutingContext,
   RuntimeBriefRecord,
   RuntimeCitation,
   RuntimeTranscriptEntry,
@@ -80,6 +81,7 @@ interface SessionItemDraft {
   kind: AgentTimelineItemKind;
   label: string;
   senderName?: string;
+  routingContext?: RuntimeMessageRoutingContext;
   body: string;
   timestamp: string;
   meta: string;
@@ -392,7 +394,7 @@ export function projectRuntimeEvent(
   messagesById?: Record<string, RuntimeMessageEnvelope>,
   transcriptEntriesById?: Record<string, RuntimeTranscriptEntry>,
   briefRecordsById?: Record<string, RuntimeBriefRecord>,
-): (Pick<SessionItemDraft, "kind" | "label" | "senderName" | "body" | "citations" | "minDisplayLevel" | "detail" | "executionMeta" | "statusTrail"> & { timestamp?: string }) | undefined {
+): (Pick<SessionItemDraft, "kind" | "label" | "senderName" | "routingContext" | "body" | "citations" | "minDisplayLevel" | "detail" | "executionMeta" | "statusTrail"> & { timestamp?: string }) | undefined {
   if (eventType === "message_enqueued") {
     const message = messageEnvelopeProjection(payload, messagesById);
     if (message?.origin === "operator") {
@@ -400,6 +402,7 @@ export function projectRuntimeEvent(
         kind: "operator",
         label: "Operator input",
         senderName: message.senderName,
+        routingContext: message.routingContext,
         body: message.body || "Loading operator input…",
         minDisplayLevel: "info",
       };
@@ -410,6 +413,8 @@ export function projectRuntimeEvent(
       label: "Message queued",
       body: message?.body || readableText(payload) || "Runtime message queued.",
       minDisplayLevel: runtimeEventDisplayLevel(eventType),
+      routingContext: message?.routingContext,
+      detail: routingContextDetail(message?.routingContext),
     };
   }
 
@@ -668,9 +673,43 @@ function projectKnownToolExecution(
   if (toolName === "GetAgent") return projectGetAgentTool(payload);
   if (toolName === "ListModelProviders") return projectListModelProvidersTool(payload);
   if (toolName === "ListProviderModels") return projectListProviderModelsTool(payload);
+  if (toolName === "AdvisoryDecision") return projectAdvisoryDecisionTool(payload);
   if (toolName === "WaitFor") return projectWaitForTool(payload);
   if (isTimerTool(toolName)) return projectTimerTool(toolName, payload);
   return undefined;
+}
+
+function projectAdvisoryDecisionTool(payload: Record<string, unknown> | undefined): Pick<SessionItemDraft, "body" | "detail"> {
+  const result = unwrapToolResult(payload);
+  const input = asRecord(payload?.input);
+  const choice = stringField(result, "choice");
+  const outcome = stringField(result, "outcome");
+  const abstain = result.abstain === true || outcome === "abstain";
+  const confidence = numberField(result, "confidence");
+  const reason = stringField(result, "reason")?.replace(/^[a-z_]+:\s*/i, "");
+  const question = stringField(input, "question");
+  const provider = stringField(result, "provider");
+  const model = stringField(result, "model");
+  const confidenceLabel = confidence == null
+    ? undefined
+    : `${Math.round((confidence <= 1 ? confidence * 100 : confidence))}% confidence`;
+  const body = compactJoin([
+    abstain ? "No recommendation" : choice ? `Recommended: ${choice}` : "Advisory decision",
+    confidenceLabel,
+  ]);
+  const detail = [
+    question ? `Question: ${question}` : undefined,
+    choice ? `Choice: ${choice}` : undefined,
+    `Outcome: ${outcome ?? (abstain ? "abstain" : "unknown")}`,
+    confidenceLabel ? `Confidence: ${confidenceLabel.replace(" confidence", "")}` : undefined,
+    reason ? `Reason: ${reason}` : undefined,
+    provider ? `Provider: ${provider}` : undefined,
+    model ? `Model: ${model}` : undefined,
+  ].filter((line): line is string => Boolean(line));
+  return {
+    body,
+    detail: detail.length ? { label: "Advisory decision", text: detail.join("\n"), tone: "data" } : undefined,
+  };
 }
 
 function isWorkItemMutationTool(toolName: string): boolean {
@@ -1610,6 +1649,7 @@ function toolFriendlyLabel(toolName: string, failed: boolean): string {
   if (toolName === "GetAgent") return failed ? "Agent inspection failed" : "Inspected agent";
   if (toolName === "ListModelProviders") return failed ? "Provider list failed" : "Listed model providers";
   if (toolName === "ListProviderModels") return failed ? "Model list failed" : "Listed provider models";
+  if (toolName === "AdvisoryDecision") return failed ? "Advisory decision failed" : "Advisory decision";
   if (toolName === "CreateTimer") return failed ? "Timer creation failed" : "Created timer";
   if (toolName === "ListTimers") return failed ? "Timer list failed" : "Listed timers";
   if (toolName === "GetTimer") return failed ? "Timer lookup failed" : "Timer";
@@ -1776,7 +1816,12 @@ function turnTriggerLabel(messageKind: string): string | undefined {
 function messageEnvelopeProjection(
   payload: Record<string, unknown> | undefined,
   messagesById?: Record<string, RuntimeMessageEnvelope>,
-): { origin: "operator" | "runtime"; body: string; senderName?: string } | undefined {
+): {
+  origin: "operator" | "runtime";
+  body: string;
+  senderName?: string;
+  routingContext?: RuntimeMessageRoutingContext;
+} | undefined {
   if (!payload) return undefined;
   const source = hydratedMessageForPayload(payload, messagesById) ?? payload;
   const origin = asRecord(source.origin);
@@ -1784,10 +1829,57 @@ function messageEnvelopeProjection(
   const senderName =
     originKind === "operator" ? stringField(origin, "actor_display_name")?.trim() || undefined : undefined;
   const body = asRecord(source.body);
+  const routingContext = messageRoutingContext(source.routing_context ?? payload.routing_context);
   return {
     origin: originKind === "operator" ? "operator" : "runtime",
     body: messageBodyText(body),
     senderName,
+    routingContext,
+  };
+}
+
+function messageRoutingContext(value: unknown): RuntimeMessageRoutingContext | undefined {
+  const record = asRecord(value);
+  const messageId = stringField(record, "message_id");
+  const recipientAgentId = stringField(record, "recipient_agent_id");
+  if (!messageId || !recipientAgentId) return undefined;
+  return {
+    message_id: messageId,
+    sender_agent_id: stringField(record, "sender_agent_id"),
+    recipient_agent_id: recipientAgentId,
+    reply_to_agent_id: stringField(record, "reply_to_agent_id"),
+    correlation_id: stringField(record, "correlation_id"),
+    in_reply_to_message_id: stringField(record, "in_reply_to_message_id"),
+    original_sender_agent_id: stringField(record, "original_sender_agent_id"),
+    original_reply_to_agent_id: stringField(record, "original_reply_to_agent_id"),
+  };
+}
+
+function routingContextDetail(
+  routingContext: RuntimeMessageRoutingContext | undefined,
+): AgentTimelineItemDetail | undefined {
+  if (!routingContext) return undefined;
+  const forwarded =
+    routingContext.original_sender_agent_id || routingContext.original_reply_to_agent_id;
+  return {
+    label: "Message routing",
+    text: compactJoin([
+      routingContext.sender_agent_id ? `sender: ${routingContext.sender_agent_id}` : "sender: unknown",
+      `recipient: ${routingContext.recipient_agent_id}`,
+      routingContext.reply_to_agent_id ? `reply: ${routingContext.reply_to_agent_id}` : undefined,
+      routingContext.correlation_id ? `correlation: ${routingContext.correlation_id}` : undefined,
+      routingContext.in_reply_to_message_id
+        ? `in reply to: ${routingContext.in_reply_to_message_id}`
+        : undefined,
+      forwarded ? "forwarded" : undefined,
+      routingContext.original_sender_agent_id
+        ? `original sender: ${routingContext.original_sender_agent_id}`
+        : undefined,
+      routingContext.original_reply_to_agent_id
+        ? `original reply target: ${routingContext.original_reply_to_agent_id}`
+        : undefined,
+    ]),
+    tone: "data",
   };
 }
 

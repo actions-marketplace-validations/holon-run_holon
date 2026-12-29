@@ -6,6 +6,15 @@ status: draft
 
 # RFC: Tool Result Envelope
 
+> Historical surface note (#3534 M2): `TaskOutput` examples below describe the
+> former model tool, not a currently callable tool. The retained HTTP task-output
+> DTO and runtime result/capture services still use bounded output projections.
+> Current models inspect `TaskStatus`, read runtime-confirmed command files in
+> bounded ranges, observe bounded `holon tail --agent` progress, and wait through
+> `WaitFor(wake=task_result, resource=<task_id>, delivery=...)` / re-entry.
+> The former model/CLI `block`/`timeout_ms` short wait is not replaced by tail.
+> See [Agent output observation](agent-output-observation.md).
+
 ## Summary
 
 Holon should treat tool results as a dual-surface contract.
@@ -67,6 +76,16 @@ bad options:
 - let each tool family retain its own typed `result` shape
 - let each tool family define a stable model-visible rendering convention
 
+### WaitFor continuation receipts
+
+`WaitFor` successful result payloads carry a stable `continuation` value:
+`continue_turn`, `yield_and_wait`, or `yield_and_reenter`. Preserve it, the
+existing disposition, and exact task/result identities in budgeted receipts
+and durable tool evidence. This describes the lifecycle result; it does not
+replace runtime scheduling gates. A deferred `awaiting_final_report` is not a
+settled wait and does not assert a successful continuation. See
+[scheduler wait state](scheduler-wait-state.md#agent-facing-waitfor).
+
 ## Non-goals
 
 - do not make every tool's inner `result` payload identical
@@ -106,6 +125,12 @@ The canonical envelope should have this shape:
   "tool_name": "ExecCommand",
   "status": "success",
   "summary_text": "command exited with status 0",
+  "input_coercion": {
+    "kind": "unwrap_tool_input_envelope",
+    "envelope_key": "arguments",
+    "outer_keys": ["arguments", "max_output_tokens"],
+    "inner_keys": ["cmd"]
+  },
   "result": {},
   "error": null
 }
@@ -133,6 +158,25 @@ The same canonical envelope should be used for errors:
 ```
 
 This canonical envelope is the shared semantic record Holon keeps internally.
+
+### `input_coercion`
+
+`input_coercion` is optional canonical receipt metadata. It records a safe,
+semantics-preserving input recovery that was required before a tool could parse
+and execute successfully.
+
+For `unwrap_tool_input_envelope`, the receipt records only:
+
+- the recognized envelope key
+- the outer object keys
+- the inner object keys
+
+It must not record input values. If the original input already matches the
+published schema, recovery is ambiguous, or the recovered candidate still
+fails strict typed parsing, `input_coercion` must be absent.
+
+This metadata does not relax the tool schema. Unknown fields remain errors, and
+tools should keep strict typed parsing as the final acceptance boundary.
 It is not, by itself, a requirement that the model-visible rendering must be
 JSON.
 
@@ -471,6 +515,7 @@ preserve:
 - `tool_name`
 - `status`
 - `summary_text`
+- `input_coercion`, when present
 - `error`
 
 For errors, Holon should also preserve:
@@ -485,20 +530,75 @@ If `error.details` is too large, Holon may truncate or summarize only
 
 ### Prefer Head And Tail For Logs
 
-For log-like payloads such as stdout, stderr, test output, and task logs, Holon
-should prefer a head-and-tail preview rather than only keeping the prefix.
+For log-like payloads such as `ExecCommand` / `ExecCommandBatch` `stdout`,
+`stderr`, test output, and task logs, Holon renders a line-aligned adaptive
+head-and-tail model receipt rather than only keeping a fixed prefix:
 
-The preview should make the cut explicit, for example:
+- **Exit-code adaptive budget ratio**: `exit_status == Some(0)` allocates
+  **70% Head + 30% Tail**; `exit_status != Some(0)` allocates
+  **25% Head + 75% Tail** so failing compilation/test stacks retain tail errors.
+  When the full stream fits inside the model budget, Holon renders one
+  continuous section without splitting into Head/Tail.
+- **1-based complete-line boundaries**: Truncation prefers `\n` line boundaries
+  so Head and Tail contain complete original lines (merging into one continuous
+  section if Head and Tail ranges overlap or are adjacent), with explicit
+  1-based inclusive line ranges and full stream totals:
 
 ```text
-<first lines>
-...
-[output truncated: showing first N and last M lines]
-...
-<last lines>
+Process exited with code 101
+Output truncated (stdout: 680 lines, 42500 chars). Full output saved to artifacts.
+
+stdout head (lines 1-45 of 680):
+<complete lines 1..=45>
+
+stdout tail (lines 560-680 of 680):
+<complete lines 560..=680>
+
+Artifacts:
+/.../tool-artifacts/exec-command-stdout-xxx.log
 ```
 
-This helps the agent see both command setup and final failure context.
+- **Long single-line fallback**: Only when a single line itself exceeds the
+  segment budget and cannot cut at least one complete line on a `\n` boundary
+  does Holon truncate on a Unicode scalar (`char`) boundary and annotate the
+  character range (for example,
+  `stdout head (line 1 of 1, partial line chars 0..3200 of 50000):`).
+
+### Separate Model Rendering From Persisted Command Envelopes
+
+For completed `ExecCommand` and `ExecCommandBatch` streams:
+
+- Under the default output budget, streams with `<= 1,024 chars` remain inline
+  in `stdout_preview` / `stderr_preview` without creating an artifact file. An
+  explicit positive `max_output_tokens` tighter than the default lowers the
+  per-stream spill threshold and preview cap accordingly (`max_output_tokens=0`
+  is treated as unspecified and falls back to the default).
+- Streams exceeding the spill threshold (or exceeding the command output
+  retention bound) spill their captured raw UTF-8 stream once to
+  `tool-artifacts/exec-command-{stdout|stderr}-<uuid>.log`, referenced through
+  `artifacts` + `stdout_artifact` / `stderr_artifact`. Streams within
+  `retention_bytes` (8 MiB default) are persisted in full from byte 0; streams
+  exceeding `retention_bytes` retain a retention-bounded tail in the artifact
+  while preserving exact `total_lines` / `total_chars` and the true head
+  preview.
+- Current-round model rendering (`render_for_model` ->
+  `TurnRoundRecord.tool_results`) renders directly from the complete in-memory
+  stream under the turn's tool output budget (default `2,500 tokens`), keeping
+  same-turn uncompacted rounds byte-identical for KV prefix cache reuse. When
+  rendering from a persisted prefix preview without an in-memory full stream,
+  mid-line preview cuts are not labeled as complete lines and legacy rows
+  without total metadata report totals as unknown.
+- Persisted envelopes (`tool_executions.payload_json` and
+  `TurnRoundRecord.tool_result_envelopes`) store a `<= 512 chars` contiguous
+  prefix preview per spilled stream plus optional `stdout_total_lines` /
+  `stdout_total_chars` / `stderr_total_lines` / `stderr_total_chars` metadata.
+  Single-command envelopes stay `<= 4,096 chars` so duplicate
+  `tool-result-*.log` JSON spills are avoided; multi-item `ExecCommandBatch`
+  envelopes dynamically shrink spilled previews toward `<= 4,096 chars` (and
+  if a large batch's structural metadata alone still exceeds `4,096 chars`,
+  `attach_result_recovery` writes the canonical batch envelope recovery artifact
+  without duplicating full spilled stream bodies) while TUI/Web previews,
+  `MemoryGet`, and `pending_artifact_deletions` retention remain compatible.
 
 ### Prefer Textual Receipts For Command-Family Rendering
 
@@ -756,6 +856,11 @@ That means:
 The provider-facing tool-result string may differ from the canonical envelope's
 JSON serialization as long as both are derived from the same canonical result.
 
+A provider-visible tool call must produce exactly one provider-visible tool
+result in conversation history. Internal lifecycle changes, including promotion
+from a deferred receipt to a terminal tool execution state, remain runtime
+facts and must not be projected as a second result for the same tool call ID.
+
 ## Compaction Contract
 
 The canonical result gives deterministic compaction rules:
@@ -811,15 +916,16 @@ out-of-scope, or legacy preview-only stream sources retain their evidence with
 Use explicit stdout/stderr refs for stream recovery.
 
 Read artifacts with existing authorized `ExecCommand`/`ExecCommandBatch` calls.
-Use bounded line ranges for line-oriented material. For long single lines or
-exact reconstruction, use Unicode scalar offsets: Python's
+Use bounded 1-based line ranges (e.g. `sed -n 'A,Bp'`) for line-oriented
+material, matching the 1-based `lines A-B of Total` headers in truncated command
+receipts. For long single lines (annotated with `partial line chars start..end`)
+or exact reconstruction, use Unicode scalar offsets: Python's
 `open(path, encoding="utf-8", newline="").read()[start:end]`, written with
 `sys.stdout.write` without adding a newline. Offsets are zero-based and the end
-is exclusive. Command previews are contiguous prefixes of raw captured streams,
-including whitespace. A shortened model receipt reports the actual displayed
-prefix range; continue at `start + shown_chars`, not the originally requested
-end. These ranges describe command output, so arbitrary transformations in a
-shell command do not imply a source-file offset mapping.
+is exclusive. Persisted `stdout_preview`/`stderr_preview` fields remain
+contiguous prefixes of raw captured streams, including whitespace. These ranges
+describe command output, so arbitrary transformations in a shell command do not
+imply a source-file offset mapping.
 
 Artifacts retain existing local access and lifecycle rules, not public download
 access. Missing or removed artifacts are ordinary read failures. Source content

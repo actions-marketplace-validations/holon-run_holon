@@ -8,11 +8,13 @@
 // provider implementations and shared harness helpers have been moved to
 // runtime_providers.rs and runtime_helpers.rs respectively.
 
+use crate::support::runtime_helpers::ready_agent_summary;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use async_trait::async_trait;
 use chrono::Utc;
 use holon::{
@@ -38,8 +40,9 @@ use holon::{
     },
 };
 use serde_json::json;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 
+use holon_domain::{WaitConditionStatus, WakeSource};
 use tokio::time::{sleep, timeout, Duration, Instant};
 
 use crate::support::runtime_helpers::{
@@ -61,6 +64,493 @@ use crate::support::{
 
 // ============================================================================
 // Runtime tasks domain test support
+
+pub(crate) fn read_confirmed_command_output(task: &serde_json::Value) -> Result<String> {
+    let capture: holon::types::CommandTaskOutputCaptureSnapshot =
+        serde_json::from_value(task["command"]["output_capture"].clone())?;
+    assert_eq!(
+        capture.failure_code, None,
+        "TaskStatus must confirm command output capture succeeded"
+    );
+    let path = task["command"]["output_path"]
+        .as_str()
+        .expect("TaskStatus must confirm the command output path");
+    let mut output = String::new();
+    std::fs::File::open(path)?
+        .take(4096)
+        .read_to_string(&mut output)?;
+    Ok(output)
+}
+
+/// Drives the model through an exact-handle wait instead of retrieving output.
+pub(crate) struct TaskResultReentryProvider {
+    delegate: Arc<dyn AgentProvider>,
+    task_id: Mutex<Option<String>>,
+    requests: Mutex<Vec<String>>,
+    child_release: Notify,
+}
+
+impl TaskResultReentryProvider {
+    pub(crate) fn new(delegate: Arc<dyn AgentProvider>) -> Self {
+        Self {
+            delegate,
+            task_id: Mutex::new(None),
+            requests: Mutex::new(Vec::new()),
+            child_release: Notify::new(),
+        }
+    }
+
+    pub(crate) async fn captured_requests(&self) -> Vec<String> {
+        self.requests.lock().await.clone()
+    }
+
+    /// Observation budget for this helper. On 2-core CI runners under shard
+    /// load, the exact-handle WaitFor record can become visible well past the
+    /// old 30s budget (#3879); only slow paths pay for the larger window.
+    const OBSERVE_RESULT_WINDOW: Duration = Duration::from_secs(60);
+
+    /// Budget for the interleaved-injection chain alone (#5063 review):
+    /// observing the committed wait registration, enqueueing the child
+    /// running update, and confirming that commit. It must not share a
+    /// window with the reentry wait — under 2-core shard load a slow
+    /// injection otherwise consumes the reentry budget and produces a false
+    /// red with `provider requests observed: Some(1)` (the Rust Test (misc)
+    /// failure on head 08eb53043).
+    const INJECTION_COMMIT_WINDOW: Duration = Duration::from_secs(60);
+    /// Budget for observing the parent reentry, counted only after the
+    /// injection chain (when present) has fully committed (#5063 review).
+    const REENTRY_WINDOW: Duration = Duration::from_secs(60);
+    /// One read → enqueue → confirm attempt inside the injection window;
+    /// a stale running-update projection is retried on a fresh snapshot.
+    const INJECTION_ATTEMPT_WINDOW: Duration = Duration::from_secs(10);
+
+    pub(crate) async fn observe_result(
+        self: &Arc<Self>,
+        runtime: &holon::runtime::RuntimeHandle,
+        task_id: &str,
+        expected: &str,
+    ) -> Result<()> {
+        self.observe_result_inner(runtime, task_id, expected, false)
+            .await
+    }
+
+    fn running_update_envelope(task: &holon::types::TaskRecord) -> MessageEnvelope {
+        // A duplicate identical running record is a no-op at the reducer; the
+        // interleaved update must be a real committed change to the child
+        // task record so it publishes a Work delta while the parent's WaitFor
+        // registration mutation is open (#5044).
+        let mut task = task.clone();
+        let mut detail = task.detail.clone().unwrap_or_else(|| json!({}));
+        if let Some(object) = detail.as_object_mut() {
+            object.insert(
+                "interleaved_running_note".to_string(),
+                json!("child progress update interleaved with parent settlement"),
+            );
+        }
+        task.detail = Some(detail);
+        task.summary = Some("child running: interleaved #5044 update".into());
+        MessageEnvelope {
+            work_item_id: task.work_item_id.clone(),
+            metadata: Some(json!({
+                "task_id": task.id,
+                "task_created_at": task.created_at.to_rfc3339(),
+                "task_kind": "child_agent_task",
+                "task_status": "running",
+                "task_summary": task.summary,
+                "task_detail": task.detail,
+                "task_recovery": task.recovery,
+            })),
+            ..MessageEnvelope::new(
+                "default",
+                MessageKind::TaskStatus,
+                MessageOrigin::Task {
+                    task_id: task.id.clone(),
+                },
+                AuthorityClass::OperatorInstruction,
+                Priority::Background,
+                MessageBody::Text {
+                    text: "child agent task started: interleaved running update".to_string(),
+                },
+            )
+            .with_admission(
+                MessageDeliverySurface::TaskRejoin,
+                AdmissionContext::RuntimeOwned,
+            )
+        }
+    }
+
+    /// Same observation flow as `observe_result`, but deterministically
+    /// interleaves a committed child running update between the parent
+    /// wait registration commit and the parent settlement read (#5044):
+    /// the update is enqueued only after the WaitFor registration has
+    /// committed inside the tool executor (observed as an Active wait
+    /// condition carrying the exact task resource), so the committed
+    /// running update always lands inside the boundary this regression
+    /// targets — never before the WaitFor tool call exists.
+    pub(crate) async fn observe_result_with_interleaved_running_update(
+        self: &Arc<Self>,
+        runtime: &holon::runtime::RuntimeHandle,
+        task_id: &str,
+        expected: &str,
+    ) -> Result<()> {
+        self.observe_result_inner(runtime, task_id, expected, true)
+            .await
+    }
+
+    async fn observe_result_inner(
+        self: &Arc<Self>,
+        runtime: &holon::runtime::RuntimeHandle,
+        task_id: &str,
+        expected: &str,
+        inject_running_update: bool,
+    ) -> Result<()> {
+        *self.task_id.lock().await = Some(task_id.into());
+        runtime
+            .enqueue(MessageEnvelope::new(
+                "default",
+                MessageKind::OperatorPrompt,
+                MessageOrigin::Operator {
+                    actor_id: None,
+                    actor_display_name: None,
+                },
+                AuthorityClass::OperatorInstruction,
+                Priority::Normal,
+                MessageBody::Text {
+                    text: format!("Wait for the exact task result: {task_id}"),
+                },
+            ))
+            .await?;
+        let mut injector: Option<tokio::task::JoinHandle<anyhow::Result<()>>> = None;
+        if inject_running_update {
+            let provider = self.clone();
+            let runtime = runtime.clone();
+            let task_id = task_id.to_string();
+            injector = Some(tokio::spawn(async move {
+                // Deterministic #5044 sync point (#5063 review): fire only
+                // after the WaitFor registration has committed inside the
+                // tool executor — observed as an Active wait condition
+                // carrying the exact task resource — so the committed child
+                // running update lands strictly after registration and
+                // before the settlement read. The provider request count is
+                // NOT a tool-execution boundary: it is already true at the
+                // start of the parent's first provider call, before the
+                // model has returned the WaitFor tool call.
+                wait_until_async_for(
+                    Self::INJECTION_COMMIT_WINDOW,
+                    {
+                        let runtime = runtime.clone();
+                        let task_id = task_id.clone();
+                        move || {
+                            let runtime = runtime.clone();
+                            let task_id = task_id.clone();
+                            async move {
+                                Ok(runtime.storage().read_recent_wait_conditions(50)?.iter().any(
+                                    |condition| {
+                                        condition.status == WaitConditionStatus::Active
+                                            && condition.subject_ref.as_deref()
+                                                == Some(task_id.as_str())
+                                    },
+                                ))
+                            }
+                        }
+                    },
+                )
+                .await
+                .map_err(|err| {
+                    let observed = runtime
+                        .storage()
+                        .read_recent_wait_conditions(50)
+                        .map(|conditions| {
+                            conditions
+                                .iter()
+                                .map(|condition| {
+                                    format!(
+                                        "{:?}[{:?}](subject={})",
+                                        condition.kind,
+                                        condition.status,
+                                        condition.subject_ref.as_deref().unwrap_or_default()
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        })
+                        .unwrap_or_else(|read_err| {
+                            format!("<recent wait conditions unavailable: {read_err}>")
+                        });
+                    err.context(format!(
+                        "no committed WaitFor registration for task {task_id} observed within {:?}; recent wait conditions: [{observed}]",
+                        Self::INJECTION_COMMIT_WINDOW
+                    ))
+                })?;
+                // Inject after registration has committed; the child result
+                // stays held until the committed update is confirmed below,
+                // so the parent cannot settle before the interleaved update
+                // is durable.
+                //
+                // The running update carries a full task-record projection,
+                // so a concurrent writer that commits between the record
+                // read and the reducer apply can make the update stale and
+                // silently dropped (observed under 2-core contention as a
+                // record that never gains the note). Retry the
+                // read → enqueue → confirm cycle on a fresh record snapshot
+                // within the bounded injection window.
+                let injection_deadline = Instant::now() + Self::INJECTION_COMMIT_WINDOW;
+                let mut attempt = 0u32;
+                let committed = loop {
+                    attempt += 1;
+                    let task = runtime.task_record(&task_id).await?.ok_or_else(|| {
+                        anyhow::anyhow!("interleaved running update: task {task_id} not found")
+                    })?;
+                    runtime
+                        .enqueue(Self::running_update_envelope(&task))
+                        .await?;
+                    match wait_until_async_for(Self::INJECTION_ATTEMPT_WINDOW, {
+                        let runtime = runtime.clone();
+                        let task_id = task_id.clone();
+                        move || {
+                            let runtime = runtime.clone();
+                            let task_id = task_id.clone();
+                            async move {
+                                Ok(runtime.task_record(&task_id).await?.is_some_and(|task| {
+                                    task.detail
+                                        .as_ref()
+                                        .and_then(|detail| detail.get("interleaved_running_note"))
+                                        .is_some()
+                                }))
+                            }
+                        }
+                    })
+                    .await
+                    {
+                        Ok(()) => break Ok(true),
+                        Err(_) if Instant::now() < injection_deadline => continue,
+                        Err(err) => {
+                            let task_state = runtime
+                                .task_record(&task_id)
+                                .await
+                                .ok()
+                                .flatten()
+                                .map(|task| {
+                                    format!(
+                                        "status={:?} summary={:?} detail_keys={:?}",
+                                        task.status,
+                                        task.summary,
+                                        task.detail
+                                            .as_ref()
+                                            .and_then(|detail| detail.as_object())
+                                            .map(|object| object
+                                                .keys()
+                                                .cloned()
+                                                .collect::<Vec<_>>())
+                                    )
+                                })
+                                .unwrap_or_else(|| "<task record unavailable>".into());
+                            break Err(err.context(format!(
+                                "interleaved running update for task {task_id} did not commit within {:?} after {attempt} attempts; observed task state: {task_state}",
+                                Self::INJECTION_COMMIT_WINDOW
+                            )));
+                        }
+                    }
+                };
+                committed?;
+                provider.child_release.notify_one();
+                Ok(())
+            }));
+        }
+        eventually_for(Self::OBSERVE_RESULT_WINDOW, || {
+            Ok(runtime
+                .storage()
+                .read_recent_tool_executions(20)?
+                .iter()
+                .any(|record| record.tool_name == "WaitFor" && record.input["resource"] == task_id))
+        })
+        .await
+        .map_err(|err| {
+            // Near-miss evidence: distinguish a slow-but-progressing pipeline
+            // from a stuck one when the budget is exhausted.
+            let observed = runtime
+                .storage()
+                .read_recent_tool_executions(20)
+                .map(|records| {
+                    records
+                        .iter()
+                        .map(|record| {
+                            format!(
+                                "{}[{:?}](resource={})",
+                                record.tool_name,
+                                record.status,
+                                record
+                                    .input
+                                    .get("resource")
+                                    .map(|value| value.to_string())
+                                    .unwrap_or_default()
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_else(|read_err| {
+                    format!("<recent tool executions unavailable: {read_err}>")
+                });
+            err.context(format!(
+                "no exact-handle WaitFor tool execution for task {task_id} observed within {:?}; recent tool executions: [{observed}]",
+                Self::OBSERVE_RESULT_WINDOW
+            ))
+        })?;
+        // The injection chain is a first-class participant with its own
+        // budget (#5063 review): await its full commit before starting the
+        // reentry window, so a slow injection can never consume the reentry
+        // budget and turn the acceptance false-red.
+        if let Some(injector) = injector.take() {
+            injector.await.map_err(|err| {
+                anyhow::anyhow!("interleaved running injector task panicked: {err}")
+            })??;
+        } else {
+            // Release the held child result for plain reentry tests only.
+            self.child_release.notify_one();
+        }
+        wait_until_async_for(Self::REENTRY_WINDOW, || {
+            let provider = self.clone();
+            let runtime = runtime.clone();
+            async move {
+                Ok(provider.requests.lock().await.len() >= 2
+                    && runtime
+                        .recent_briefs(10)
+                        .await?
+                        .iter()
+                        .any(|brief| brief.text == "exact task result observed"))
+            }
+        })
+        .await
+        .map_err(|err| {
+            let observed_requests = self
+                .requests
+                .try_lock()
+                .map(|requests| requests.len())
+                .ok();
+            err.context(format!(
+                "exact task result reentry not observed within {:?}; provider requests observed: {observed_requests:?}",
+                Self::REENTRY_WINDOW
+            ))
+        })?;
+        let requests = self.requests.lock().await;
+        let reentry = &requests[1];
+        let results = runtime
+            .storage()
+            .read_recent_messages(20)?
+            .into_iter()
+            .filter(|message| {
+                message.kind == MessageKind::TaskResult
+                    && message.task_id.as_deref() == Some(task_id)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            results.len(),
+            1,
+            "the exact task must have one original result"
+        );
+        assert!(
+            !requests[0].contains(expected),
+            "result text must arrive through task-result reentry, not the initial prompt"
+        );
+        assert!(
+            (reentry.contains("[TaskResult]")
+                || reentry.contains("\"delivery_surface\":\"task_rejoin\"")
+                || reentry.contains("- result_identity: "))
+                && reentry.contains(task_id)
+                && reentry.contains(&results[0].id)
+                && reentry.contains(expected),
+            "exact task result must reach the model: {reentry}"
+        );
+        let records = runtime.storage().read_recent_tool_executions(20)?;
+        assert!(records.iter().any(|record| {
+            record.tool_name == "WaitFor"
+                && record.input["wake"] == "task_result"
+                && record.input["resource"] == task_id
+        }));
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl AgentProvider for TaskResultReentryProvider {
+    async fn complete_turn(&self, request: ProviderTurnRequest) -> Result<ProviderTurnResponse> {
+        if request
+            .prompt_frame
+            .cache
+            .as_ref()
+            .is_some_and(|cache| cache.agent_id != "default")
+        {
+            // Do not let the child's automatic result outrun the exact-handle wait.
+            self.child_release.notified().await;
+            return self.delegate.complete_turn(request).await;
+        }
+        let Some(task_id) = self.task_id.lock().await.clone() else {
+            return self.delegate.complete_turn(request).await;
+        };
+        assert!(request.tools.iter().any(|tool| tool.name == "WaitFor"));
+        assert!(!request.tools.iter().any(|tool| tool.name == "TaskOutput"));
+        let mut requests = self.requests.lock().await;
+        requests.push(
+            request
+                .conversation
+                .iter()
+                .rev()
+                .filter_map(|message| match message {
+                    ConversationMessage::UserText(text) => Some(text.clone()),
+                    ConversationMessage::UserBlocks(blocks) => Some(
+                        blocks
+                            .iter()
+                            .map(|block| block.text.as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    ),
+                    _ => None,
+                })
+                .find_map(|text| {
+                    let (_, input) = text.split_once("## current_input\n")?;
+                    let mut observed = input.split("\n## ").next().unwrap().to_owned();
+                    if let Some((_, pending)) = text.split_once("## pending_task_results\n") {
+                        observed.push_str("\n## pending_task_results\n");
+                        observed.push_str(pending.split("\n## ").next().unwrap());
+                    }
+                    Some(observed)
+                })
+                .expect("the task-result continuation must have a current-input section"),
+        );
+        let call = requests.len();
+        drop(requests);
+        let blocks = match call {
+            1 => vec![ModelBlock::ToolUse {
+                id: "wait-exact-task-result".into(),
+                name: "WaitFor".into(),
+                input: json!({
+                    "wake": "task_result",
+                    "resource": task_id,
+                    "delivery": "silent",
+                    "reason": "observe the exact task result"
+                }),
+                kind: holon::provider::ModelToolCallKind::Function,
+                provider_data: None,
+            }],
+            2 => vec![ModelBlock::Text {
+                text: "exact task result observed".into(),
+            }],
+            _ => anyhow::bail!("unexpected task-result provider call {call}"),
+        };
+        Ok(ProviderTurnResponse {
+            normalized_token_usage: None,
+            blocks,
+            stop_reason: None,
+            input_tokens: 10,
+            output_tokens: 5,
+            cache_usage: None,
+            provider_message_id: None,
+            provider_request_id: None,
+            request_diagnostics: None,
+        })
+    }
+}
 
 struct SleepThenRecordTaskResultProvider {
     requests: Mutex<Vec<String>>,
@@ -89,6 +579,7 @@ impl AgentProvider for SleepThenRecordTaskResultProvider {
 
         match call {
             1 => Ok(ProviderTurnResponse {
+                normalized_token_usage: None,
                 blocks: vec![ModelBlock::ToolUse {
                     id: "sleep-1".into(),
                     name: "Sleep".into(),
@@ -96,6 +587,7 @@ impl AgentProvider for SleepThenRecordTaskResultProvider {
                         "reason": "wait for background command result"
                     }),
                     kind: holon::provider::ModelToolCallKind::Function,
+                    provider_data: None,
                 }],
                 stop_reason: None,
                 input_tokens: 10,
@@ -106,6 +598,7 @@ impl AgentProvider for SleepThenRecordTaskResultProvider {
                 request_diagnostics: None,
             }),
             2 => Ok(ProviderTurnResponse {
+                normalized_token_usage: None,
                 blocks: vec![ModelBlock::Text {
                     text: "background command result observed".into(),
                 }],
@@ -144,7 +637,7 @@ pub async fn background_task_rejoins_main_session() -> Result<()> {
         )
         .await?;
 
-    let summary = runtime.agent_summary().await?;
+    let summary = ready_agent_summary(&runtime).await?;
     assert_ne!(summary.agent.status, AgentStatus::AwaitingTask);
     assert_eq!(summary.closure.outcome, ClosureOutcome::Completed);
     assert_eq!(summary.closure.waiting_reason, None);
@@ -264,12 +757,20 @@ pub async fn background_command_task_result_wakes_sleeping_agent_via_canonical_l
 
 struct FastPathWaitProvider {
     requests: Mutex<Vec<String>>,
+    release_path: PathBuf,
+    wait_task_id: Mutex<Option<String>>,
+    wait_request_entered: Notify,
+    allow_wait: Notify,
 }
 
 impl FastPathWaitProvider {
-    fn new() -> Self {
+    fn new(release_path: PathBuf) -> Self {
         Self {
             requests: Mutex::new(Vec::new()),
+            release_path,
+            wait_task_id: Mutex::new(None),
+            wait_request_entered: Notify::new(),
+            allow_wait: Notify::new(),
         }
     }
 
@@ -305,6 +806,7 @@ impl AgentProvider for FastPathWaitProvider {
         };
         let response = |blocks: Vec<ModelBlock>| {
             Ok(ProviderTurnResponse {
+                normalized_token_usage: None,
                 blocks,
                 stop_reason: None,
                 input_tokens: 10,
@@ -320,32 +822,44 @@ impl AgentProvider for FastPathWaitProvider {
                 id: "fastpath-exec".into(),
                 name: "ExecCommand".into(),
                 input: json!({
-                    "cmd": "sleep 3 && printf fastpath_e2e_done",
+                    "cmd": format!(
+                        "while [ ! -f '{}' ]; do sleep 0.01; done; printf fastpath_e2e_done",
+                        self.release_path.display()
+                    ),
                     "yield_time_ms": 500
                 }),
                 kind: holon::provider::ModelToolCallKind::Function,
+                provider_data: None,
             }]),
             2 => response(vec![ModelBlock::ToolUse {
                 id: "fastpath-hold".into(),
                 name: "ExecCommand".into(),
                 input: json!({
-                    "cmd": "sleep 6",
+                    "cmd": "true",
                     "yield_time_ms": 30000
                 }),
                 kind: holon::provider::ModelToolCallKind::Function,
+                provider_data: None,
             }]),
             3 => {
                 let task_id = first_task_id_in_tool_results(&request)
                     .expect("promoted task result should expose the task id");
+                *self.wait_task_id.lock().await = Some(task_id.clone());
+                self.wait_request_entered.notify_one();
+                timeout(Duration::from_secs(30), self.allow_wait.notified())
+                    .await
+                    .map_err(|_| anyhow::anyhow!("timed out waiting to issue fast-path WaitFor"))?;
                 response(vec![ModelBlock::ToolUse {
                     id: "fastpath-wait".into(),
                     name: "WaitFor".into(),
                     input: json!({
                         "reason": "wait for the completed check task",
                         "wake": "task_result",
+                        "delivery": "silent",
                         "resource": task_id
                     }),
                     kind: holon::provider::ModelToolCallKind::Function,
+                    provider_data: None,
                 }])
             }
             4 => response(vec![ModelBlock::Text {
@@ -356,15 +870,117 @@ impl AgentProvider for FastPathWaitProvider {
     }
 }
 
+pub async fn background_command_task_result_survives_runtime_exit() -> Result<()> {
+    let gate = tempfile::tempdir()?;
+    let release_path = gate.path().join("release");
+    let host =
+        RuntimeHost::new_with_provider(test_config(), Arc::new(StubProvider::new("ignored")))?;
+    let runtime = host.default_runtime().await?;
+    let agent_id = runtime.agent_state().await?.id;
+    let task = runtime
+        .schedule_command_task(
+            "complete after the runtime exits".into(),
+            CommandTaskSpec {
+                cmd: format!(
+                    "while [ ! -f '{}' ]; do sleep 0.01; done; printf runtime_exit_done",
+                    release_path.display()
+                ),
+                workdir: None,
+                shell: None,
+                login: true,
+                tty: false,
+                yield_time_ms: 500,
+                max_output_tokens: Some(256),
+                accepts_input: false,
+                terminal_reentry: true,
+            },
+            AuthorityClass::OperatorInstruction,
+        )
+        .await?;
+
+    eventually_for(Duration::from_secs(10), || {
+        let tasks = runtime.storage().latest_task_records()?;
+        Ok(tasks.iter().any(|record| {
+            record.id == task.id
+                && matches!(record.status, TaskStatus::Queued | TaskStatus::Running)
+        }))
+    })
+    .await
+    .context("task record did not become queued/running")?;
+
+    let unload = {
+        let host = host.clone();
+        let agent_id = agent_id.clone();
+        tokio::spawn(async move {
+            host.unload_runtime(&agent_id).await;
+        })
+    };
+    wait_until_async_for(Duration::from_secs(10), || {
+        let host = host.clone();
+        let agent_id = agent_id.clone();
+        async move { Ok(host.try_get_loaded_runtime(&agent_id).await.is_none()) }
+    })
+    .await
+    .context("runtime did not unload")?;
+    std::fs::write(&release_path, b"release")?;
+    unload.await.context("runtime unload task panicked")?;
+
+    eventually_for(Duration::from_secs(30), || {
+        let tasks = runtime.storage().latest_task_records()?;
+        let result_message = runtime
+            .storage()
+            .read_recent_messages(50)?
+            .into_iter()
+            .find(|message| {
+                message.kind == MessageKind::TaskResult
+                    && message.task_id.as_deref() == Some(task.id.as_str())
+            });
+        Ok(tasks
+            .iter()
+            .any(|record| record.id == task.id && record.status == TaskStatus::Completed)
+            && result_message.is_some())
+    })
+    .await
+    .context("terminal result was not durable")?;
+
+    let result_message = runtime
+        .storage()
+        .read_recent_messages(50)?
+        .into_iter()
+        .find(|message| {
+            message.kind == MessageKind::TaskResult
+                && message.task_id.as_deref() == Some(task.id.as_str())
+        })
+        .expect("runtime exit must preserve the task result message");
+    assert!(matches!(
+        &result_message.body,
+        MessageBody::Text { text } if text.contains("runtime_exit_done")
+    ));
+    let recovered = host.default_runtime().await?;
+    eventually_for(Duration::from_secs(30), || {
+        let entries = recovered.storage().latest_queue_entries()?;
+        Ok(entries.iter().any(|entry| {
+            entry.message_id == result_message.id
+                && entry.status == holon::types::QueueEntryStatus::Processed
+        }))
+    })
+    .await
+    .context("terminal result queue entry was not processed")?;
+    Ok(())
+}
+
 pub async fn late_terminal_task_wait_fast_path_wakes_agent_with_durable_wait() -> Result<()> {
-    let provider = Arc::new(FastPathWaitProvider::new());
+    let gate = tempfile::tempdir()?;
+    let release_path = gate.path().join("release");
+    let provider = Arc::new(FastPathWaitProvider::new(release_path.clone()));
     let host = RuntimeHost::new_with_provider(test_config(), provider.clone())?;
     let runtime = host.default_runtime().await?;
 
     // Deterministic fast-path shape: a command task is promoted to the
-    // background, completes while the turn is still running (the inline
-    // sleep holds the turn open), and only then does the model call
-    // WaitFor(task_result) on the already-terminal task
+    // background and remains gated until the third provider request has
+    // passed the P2 safe point. Hold that request until the terminal snapshot
+    // and canonical queued result are durable, then let the model call
+    // WaitFor(task_result) on the already-terminal, unconsumed task
     // (holon-run/holon#2743). The fast path must register a durable
     // Triggered wait and re-queue the exact result message so the sleeping
     // agent is woken with model reentry instead of a liveness_only reduce.
@@ -387,6 +1003,59 @@ pub async fn late_terminal_task_wait_fast_path_wakes_agent_with_durable_wait() -
     );
     runtime.enqueue(prompt).await?;
 
+    timeout(
+        Duration::from_secs(30),
+        provider.wait_request_entered.notified(),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("timed out waiting for the fast-path provider request"))?;
+    let task_id = provider
+        .wait_task_id
+        .lock()
+        .await
+        .clone()
+        .expect("third provider request should capture the exact task id");
+    std::fs::write(&release_path, b"release")?;
+    wait_until_async_for(Duration::from_secs(10), || async {
+        let Some(task) = runtime.task_record(&task_id).await? else {
+            return Ok(false);
+        };
+        if task.status != TaskStatus::Completed
+            || task
+                .detail
+                .as_ref()
+                .and_then(|detail| detail.get("terminal_snapshot_ready"))
+                .and_then(serde_json::Value::as_bool)
+                != Some(true)
+        {
+            return Ok(false);
+        }
+        let Some(result_message_id) = task.parent_message_id.as_deref() else {
+            return Ok(false);
+        };
+        let Some(result_message) = runtime.storage().read_message_by_id(result_message_id)? else {
+            return Ok(false);
+        };
+        Ok(result_message.kind == MessageKind::TaskResult
+            && result_message.task_id.as_deref() == Some(task_id.as_str())
+            && runtime
+                .storage()
+                .latest_queue_entries()?
+                .iter()
+                .any(|entry| {
+                    entry.message_id == result_message_id
+                        && entry.status == holon::types::QueueEntryStatus::Queued
+                }))
+    })
+    .await?;
+    let result_message_id = runtime
+        .task_record(&task_id)
+        .await?
+        .expect("terminal task should remain durable")
+        .parent_message_id
+        .expect("terminal task should reference its canonical result");
+    provider.allow_wait.notify_one();
+
     if wait_until_async_for(Duration::from_secs(30), || {
         let provider = provider.clone();
         async move { Ok(provider.captured_requests().await.len() >= 4) }
@@ -408,7 +1077,7 @@ pub async fn late_terminal_task_wait_fast_path_wakes_agent_with_durable_wait() -
         for task in runtime.storage().latest_task_records()? {
             eprintln!("DIAG task {} {:?}", task.id, task.status);
         }
-        let summary = runtime.agent_summary().await?;
+        let summary = ready_agent_summary(&runtime).await?;
         eprintln!(
             "DIAG closure {:?} waiting {:?}",
             summary.closure.outcome, summary.closure.waiting_reason
@@ -423,6 +1092,24 @@ pub async fn late_terminal_task_wait_fast_path_wakes_agent_with_durable_wait() -
     assert!(
         reentry_prompt.contains("fastpath_e2e_done"),
         "re-entry prompt should carry the task result: {reentry_prompt}"
+    );
+    eventually_for(Duration::from_secs(10), || {
+        let waits = runtime
+            .storage()
+            .latest_wait_conditions_for_agent("default")?;
+        Ok(waits.iter().any(|wait| {
+            wait.status == WaitConditionStatus::Resolved
+                && wait.wake_sources.iter().any(|source| {
+                    matches!(source, WakeSource::TaskResult { task_id: source_task_id } if source_task_id == &task_id)
+                })
+        }))
+    })
+    .await
+    .context("task-result wait condition was not resolved after re-entry")?;
+    assert_eq!(
+        provider.captured_requests().await.len(),
+        4,
+        "task-result wake should cause exactly one follow-up model turn"
     );
     let state = runtime.agent_state().await?;
     assert!(state
@@ -449,7 +1136,8 @@ pub async fn late_terminal_task_wait_fast_path_wakes_agent_with_durable_wait() -
             && event
                 .data
                 .get("trigger_message_id")
-                .is_some_and(serde_json::Value::is_string)
+                .and_then(serde_json::Value::as_str)
+                == Some(result_message_id.as_str())
     }));
     Ok(())
 }
@@ -592,7 +1280,7 @@ pub async fn tool_use_round_trip_executes_and_returns_result() -> Result<()> {
     assert_eq!(session.total_input_tokens, 200);
     assert_eq!(session.total_output_tokens, 100);
     assert_eq!(session.total_model_rounds, 2);
-    let summary = runtime.agent_summary().await?;
+    let summary = ready_agent_summary(&runtime).await?;
     assert_eq!(summary.token_usage.total.input_tokens, 200);
     assert_eq!(summary.token_usage.total.output_tokens, 100);
     assert_eq!(summary.token_usage.total.total_tokens, 300);
@@ -631,13 +1319,7 @@ pub async fn tool_use_round_trip_executes_and_returns_result() -> Result<()> {
         .expect("GetAgent output should contain envelope.result");
     let captured_summary: holon::types::GetAgentResult = serde_json::from_value(payload)?;
     assert_eq!(
-        captured_summary
-            .agent
-            .agent
-            .working_memory
-            .current_working_memory
-            .current_work_item_id,
-        None,
+        captured_summary.agent.agent.current_work_item_id, None,
         "GetAgent should not invent WorkItem focus mid-tool-loop"
     );
 
@@ -694,7 +1376,8 @@ pub async fn file_tools_can_modify_workspace_and_reenter_context() -> Result<()>
         )
         .await?;
     eventually_for(Duration::from_secs(10), || {
-        Ok(workspace.join("notes/result.txt").exists())
+        let path = workspace.join("notes/result.txt");
+        Ok(path.exists() && std::fs::read_to_string(path)? == "hello from holon\n")
     })
     .await?;
 
@@ -861,10 +1544,102 @@ pub async fn exec_command_reports_nonzero_exit_and_truncates_output() -> Result<
         assert!(!preview.contains("OUTPUT_END"));
     }
     assert_eq!(value["truncated"], true);
+    for (field, output) in [
+        ("stdout_artifact", &long_stdout),
+        ("stderr_artifact", &long_stderr),
+    ] {
+        let index = value[field].as_u64().expect("stream artifact index") as usize;
+        let path = value["artifacts"][index]["path"]
+            .as_str()
+            .expect("confirmed stream artifact path");
+        assert!(std::path::Path::new(path).is_absolute());
+        assert_eq!(std::fs::read_to_string(path)?, *output);
+    }
     assert!(envelope["summary_text"]
         .as_str()
         .expect("summary text should be present")
         .contains("command exited with status 7"));
+    Ok(())
+}
+
+pub async fn exec_command_recovers_known_input_envelope_and_reports_coercion() -> Result<()> {
+    let host =
+        RuntimeHost::new_with_provider(test_config(), Arc::new(StubProvider::new("ignored")))?;
+    attach_default_workspace(&host).await?;
+    let runtime = host.default_runtime().await?;
+    let registry = ToolRegistry::new(runtime.workspace_root());
+
+    let (result, record) = registry
+        .execute(
+            &runtime,
+            "default",
+            &AuthorityClass::OperatorInstruction,
+            &ToolCall {
+                id: "tool-exec-input-envelope".into(),
+                name: "ExecCommand".into(),
+                input: json!({
+                    "arguments": "{\"cmd\":\"printf envelope-ok\"}",
+                    "login": false,
+                    "max_output_tokens": "800"
+                }),
+            },
+        )
+        .await?;
+
+    assert!(!result.is_error());
+    assert_eq!(record.status, holon::types::ToolExecutionStatus::Success);
+    let envelope = parse_tool_result_value(&result)?;
+    assert_eq!(envelope["result"]["stdout_preview"], "envelope-ok");
+    assert_eq!(
+        envelope["result"]["command_diagnostics"]["effective_max_output_tokens"],
+        800
+    );
+    assert_eq!(
+        envelope["input_coercion"],
+        json!({
+            "kind": "unwrap_tool_input_envelope",
+            "envelope_key": "arguments",
+            "outer_keys": ["arguments", "login", "max_output_tokens"],
+            "inner_keys": ["cmd"]
+        })
+    );
+    assert!(!envelope["input_coercion"]
+        .to_string()
+        .contains("printf envelope-ok"));
+    Ok(())
+}
+
+pub async fn exec_command_rejects_ambiguous_input_envelopes_without_execution() -> Result<()> {
+    let host =
+        RuntimeHost::new_with_provider(test_config(), Arc::new(StubProvider::new("ignored")))?;
+    attach_default_workspace(&host).await?;
+    let runtime = host.default_runtime().await?;
+    let registry = ToolRegistry::new(runtime.workspace_root());
+    let marker = runtime.workspace_root().join("ambiguous-envelope-marker");
+    let command = format!("touch {}", marker.display());
+
+    let error = registry
+        .execute(
+            &runtime,
+            "default",
+            &AuthorityClass::OperatorInstruction,
+            &ToolCall {
+                id: "tool-exec-ambiguous-envelope".into(),
+                name: "ExecCommand".into(),
+                input: json!({
+                    "arguments": {"cmd": command},
+                    "params": {"cmd": command}
+                }),
+            },
+        )
+        .await
+        .expect_err("multiple input envelopes should stay invalid");
+    let error = error
+        .downcast_ref::<ToolError>()
+        .expect("invalid input should be a tool error");
+
+    assert_eq!(error.kind, "invalid_tool_input");
+    assert!(!marker.exists(), "rejected command must not execute");
     Ok(())
 }
 
@@ -1133,7 +1908,7 @@ pub async fn exec_command_spawn_failure_returns_shell_recovery_hint() -> Result<
         )
         .await
         .unwrap_err();
-    let tool_error = ToolError::from_anyhow(&error);
+    let tool_error = holon::tool::tool_error_from_anyhow(&error);
 
     assert_eq!(tool_error.kind, "command_spawn_failed");
     assert!(tool_error
@@ -1363,7 +2138,7 @@ pub async fn runtime_provider_failure_surfaces_failure_brief_and_transcript_entr
                 == Some(false)
     }));
 
-    let summary = runtime.agent_summary().await?;
+    let summary = ready_agent_summary(&runtime).await?;
     assert_eq!(summary.closure.outcome, ClosureOutcome::Failed);
     let state = runtime.agent_state().await?;
     let last_failure = state
@@ -1619,17 +2394,20 @@ pub async fn task_output_returns_completed_command_task_output() -> Result<()> {
             &AuthorityClass::OperatorInstruction,
             &ToolCall {
                 id: "tool-task-output-command".into(),
-                name: "TaskOutput".into(),
+                name: "TaskStatus".into(),
                 input: json!({ "task_id": task.id }),
             },
         )
         .await?;
     let value: serde_json::Value = parse_tool_result_payload(&result)?;
-    assert_eq!(value["retrieval_status"], "success");
+    assert_eq!(value["task"]["task_id"], task.id);
+    assert_eq!(value["task"]["status"], "completed");
     assert_eq!(value["task"]["kind"], "command_task");
-    assert_eq!(value["task"]["output_preview"], "managed_task_output");
-    assert_eq!(value["task"]["exit_status"], 0);
-    assert!(value["task"]["artifacts"][0]["path"].as_str().is_some());
+    assert_eq!(value["task"]["command"]["exit_status"], 0);
+    assert_eq!(
+        read_confirmed_command_output(&value["task"])?,
+        "managed_task_output"
+    );
     Ok(())
 }
 
@@ -1664,13 +2442,17 @@ pub async fn task_output_non_blocking_reports_running_command_task() -> Result<(
             &AuthorityClass::OperatorInstruction,
             &ToolCall {
                 id: "tool-task-output-running".into(),
-                name: "TaskOutput".into(),
-                input: json!({ "task_id": task.id, "block": false }),
+                name: "TaskStatus".into(),
+                input: json!({ "task_id": task.id }),
             },
         )
         .await?;
     let value: serde_json::Value = parse_tool_result_payload(&result)?;
-    assert_eq!(value["retrieval_status"], "not_ready");
+    assert_eq!(value["task"]["task_id"], task.id);
+    assert!(matches!(
+        value["task"]["status"].as_str(),
+        Some("queued" | "running")
+    ));
     assert_eq!(value["task"]["kind"], "command_task");
 
     runtime
@@ -1687,10 +2469,11 @@ pub async fn task_output_non_blocking_reports_running_command_task() -> Result<(
 }
 
 pub async fn task_output_waits_for_command_task_completion() -> Result<()> {
-    let host =
-        RuntimeHost::new_with_provider(test_config(), Arc::new(StubProvider::new("ignored")))?;
+    let provider = Arc::new(TaskResultReentryProvider::new(Arc::new(StubProvider::new(
+        "ignored",
+    ))));
+    let host = RuntimeHost::new_with_provider(test_config(), provider.clone())?;
     let runtime = host.default_runtime().await?;
-    let registry = ToolRegistry::new(runtime.workspace_root());
 
     let task = runtime
         .schedule_command_task(
@@ -1710,26 +2493,60 @@ pub async fn task_output_waits_for_command_task_completion() -> Result<()> {
         )
         .await?;
 
-    let (result, _) = registry
-        .execute(
-            &runtime,
-            "default",
-            &AuthorityClass::OperatorInstruction,
-            &ToolCall {
-                id: "tool-task-output-command".into(),
-                name: "TaskOutput".into(),
-                input: json!({ "task_id": task.id }),
+    provider.observe_result(&runtime, &task.id, "done").await?;
+    assert_eq!(
+        runtime.task_status_snapshot(&task.id).await?.status,
+        TaskStatus::Completed
+    );
+    Ok(())
+}
+
+pub async fn completed_command_result_reenters_after_original_queue_closes() -> Result<()> {
+    let provider = Arc::new(TaskResultReentryProvider::new(Arc::new(StubProvider::new(
+        "ignored",
+    ))));
+    let host = RuntimeHost::new_with_provider(test_config(), provider.clone())?;
+    let runtime = host.default_runtime().await?;
+    let task = runtime
+        .schedule_command_task(
+            "complete before the exact wait".into(),
+            CommandTaskSpec {
+                cmd: "printf done".into(),
+                workdir: None,
+                shell: Some("sh".into()),
+                login: false,
+                tty: false,
+                yield_time_ms: 10,
+                max_output_tokens: Some(256),
+                accepts_input: false,
+                terminal_reentry: false,
             },
+            AuthorityClass::OperatorInstruction,
         )
         .await?;
-    let value: serde_json::Value = parse_tool_result_payload(&result)?;
-    assert_eq!(value["retrieval_status"], "success");
-    assert_eq!(value["task"]["kind"], "command_task");
-    assert!(value["task"]["output_preview"]
-        .as_str()
-        .expect("command task output should be text")
-        .contains("done"));
-    assert!(value["task"]["artifacts"][0]["path"].is_string());
+    eventually_for(Duration::from_secs(30), || {
+        let result = runtime
+            .storage()
+            .read_recent_messages(20)?
+            .into_iter()
+            .find(|message| {
+                message.kind == MessageKind::TaskResult
+                    && message.task_id.as_deref() == Some(task.id.as_str())
+            });
+        let entries = runtime.storage().latest_queue_entries()?;
+        Ok(result.is_some_and(|result| {
+            entries.iter().any(|entry| {
+                entry.message_id == result.id
+                    && entry.status == holon::types::QueueEntryStatus::Processed
+            })
+        }))
+    })
+    .await?;
+    provider.observe_result(&runtime, &task.id, "done").await?;
+    assert!(
+        provider.requests.lock().await[1].contains("## pending_task_results\n"),
+        "late exact wait must receive the original result, not only its repair hint"
+    );
     Ok(())
 }
 
@@ -1775,6 +2592,14 @@ pub async fn task_input_delivers_stdin_to_managed_command_task() -> Result<()> {
     assert_eq!(input_value["bytes_written"], 6);
     assert_eq!(input_value["task"]["kind"], "command_task");
 
+    wait_until(|| {
+        Ok(runtime
+            .storage()
+            .latest_task_records()?
+            .iter()
+            .any(|record| record.id == task.id && record.status == TaskStatus::Completed))
+    })
+    .await?;
     let (result, _) = registry
         .execute(
             &runtime,
@@ -1782,14 +2607,18 @@ pub async fn task_input_delivers_stdin_to_managed_command_task() -> Result<()> {
             &AuthorityClass::OperatorInstruction,
             &ToolCall {
                 id: "tool-task-output-after-input".into(),
-                name: "TaskOutput".into(),
+                name: "TaskStatus".into(),
                 input: json!({ "task_id": task.id }),
             },
         )
         .await?;
     let value: serde_json::Value = parse_tool_result_payload(&result)?;
-    assert_eq!(value["retrieval_status"], "success");
-    assert_eq!(value["task"]["output_preview"], "heard:hello");
+    assert_eq!(
+        read_confirmed_command_output(&value["task"])?,
+        "heard:hello"
+    );
+    assert_eq!(value["task"]["task_id"], task.id);
+    assert_eq!(value["task"]["status"], "completed");
     Ok(())
 }
 
@@ -1797,7 +2626,6 @@ pub async fn task_output_times_out_for_long_running_task() -> Result<()> {
     let host =
         RuntimeHost::new_with_provider(test_config(), Arc::new(StubProvider::new("ignored")))?;
     let runtime = host.default_runtime().await?;
-    let registry = ToolRegistry::new(runtime.workspace_root());
 
     let task = runtime
         .schedule_command_task(
@@ -1817,25 +2645,17 @@ pub async fn task_output_times_out_for_long_running_task() -> Result<()> {
         )
         .await?;
 
-    let (result, _) = registry
-        .execute(
-            &runtime,
-            "default",
-            &AuthorityClass::OperatorInstruction,
-            &ToolCall {
-                id: "tool-task-output-timeout".into(),
-                name: "TaskOutput".into(),
-                input: json!({ "task_id": task.id, "timeout_ms": 50 }),
-            },
-        )
-        .await?;
-    let value: serde_json::Value = parse_tool_result_payload(&result)?;
-    assert_eq!(value["retrieval_status"], "timeout");
-    assert_eq!(value["task"]["kind"], "command_task");
+    // Blocking retrieval remains an internal/HTTP contract, not a model tool.
+    let output = runtime.task_output(&task.id, true, 50).await?;
+    assert_eq!(
+        output.retrieval_status,
+        holon::types::TaskOutputRetrievalStatus::Timeout
+    );
+    assert_eq!(output.task.kind, "command_task");
     assert!(
-        matches!(value["task"]["status"].as_str(), Some("queued" | "running")),
+        matches!(output.task.status, TaskStatus::Queued | TaskStatus::Running),
         "expected active command task status, got {:?}",
-        value["task"]["status"]
+        output.task.status
     );
 
     runtime
@@ -1912,14 +2732,14 @@ pub async fn task_output_prefers_terminal_task_record_over_stale_task_message() 
             &AuthorityClass::OperatorInstruction,
             &ToolCall {
                 id: "tool-task-output-stale-message".into(),
-                name: "TaskOutput".into(),
-                input: json!({ "task_id": task.id, "timeout_ms": 10 }),
+                name: "TaskStatus".into(),
+                input: json!({ "task_id": task.id }),
             },
         )
         .await?;
     let value: serde_json::Value = parse_tool_result_payload(&result)?;
-    assert_eq!(value["retrieval_status"], "success");
     assert_eq!(value["task"]["status"], "completed");
+    assert_eq!(value["task"]["task_id"], task.id);
     Ok(())
 }
 
@@ -2111,7 +2931,11 @@ pub async fn task_output_rejects_message_only_terminal_status_for_running_comman
         output.retrieval_status,
         holon::types::TaskOutputRetrievalStatus::NotReady
     );
-    assert_eq!(output.task.status, holon::types::TaskStatus::Completed);
+    assert_eq!(output.task.status, holon::types::TaskStatus::Running);
+    assert_eq!(
+        runtime.task_record(&task.id).await?.unwrap().status,
+        holon::types::TaskStatus::Running
+    );
 
     runtime
         .stop_task(&task.id, &AuthorityClass::OperatorInstruction)
@@ -2177,27 +3001,23 @@ pub async fn task_status_and_task_output_keep_lifecycle_and_output_boundaries() 
     assert!(status_value["task"].get("output_preview").is_none());
     assert!(status_value["task"].get("artifacts").is_none());
 
-    let (output_result, _) = registry
-        .execute(
-            &runtime,
-            "default",
-            &AuthorityClass::OperatorInstruction,
-            &ToolCall {
-                id: "tool-task-output-boundary".into(),
-                name: "TaskOutput".into(),
-                input: json!({ "task_id": task.id }),
-            },
-        )
-        .await?;
-    let output_value: serde_json::Value = parse_tool_result_payload(&output_result)?;
-    assert_eq!(output_value["retrieval_status"], "success");
-    assert_eq!(output_value["task"]["kind"], "command_task");
-    assert_eq!(output_value["task"]["status"], "completed");
-    assert_eq!(output_value["task"]["output_preview"], "boundary_ok");
-    assert_eq!(output_value["task"]["output_truncated"], false);
-    assert_eq!(output_value["task"]["output_artifact"], 0);
-    assert!(output_value["task"]["artifacts"][0]["path"].is_string());
-    assert_eq!(output_value["task"]["exit_status"], 0);
+    assert_eq!(
+        read_confirmed_command_output(&status_value["task"])?,
+        "boundary_ok"
+    );
+    // The richer output shape is retained only for internal and HTTP callers.
+    let output = runtime.task_output(&task.id, false, 0).await?;
+    assert_eq!(
+        output.retrieval_status,
+        holon::types::TaskOutputRetrievalStatus::Success
+    );
+    assert_eq!(output.task.kind, "command_task");
+    assert_eq!(output.task.status, TaskStatus::Completed);
+    assert_eq!(output.task.output_preview, "boundary_ok");
+    assert!(!output.task.output_truncated);
+    assert_eq!(output.task.output_artifact, Some(0));
+    assert!(Path::new(&output.task.artifacts[0].path).exists());
+    assert_eq!(output.task.exit_status, Some(0));
     Ok(())
 }
 
@@ -2299,15 +3119,15 @@ pub async fn command_task_stop_cancels_running_command() -> Result<()> {
             &AuthorityClass::OperatorInstruction,
             &ToolCall {
                 id: "tool-task-output-cancelled-command".into(),
-                name: "TaskOutput".into(),
+                name: "TaskStatus".into(),
                 input: json!({ "task_id": &task.id }),
             },
         )
         .await?;
     let value: serde_json::Value = parse_tool_result_payload(&tool_result)?;
-    assert_eq!(value["retrieval_status"], "success");
     assert_eq!(value["task"]["status"], "cancelled");
     assert_eq!(value["task"]["kind"], "command_task");
+    assert_eq!(value["task"]["task_id"], task.id);
 
     eventually_for(Duration::from_secs(10), || {
         let messages = runtime.storage().read_recent_messages(20)?;
@@ -2323,11 +3143,11 @@ pub async fn command_task_stop_cancels_running_command() -> Result<()> {
     Ok(())
 }
 
-pub async fn background_command_task_persists_terminal_state_while_runtime_stopped() -> Result<()> {
+pub async fn completed_background_command_task_preserves_terminal_state_after_runtime_stop(
+) -> Result<()> {
     let host =
         RuntimeHost::new_with_provider(test_config(), Arc::new(StubProvider::new("ignored")))?;
     let runtime = host.default_runtime().await?;
-    runtime.control(ControlAction::Stop).await?;
 
     let task = runtime
         .schedule_command_task(
@@ -2355,6 +3175,7 @@ pub async fn background_command_task_persists_terminal_state_while_runtime_stopp
     })
     .await?;
 
+    runtime.control(ControlAction::Stop).await?;
     let output = runtime.task_output(&task.id, false, 0).await?;
     assert_eq!(
         output.retrieval_status,
@@ -2383,7 +3204,6 @@ pub async fn command_task_result_enqueue_retries_stale_agent_state() -> Result<(
     let host =
         RuntimeHost::new_with_provider(test_config(), Arc::new(StubProvider::new("ignored")))?;
     let runtime = host.default_runtime().await?;
-    runtime.control(ControlAction::Stop).await?;
     let gate = tempfile::tempdir()?;
     let release_path = gate.path().join("release");
     let command = format!(
@@ -2423,7 +3243,9 @@ pub async fn command_task_result_enqueue_retries_stale_agent_state() -> Result<(
         .read_agent()?
         .expect("agent state should exist");
     concurrent_state.total_input_tokens = 73;
-    runtime.storage().write_agent(&concurrent_state)?;
+    runtime
+        .storage()
+        .write_agent_for_fixture(&concurrent_state)?;
     std::fs::write(&release_path, b"release")?;
 
     eventually_for(Duration::from_secs(10), || {
@@ -2479,11 +3301,10 @@ pub async fn command_task_result_enqueue_retries_stale_agent_state() -> Result<(
     Ok(())
 }
 
-pub async fn blocking_command_task_clears_active_state_while_runtime_stopped() -> Result<()> {
+pub async fn completed_blocking_command_task_stays_inactive_after_runtime_stop() -> Result<()> {
     let host =
         RuntimeHost::new_with_provider(test_config(), Arc::new(StubProvider::new("ignored")))?;
     let runtime = host.default_runtime().await?;
-    runtime.control(ControlAction::Stop).await?;
 
     let task = runtime
         .schedule_command_task(
@@ -2512,6 +3333,7 @@ pub async fn blocking_command_task_clears_active_state_while_runtime_stopped() -
     })
     .await?;
 
+    runtime.control(ControlAction::Stop).await?;
     let state = runtime.agent_state().await?;
     assert_eq!(state.status, AgentStatus::Stopped);
     assert!(!runtime
@@ -2654,7 +3476,7 @@ pub async fn command_terminal_reentry_does_not_set_awaiting_task_closure() -> Re
         )
         .await?;
 
-    let summary = runtime.agent_summary().await?;
+    let summary = ready_agent_summary(&runtime).await?;
     assert_ne!(summary.agent.status, AgentStatus::AwaitingTask);
     assert_eq!(summary.closure.outcome, ClosureOutcome::Completed);
     assert_eq!(summary.closure.waiting_reason, None);
@@ -2689,6 +3511,11 @@ pub async fn command_task_runner_failure_marks_task_failed_and_cleans_up() -> Re
     let host =
         RuntimeHost::new_with_provider(test_config(), Arc::new(StubProvider::new("ignored")))?;
     let runtime = host.default_runtime().await?;
+    // Install the output failure before registration can start the runner.
+    std::fs::write(
+        runtime.storage().data_dir().join("task-output"),
+        b"not a directory",
+    )?;
 
     let task = runtime
         .schedule_command_task(
@@ -2707,13 +3534,6 @@ pub async fn command_task_runner_failure_marks_task_failed_and_cleans_up() -> Re
             AuthorityClass::OperatorInstruction,
         )
         .await?;
-    let output_path = runtime
-        .storage()
-        .data_dir()
-        .join("task-output")
-        .join(format!("{}.log", task.id));
-    std::fs::create_dir_all(&output_path)?;
-
     eventually_for(Duration::from_secs(10), || {
         let tasks = runtime.storage().latest_task_records()?;
         Ok(tasks.iter().any(|record| {
@@ -2825,18 +3645,21 @@ pub async fn command_task_nonzero_exit_produces_failed_output_and_runtime_state(
             &AuthorityClass::OperatorInstruction,
             &ToolCall {
                 id: "tool-task-output-failed-command".into(),
-                name: "TaskOutput".into(),
+                name: "TaskStatus".into(),
                 input: json!({ "task_id": &task.id }),
             },
         )
         .await?;
     let value: serde_json::Value = parse_tool_result_payload(&tool_result)?;
-    assert_eq!(value["retrieval_status"], "success");
     assert_eq!(value["task"]["status"], "failed");
     assert_eq!(value["task"]["kind"], "command_task");
-    assert_eq!(value["task"]["output_preview"], "before_fail");
-    assert_eq!(value["task"]["exit_status"], 7);
-    assert!(value["task"]["failure_artifact"].is_object());
+    assert_eq!(value["task"]["task_id"], task.id);
+    assert_eq!(
+        read_confirmed_command_output(&value["task"])?,
+        "before_fail"
+    );
+    assert_eq!(value["task"]["command"]["exit_status"], 7);
+    assert!(output.task.failure_artifact.is_some());
 
     let active_tasks = runtime.active_tasks(10).await?;
     assert!(!active_tasks.iter().any(|record| record.id == task.id));
@@ -2910,6 +3733,102 @@ pub async fn exec_command_auto_promotes_long_running_command_task() -> Result<()
         message.kind == MessageKind::TaskResult
             && matches!(&message.body, MessageBody::Text { text } if text.contains("exit_status: 0"))
     }));
+    Ok(())
+}
+
+pub async fn running_exec_command_does_not_block_another_agent() -> Result<()> {
+    let host = RuntimeHost::new_with_provider(
+        test_config(),
+        Arc::new(StubProvider::new("other agent remains responsive")),
+    )?;
+    attach_default_workspace(&host).await?;
+    host.create_named_agent("command-peer", None).await?;
+    let owner = host.default_runtime().await?;
+    let peer = host.get_or_create_agent("command-peer").await?;
+
+    struct ReleaseCommand(PathBuf);
+    impl Drop for ReleaseCommand {
+        fn drop(&mut self) {
+            let _ = std::fs::write(&self.0, b"release");
+        }
+    }
+    let release = ReleaseCommand(owner.workspace_root().join("release-command"));
+    let registry = ToolRegistry::new(owner.workspace_root());
+    let result = registry
+        .execute(
+            &owner,
+            "default",
+            &AuthorityClass::OperatorInstruction,
+            &ToolCall {
+                id: "long-command-isolation".into(),
+                name: "ExecCommand".into(),
+                input: json!({
+                    "cmd": "printf started > command-started; while [ ! -f release-command ]; do sleep 0.01; done; printf finished",
+                    "login": false,
+                    "yield_time_ms": 0,
+                }),
+            },
+        )
+        .await?;
+    let payload = parse_tool_result_payload(&result.0)?;
+    let task_id = payload["task_handle"]["task_id"]
+        .as_str()
+        .context("ExecCommand should promote the live command")?
+        .to_owned();
+    eventually_for(Duration::from_secs(10), || {
+        Ok(owner.workspace_root().join("command-started").exists()
+            && owner
+                .storage()
+                .latest_task_records()?
+                .iter()
+                .any(|task| task.id == task_id && task.status == TaskStatus::Running))
+    })
+    .await?;
+
+    let message = MessageEnvelope::new(
+        "command-peer",
+        MessageKind::OperatorPrompt,
+        MessageOrigin::Operator {
+            actor_id: None,
+            actor_display_name: None,
+        },
+        AuthorityClass::OperatorInstruction,
+        Priority::Normal,
+        MessageBody::Text {
+            text: "confirm responsiveness".into(),
+        },
+    )
+    .with_admission(
+        MessageDeliverySurface::CliPrompt,
+        AdmissionContext::LocalProcess,
+    );
+    peer.enqueue(message.clone()).await?;
+    eventually_for(Duration::from_secs(10), || {
+        Ok(peer.storage().read_recent_briefs(10)?.iter().any(|brief| {
+            brief.related_message_id.as_deref() == Some(message.id.as_str())
+                && brief.text == "other agent remains responsive"
+        }))
+    })
+    .await?;
+    assert!(
+        !release.0.exists(),
+        "peer must respond before command release"
+    );
+    assert!(owner
+        .storage()
+        .latest_task_records()?
+        .iter()
+        .any(|task| { task.id == task_id && task.status == TaskStatus::Running }));
+    drop(release);
+    eventually_for(Duration::from_secs(10), || {
+        Ok(owner
+            .storage()
+            .latest_task_records()?
+            .iter()
+            .any(|task| task.id == task_id && task.status == TaskStatus::Completed))
+    })
+    .await?;
+    host.shutdown().await?;
     Ok(())
 }
 

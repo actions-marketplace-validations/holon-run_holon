@@ -6,6 +6,15 @@ status: draft
 
 # Turn-Local Context Compaction For Holon
 
+> Historical surface note (#3534 M2): `TaskOutput` in the sample recap below
+> records a former tool name; `TaskOutputResult` remains a runtime/HTTP DTO,
+> not an active model tool. Apply the command-family recap rules to retained
+> historical records as well. Current observation and completion follow
+> [Agent output observation](agent-output-observation.md): `TaskStatus`, bounded
+> runtime-confirmed file reads, bounded `holon tail --agent` progress, and
+> `WaitFor(wake=task_result, resource=<task_id>, delivery=...)` / re-entry.
+> The former model/CLI current-turn output short wait is no longer provided.
+
 This note describes a focused compaction design for one specific failure mode:
 
 - the agent stays inside one runtime turn
@@ -15,10 +24,10 @@ This note describes a focused compaction design for one specific failure mode:
 This is different from Holon's existing cross-turn compaction.
 
 Existing cross-turn context projection is assembled before provider execution
-through [`src/context/mod.rs`](../../src/context/mod.rs) `build_context()`.
+through [`crates/holon-runtime/src/context/mod.rs`](../../crates/holon-runtime/src/context/mod.rs) `build_context()`.
 That logic bounds and projects durable history. It does **not** compact the
 in-memory provider conversation built inside
-[`src/runtime/turn/execution.rs`](../../src/runtime/turn/execution.rs)
+[`crates/holon-runtime/src/runtime/turn/execution.rs`](../../crates/holon-runtime/src/runtime/turn/execution.rs)
 `run_agent_loop()`.
 
 The result is that Holon can still exceed context inside a single turn even if
@@ -36,8 +45,8 @@ The current turn loop behaves roughly like this:
 6. build the next continuation request from the full accumulated conversation
 
 Relevant code paths today are
-[`src/context/mod.rs`](../../src/context/mod.rs) and
-[`src/runtime/turn/execution.rs`](../../src/runtime/turn/execution.rs).
+[`crates/holon-runtime/src/context/mod.rs`](../../crates/holon-runtime/src/context/mod.rs) and
+[`crates/holon-runtime/src/runtime/turn/execution.rs`](../../crates/holon-runtime/src/runtime/turn/execution.rs).
 
 So the dangerous growth is not mainly:
 
@@ -99,6 +108,12 @@ This design is specifically for:
 
 - in-memory provider conversation inside one `run_agent_loop()`
 
+The runtime owns the completed round ledger, checkpoint lifecycle, and
+provider dispatch. The `holon-context` crate builds the bounded projection
+from those captured rounds, the current prompt budget, and a borrowed
+checkpoint anchor. It uses the same tool result projection as immediate
+delivery.
+
 It is not the design for:
 
 - cross-turn message compaction
@@ -144,9 +159,15 @@ struct TurnRoundRecord {
     assistant_text_blocks: Vec<String>,
     tool_calls: Vec<ToolCall>,
     tool_results: Vec<ToolOutputEnvelope>,
+    output_limit_recovery_continuation: bool,
     stop_reason: Option<String>,
 }
 ```
+
+`output_limit_recovery_continuation` is set only when the runtime's
+`max_output_tokens_recovery` branch pushes an explicit output-limit continuation
+round; generic `runtime_control_texts` written by other control protocols (such
+as `WaitFor` or completion-report corrective prompts) do not set it.
 
 This does not need to replace durable storage. It only needs to exist for the
 life of one runtime turn.
@@ -166,152 +187,218 @@ logical cycle:
 
 Compacting raw blocks independently would break that meaning.
 
-### 6.1 Checkpoint Round Purpose
+### 6.1 Retirement Of Synchronous Private Checkpoint Rounds & In-Round State Protocols
 
-A provider round requested by the runtime solely to create a compaction
-checkpoint is still stored as `TranscriptEntry::AssistantRound`, but it must be
-marked with:
+Earlier iterations requested a dedicated synchronous private checkpoint round
+(`round_purpose = "runtime_checkpoint"`, `visibility = "runtime_private"`) at
+every compaction boundary. That extra blocking LLM round is now retired from
+the default compaction path:
 
-```json
-{
-  "round_purpose": "runtime_checkpoint",
-  "visibility": "runtime_private",
-  "checkpoint_request_id": "..."
-}
-```
-
-Ordinary rounds use `round_purpose = "agent_response"`.
-
-This distinction is semantic, not a text heuristic. A runtime checkpoint:
-
-- remains durable transcript and audit evidence;
-- may be replayed to the provider as continuity state;
-- must not become `TurnTerminalRecord.final_text`;
-- must not become `final_text_source_assistant_round_id`;
-- must not be promoted to a brief merely because it contains text;
-- must not contribute text to max-output recovery history.
+- Historical persisted transcripts and audit logs keep wire/schema
+  compatibility for `"runtime_checkpoint"` / `"runtime_private"` entries.
+- Active turns emit zero extra blocking checkpoint LLM rounds and do not use
+  `build_checkpoint_resume_round` or `operator_delivery_pending` follow-up
+  prompting.
+- The retired in-round state-anchor notice/extraction protocol is removed.
+  Active turns do not append private reminder text, parse assistant prose for
+  state-anchor tags, or carry extracted anchor text between compaction epochs.
+  Assistant output is treated as ordinary visible text and is preserved
+  transparently when it enters a recap.
 
 Briefs and assistant rounds remain non-bijective. One turn may produce multiple
 briefs, including WorkItem completion reports, and no rule here introduces a
 single terminal-brief assumption.
 
-Checkpoint generation should best-effort follow the current response language
-contract from the trusted prompt and context. Language mismatch does not block
-checkpoint recording, compaction, or continuation.
+## 7. Bounded Provider Projection (`ActiveCompactionCut`)
 
-## 7. Bounded Provider Projection
+`completed_rounds: Vec<TurnRoundRecord>` stays strictly append-only as the
+canonical in-turn ledger. Rather than rewriting the recap on every round after
+crossing a threshold, `run_agent_loop` maintains an in-memory frozen cursor:
 
-Before every continuation request after round 1, Holon should build a fresh
-provider projection from:
+```rust
+struct ActiveCompactionCut {
+    cut_round: usize,
+    epoch: u64,
+    frozen_recap: String,
+}
+```
+
+Each continuation projection is built from:
 
 1. initial rendered context attachment
-2. one synthetic turn-local recap block for older compacted rounds
-3. an exact recent tail of retained rounds
+2. one byte-frozen deterministic 3-part `frozen_recap` covering `rounds[..cut_round]`
+3. preserved real operator follow-ups from `rounds[..cut_round]`
+4. the uncompressed exact active tail `rounds[cut_round..]`
 
 Conceptually:
 
 ```text
 initial context
-+ compacted round recap
-+ recent exact round tail
++ byte-frozen 3-part recap (rounds[..cut_round])
++ preserved operator follow-ups (rounds[..cut_round])
++ active exact tail (rounds[cut_round..], append-only until next trigger)
 ```
 
-The recap should be deterministic and runtime-authored, not model-authored.
+Until a watermark trigger is crossed again (or reactive recovery tightens
+`TurnLocalCompactionConstraints`), `frozen_recap` stays 100% byte-identical and
+new rounds purely append to `rounds[cut_round..]`, preserving rolling KV cache
+prefixes across 15–25 rounds per epoch.
 
-The recent tail should stay exact because it is the highest-value region for:
+## 8. Compaction Unit And Dual-Watermark Hysteresis
 
-- immediate follow-up reasoning
-- chained tool use
-- short-term error recovery
-- preserving local coherence
+The compaction unit is one completed round. Continuation bounds use unified
+post-deduction units: the hard bound takes
+`min(request_prompt_budget, output_headroom_input_ceiling)` minus tool-schema
+overhead, `CONTINUATION_BUDGET_SAFETY_MARGIN_TOKENS`, and any single-request
+reliable positive calibration delta (`calibrated_positive_delta_tokens`), while
+the soft trigger deducts the same fixed overhead and calibrated delta from
+`min(compaction_trigger_budget, raw_hard_prompt_budget)`.
 
-## 8. Compaction Unit And Retention Rule
+Advancement uses dual-watermark hysteresis across both trigger sources:
 
-The compaction unit should be one completed round.
+- **Total context watermark (`estimated_tokens_exceeded_trigger`)**: default
+  `trigger = 85%` of `prompt_budget_estimated_tokens`, base low watermark
+  `target = min(55% of raw_hard_prompt_budget, 65% of min(compaction_trigger_budget, raw_hard_prompt_budget))`
+  minus fixed tool/safety overhead and single-request calibrated positive delta.
+  - *Small-window target inversion*: when `base_prompt_target` falls at or below
+    `estimated_baseline_tokens` (or minimum baseline + last round) while
+    `minimum_projection_estimated_tokens < effective_budget_estimated_tokens`,
+    derive a reachable low watermark from the available space above baseline
+    (`baseline + 55% * (effective_budget - baseline)`).
+  - *Saturated soft line*: when `baseline + minimum_tail` already meets or
+    exceeds the soft trigger line, do not fabricate an unreachable `< trigger`
+    target or churn `epoch` on every round. While the existing `active_cut`
+    stays within hard bounds and below the active-tail tool-output trigger,
+    preserve `active_cut` byte-frozen so the exact tail can grow; when a hard
+    bound or tool-output trigger is crossed, fold toward
+    `baseline + 55% * (hard_effective_budget - baseline)`.
+  - When triggered, advance `cut_round` to the smallest `new_cut > old_cut`
+    that brings projected usage to `<= active_target_ceiling` (or to the maximum
+    legal cut `rounds.len() - 1`, leaving the last 1 exact round, if even that
+    remains above target). If `current_cut` is already at `rounds.len() - 1`
+    and fits `hard_effective_budget`, preserve `active_cut` without fabricating
+    a no-op epoch advance.
+- **Output-limit continuation two-round tail preference**: when the latest
+  completed round carries `output_limit_recovery_continuation == true` and
+  `rounds.len() >= 2`, projection prefers keeping at least the last 2 completed
+  rounds in the exact tail (`cut_round <= rounds.len() - 2`) whenever doing so
+  neither violates an already-committed `active_cut` nor explicit
+  `TurnLocalCompactionConstraints`, and fits `hard_effective_budget` and the
+  active-tail tool-output ceiling. When 2 rounds do not fit or explicit
+  constraints cap the tail to 1 round, projection degrades cleanly to
+  `rounds.len() - 1` without blocking strict recovery. Note that after two
+  consecutive empty truncations, the last 2 rounds are both empty recovery
+  rounds and are not guaranteed to carry earlier raw tool blocks.
+- **Active-tail tool output watermark (`tool_output_budget_exceeded`)**: counts
+  cumulative tool-result tokens only across the uncompressed tail
+  `rounds[cut_round..]` (requiring `rounds.len() >= 2`), using default
+  `tool_output_trigger = min(40,000, max(12,000, prompt_budget * 25%))` and
+  `tool_output_target = 55% of tool_output_trigger`. When triggered, advance
+  `cut_round` in one step so remaining active-tail tool outputs drop to
+  `<= tool_output_target`.
+- **Reactive recovery constraint alignment vs pre-send temporary tail capping**:
+  when pre-stream HTTP 400/413 recovery tightens
+  `TurnLocalCompactionConstraints` (`min_compacted_rounds`,
+  `max_exact_tail_rounds`, `round_tool_output_budgets`), `ActiveCompactionCut`
+  monotonically advances (`recovery_constraint_tail_cap`), rebuilds
+  `frozen_recap` once, increments `epoch`, and retains `max_exact_tail_rounds`
+  for the rest of the turn. By contrast, pre-send soft-trigger or
+  output-headroom compaction (including temporary Stage-2 `strict_constraints`)
+  may limit the tail for that single dispatch evaluation, but commits
+  `current_constraints.max_exact_tail_rounds` unchanged—preserving the advanced
+  `min_compacted_rounds`, tightened `round_tool_output_budgets`, and any
+  reprojected `recent_turns` without latching `Some(1)` onto future rounds or
+  clearing an existing reactive cap.
 
-The retention rule should be:
+## 9. Deterministic 3-Part `frozen_recap`
 
-- keep the most recent `N` completed rounds exactly
-- compact older completed rounds into one recap
-- never compact a partially processed current round
+Whenever `cut_round` advances from `old_cut` to `new_cut`, the runtime builds
+and freezes one deterministic 3-part recap:
 
-Suggested first-pass default:
+1. **Assistant text continuity (untrusted model text, blockquote-framed
+   `> ...`)**: preserve the last 1–2 non-empty `AssistantBlock::Text`
+   segments in `rounds[old_cut..new_cut]` (combined `<= 1,200` chars), with
+   control characters removed. Text is not parsed for private state tags and
+   literal protocol-looking text remains visible.
+2. **Bounded changed files and WorkItem footprint**: deterministic,
+   budget-bounded summary over all compacted rounds `rounds[..new_cut]` listing
+   deduplicated file paths modified by successful `ApplyPatch` calls (capped at
+   the latest 24 paths) and successful `WorkItem` mutation tool receipts
+   (capped at the latest 12 receipts; `Error`/`Deferred` calls excluded),
+   budgeted independently so an oversized footprint never evicts the state
+   continuity anchor.
+3. **Reverse-prioritized, forward-rendered round tool receipt stream**:
+   deterministic per-round receipts over `rounds[..new_cut]` that drop the
+   oldest rounds first under tight budgets while preserving `error.recovery_hint`
+   and `output_ref`.
 
-- keep the most recent 2 completed rounds exactly
-
-Why not keep only 1:
-
-- many coding flows need one round of setup plus one round of verification
-- the most recent tool result often depends on the assistant text from the
-  previous round
-
-Why not keep 5 by default:
-
-- if large command/task previews exist, 5 exact rounds can still be too large
-
-## 9. Deterministic Round Recap
-
-The recap should summarize older rounds using structured runtime evidence.
-
-Each recap line should be derived from:
-
-- assistant text summary
-- tool names
-- tool result `summary_text`
-- stable handles and ids
-- bounded error fields
-
-Suggested recap shape:
-
-```text
-Turn-local recap for rounds 1-6:
-- Round 1: identified daemon startup instability; ran ExecCommand; summary: command exited with status 0
-- Round 2: inspected task state; TaskStatus summary: task task_42 status retrieved
-- Round 3: waited on command task; TaskOutput summary: output retrieved; artifact: /tmp/...
-- Round 4: updated work item; summary: marked verification active
-- Round 5: verification failed; ExecCommand error: execution_root_violation; recovery_hint: omit workdir
-- Round 6: retried verification in active workspace; summary: command exited with status 1
-```
-
-The recap should preserve:
-
-- command/task handles
-- child agent ids
-- work item ids when present
-- `error.kind`
-- `error.message`
-- `error.recovery_hint`
+The single `frozen_recap` block shares a hard upper bound of
+`MAX_FROZEN_RECAP_BUDGET_TOKENS = 16,000` estimated tokens across header,
+continuity anchor, footprint, omission notice, and receipt lines. Under fixed
+calibration, `recap_budget` is monotonically non-increasing in `fixed_plus_tail`
+(`active_target_ceiling.saturating_sub(fixed_plus_tail).min(16_000)`), avoiding
+upward step cliffs across `effective_budget_estimated_tokens` and acting as an
+upper bound rather than a reservation (allowing an empty recap when budget
+headroom is tight).
 
 The recap should not preserve:
 
 - full preview bodies already replaced by artifact refs
 - repeated bounded stdout/stderr previews from old rounds
-- verbose assistant narration that no longer affects immediate follow-up
+- verbose assistant narration beyond the bounded continuity anchor
 
-## 10. Trigger And Budget Rule
+## 10. Trigger, Calibration, And OpenAI Remote Compaction Mutual Exclusion
 
-Turn-local compaction should be budget-driven, not round-count-driven alone.
+Turn-local compaction is budget-driven with hysteresis and epoch-scoped
+calibration:
 
-Before every continuation request after round 1, the runtime should:
-
-1. build the current projected conversation
-2. estimate tokens for the continuation request
-3. compare against a soft limit
-4. compact older retained rounds until the request falls below target
-
-Suggested controls:
-
-- `turn_local_compaction_soft_limit_estimated_tokens`
-- `turn_local_compaction_target_estimated_tokens`
-- `turn_local_keep_recent_rounds`
-
-The relationship should be:
-
-- if estimated continuation size is below soft limit, do nothing
-- if above soft limit, compact until below target
-
-This avoids compacting on every round while still acting before provider hard
-failure.
+- `InputBudgetSample` stores `compaction_epoch: u64` (`0` when uncompacted,
+  `cut.epoch` after advancing `ActiveCompactionCut`). `for_request` validates
+  `self.compaction_epoch == current_epoch` alongside `model_ref`, `transport`,
+  and prompt/tool `template`.
+- On the boundary round where `cut_round` advances, the old epoch's sample does
+  not match (falling back to the `+30%` text margin for that single request).
+  Once that round succeeds, the response's actual normalized input tokens
+  immediately anchor a new sample for `cut.epoch`, restoring
+  `"previous_actual_input"` delta calibration for all subsequent append-only
+  rounds in the epoch.
+- When pre-send continuation compaction runs on a request that already has a
+  reliable measured positive delta (`provider_counted_input_tokens` such as
+  `llamacpp_tokenize`, or same-epoch `previous_actual_input`), that positive
+  delta is deducted once from the projection's effective bounds for that single
+  request—never reused across epochs, never treating the uncalibrated `+30%`
+  `unknown_tokenizer_text_margin` as a measured delta, and never double-deducted.
+  When `!output_headroom_insufficient`, pre-send re-evaluation stops after
+  Stage-1 hysteresis projection (leaving the request unchanged without
+  re-counting when Stage 1 suppresses a baseline-saturated soft trigger while
+  hard bounds hold), reserving Stage-2 strict tail/tool caps and Stage-3
+  `recent_turns` reprojection strictly for `output_headroom_insufficient`.
+  Final pre-send admission still relies on re-counting / wire preview.
+- **OpenAI `/responses/compact` coordination**:
+  - Anthropic `clear_tool_uses_20250919` remains off by default.
+  - When an OpenAI Responses route returns HTTP `404` (excluding
+    `non_persisted_item_id`) or `501` (or `405`/`410`) from `/responses/compact`
+    (on either pre-send or post-response paths, including when `dispatch_guard`
+    is present), the provider records a process-wide in-memory negative cache
+    keyed by `(provider, compact_url, model, account_scope)` with a 30-minute
+    TTL so later rounds and later turns on that route/model/account skip remote
+    compaction and use standard local `85% -> 55%` `ActiveCompactionCut`
+    without failing the primary inference request.
+  - On supported, non-negatively-cached OpenAI Responses routes with an active
+    in-turn `OpenAiProviderWindow` (and unchanged tool shape), remote compaction
+    triggers at `80%` of `prompt_budget_estimated_tokens` (capped at
+    `compaction_trigger_estimated_tokens`; `0` disables both state reporting and
+    triggering), the local active-tail tool-output trigger is disabled, and the
+    local hard floor is raised to
+    `92%` of `prompt_budget_estimated_tokens`. Remote compaction reports
+    `remote_window_effective_tokens` back to the turn loop; while effective
+    remote input remains `< 92%`, local compaction never rewrites `conversation`
+    (preserving strict append-only continuation). Only on remote failure,
+    404/501 negative caching, cross-lineage fallback, or post-remote usage still
+    `>= 92%` does local `ActiveCompactionCut` advance and explicitly reset
+    `OpenAiContinuationState`.
+- Extreme last-round degradation may trim only `AssistantBlock::Text` and must
+  never raw-truncate `ToolResultBlock` JSON payloads.
 
 ## 11. Command-Family Specific Rule
 
@@ -457,8 +544,77 @@ If implemented correctly, this should:
 - keep recap deterministic and testable
 - work especially well once command-family outputs are already standardized and
   bounded
-- if provider-side `context_length_exceeded` still occurs, treat it as a
-  fail-fast turn terminal instead of auto-continuing the same active work item
+- on an explicit pre-stream HTTP 400/413 provider context rejection, recover
+  within the same turn only when safety conditions hold (see Section 17.1).
+  Try bounded local compaction (multi-round recap, stronger structured
+  tool-result receipts without raw JSON truncation, and eligible recent-history
+  trimming), send at most one smaller, full-request-preview-verified request
+  per turn without re-executing completed tools, and retain the resulting
+  compaction constraints for subsequent tool rounds in the same turn.
+  Compacting for the retry does not turn an ordinary agent reply into a private
+  checkpoint. Otherwise end the turn with a handoff based on recorded results,
+  not another model call.
+- Settle an explicit pre-stream HTTP 400/413 context rejection as a failed
+  request, not a failed route. The dispatch still counts against its original
+  episode budget, and any retry goes through ordinary admission. If admission
+  refuses the retry, hand off from the recorded results without another
+  provider request. A canonical overflow from local preflight or an already-opened
+  response stream (including HTTP 200 SSE empty output with
+  `stop_reason=model_context_window_exceeded`) still gets the context-specific
+  handoff without automatic replay or fallback retry.
+- Attach request budget counts and estimate provenance to the existing
+  request-finished audit record, keyed by its request ID; do not emit a
+  separate event or record prompt content.
+
+### 17.1 Context-Overflow Recovery Contract
+
+1. **Pre-stream normalization and safety gates.** Transport adapters normalize
+   only explicit pre-stream HTTP 400/413 input-context-overflow rejections into
+   canonical `context_length_exceeded` (e.g., Anthropic `prompt is too long`,
+   OpenAI/Codex `context_length_exceeded`, MiniMax `context window exceeds limit (2013)`
+   without a standalone `code`, DeepSeek explicit `maximum context length`
+   over-limit messages, BigModel `1210` paired with explicit combined
+   input+output token overflow, and DashScope messages proving actual input
+   length exceeds the upper bound). Adapters never normalize from status code,
+   bare numeric codes, ambiguous or lower-bound range messages, ordinary
+   parameter errors, auth/quota errors, or echoed request text. Recovery
+   requires single dispatched attempt, fail-fast contract outcome, confirmed
+   pre-stream state (`response_stream_started == false`), no provider message
+   ID, and zero output/reasoning tokens; incomplete evidence forbids retrying.
+2. **Mid-stream and 200 SSE overflow semantics.** Once a response stream has
+   started, Holon never replays or switches routes for context overflow. An
+   HTTP 200 SSE completion with empty content and
+   `stop_reason=model_context_window_exceeded` maps to fail-fast
+   `context_length_exceeded` (not retryable `empty_response`) so the turn emits
+   a context-overflow diagnostic and handoff with zero retries. When a 200 SSE
+   response with `stop_reason=model_context_window_exceeded` already carries
+   content blocks, existing output semantics are preserved without replay.
+3. **Bounded local shrinkage verified before dispatch.** Before sending a
+   recovery retry, the runtime runs a bounded local search across multi-round
+   recap folding, stronger structured tool-result receipts via
+   `semantic_projection` (never raw JSON truncation), and bounded `recent_turns`
+   reprojection—recording the tightest structurally projectable Stage-2 tool cap
+   so Stage-3 `recent_turns` reprojection composes with it without poisoning
+   from unprojectable tighter steps—without re-executing tools and while
+   preserving tool-call pairing, references/citations, real operator follow-ups,
+   and non-trimmable blocks. Candidate acceptance requires same-metric full wire
+   request preview verification (`preview_context_retry`) proving strict
+   shrinkage and fit within the active route's budget; otherwise zero retry is
+   sent and no speculative state is committed.
+4. **Per-turn quota and turn-scoped constraint retention.** All tool rounds and
+   recovery entry points within one turn share at most one extra dispatch for
+   context-overflow recovery. Route reselection recalculates budgets for the
+   new route without resetting this quota. Once recovery succeeds, the turn
+   retains its in-memory compaction constraints—folded history boundary
+   (`min_compacted_rounds`), exact-tail cap (`max_exact_tail_rounds`),
+   per-round structured tool-output caps (`round_tool_output_budgets`), and any
+   reduced `recent_turns` projection—across subsequent tool rounds of that turn.
+   Subsequent rounds may compress further and may grow with new inputs, but
+   never re-expand already-compacted history. Durable history is never mutated
+   and constraints never carry over into the next turn. Terminal overflow
+   diagnostics distinguish `not_retried`, `recovery_retry_failed`, and
+   `post_recovery_overflow` (when recovery succeeded earlier in the turn and
+   later new input overflowed again).
 
 ## 18. Open Questions
 
@@ -466,9 +622,6 @@ If implemented correctly, this should:
   models?
 - Should recap include short assistant intent summaries, or only tool/result
   summaries?
-- If the request is still too large after recap plus stricter preview budgets,
-  should Holon hard-fail, or internally split the turn into a new queued
-  follow-up turn?
 - Should the recap text itself be stored in the turn transcript for debugging,
   or remain a derived ephemeral projection?
 

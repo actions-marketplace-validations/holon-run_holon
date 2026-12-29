@@ -1,32 +1,35 @@
 ---
 title: Create your first agent
-summary: "From zero to your first Holon agent: install, start, TUI basics, create an agent, and configure models."
+summary: Install Holon, configure a model, and get a verified result from a named agent.
 order: 20
-updated: 2026-05-23
+aliases:
+  - /guides/quick-examples
+  - /guides/quick-examples.md
 ---
+
+<a id="run-your-first-holon-task"></a>
+
+<a id="create-your-first-agent"></a>
 
 # Create your first agent
 
-This guide walks you through creating your first Holon agent from scratch. You will:
+This walkthrough ends with a named agent answering one small request. Configure
+a model before sending that request, then use the same agent from the terminal
+or browser.
 
-1. Install Holon
-2. Start the runtime (one-shot and daemon mode)
-3. Connect with the TUI
-4. Create an agent
-5. Configure models
-
-**Time:** ~10 minutes (with Homebrew); ~15 minutes (build from source)
+<a id="prerequisites"></a>
 
 ## Prerequisites
 
-- **Holon** installed on `PATH` (see Step 1)
-- **A model provider** account (Anthropic, OpenAI, or compatible)
-- **Basic terminal** familiarity
+You need a terminal and access to a supported model provider. For a local
+provider, its model server must be reachable. You do not need a template,
+project workspace, or external event integration for this first task.
+
+<a id="step-1-install-holon"></a>
 
 ## Step 1: Install Holon
 
-Holon v0.14.0 and later ship as installable releases. Choose the method that
-works best for you.
+<a id="option-a-homebrew-recommended"></a>
 
 ### Option A: Homebrew (recommended)
 
@@ -35,33 +38,47 @@ brew tap holon-run/tap
 brew install holon
 ```
 
-### Option B: Direct binary download
+<a id="option-b-one-command-installer"></a>
 
-Download the latest binary for your platform from the
-[GitHub Releases page](https://github.com/holon-run/holon/releases/latest),
-then place it on your `PATH`:
+### Option B: One-command installer (`install.sh`)
 
 ```bash
-# Example: Linux amd64
-curl -L https://github.com/holon-run/holon/releases/latest/download/holon-linux-amd64 -o holon
-chmod +x holon
-sudo mv holon /usr/local/bin/
+curl -fsSL https://get.holon.run/install.sh | sh
 ```
 
-Binaries are available for Linux amd64, macOS amd64, and macOS arm64.
+Supports Linux amd64 and macOS (Intel and Apple Silicon); `https://github.com/holon-run/holon/releases/latest/download/install.sh` serves the same script. It downloads the latest stable archive, checks its SHA-256 checksum, and installs `holon` into `~/.local/bin` without `sudo`. Pass `--prefix <dir>` or set `HOLON_INSTALL_DIR` to change the target directory, set `HOLON_DOWNLOAD_BASE` to use a mirror, or pass `--version vX.Y.Z` to pin a release. On macOS without the Homebrew cask, an interactive run also offers to install `Holon.app` (`--yes` and `--no-app` control this prompt).
 
-### Option C: Build from source
+<a id="option-c-npm"></a>
 
-If you prefer to build from source or plan to contribute to Holon:
+### Option C: npm (`@holon-run/holon`)
+
+Requires Node.js 18 or newer:
 
 ```bash
-git clone https://github.com/holon-run/holon.git
-cd holon
-cargo build --release
+npm i -g @holon-run/holon
 ```
 
-When building from source, replace `holon` commands in the examples below with
-`cargo run --`. For example, `holon --help` becomes `cargo run -- --help`.
+npm installs the matching platform binary package (`@holon-run/holon-darwin-arm64`, `@holon-run/holon-darwin-x64`, or `@holon-run/holon-linux-x64-gnu`) through `optionalDependencies` without install-time scripts or extra downloads. Linux requires glibc 2.35 or newer; musl (Alpine), Linux arm64, and Windows are not supported yet.
+
+<a id="option-d-direct-binary-download"></a>
+
+### Option D: Direct binary download
+
+Download the Linux amd64, macOS amd64, or macOS arm64 binary from
+[GitHub Releases](https://github.com/holon-run/holon/releases/latest), make it
+executable if needed, and place it on your `PATH`. On macOS 13 or later, you
+can also install `Holon-<version>.dmg` from the same release page. The menu
+bar app controls the same daemon and can install its bundled CLI into
+`~/.local/bin` without overwriting an existing installation.
+
+<a id="option-e-build-from-source"></a>
+
+### Option E: Build from source
+
+If you are changing Holon itself, follow the
+[local build workflow](../maintainers/local-runtime.md).
+
+<a id="verify-the-install"></a>
 
 ### Verify the install
 
@@ -69,56 +86,143 @@ When building from source, replace `holon` commands in the examples below with
 holon --help
 ```
 
-You should see the CLI help output with available commands.
+If the command is missing, fix your `PATH` before continuing.
 
-## Step 2: Start the Holon runtime
+<a id="update-channels"></a>
 
-Holon can run in two modes:
+### Update channels
 
-- **CLI mode** (default): Single-shot commands with direct output
-- **Daemon mode**: Background service with TUI support
+Each install method updates within its own channel and does not overwrite another channel's files:
 
-### Option A: CLI mode (quick start)
+- **Homebrew and npm**: update with `brew upgrade holon` or `npm i -g @holon-run/holon@latest`.
+- **`install.sh`**: re-run the installer for the latest stable release, or pass `--version vX.Y.Z` to pin a version.
+- **`Holon.app` (macOS)**: updates itself via Sparkle against stable releases using the runtime bundled inside `Contents/Resources/bin/holon`. CLI updates never modify the app bundle, so the app and the CLI can report different versions while talking to the same daemon.
 
-Run a single command:
+**Upgrading a large runtime database:** When an upgrade changes the runtime
+database schema, the first start runs schema migrations and any one-time
+backfill of historical input evidence (messages, turns, tool executions,
+briefs, transcripts, and execution-protocol records) before the daemon serves
+requests; evidence that cannot be proven is marked degraded rather than aborting
+the upgrade. Each migration step commits as it finishes, so an interrupted step
+rolls back and retries on the next start while completed steps stay applied. In
+release testing on a 97 GB frozen snapshot starting at schema v124, migrating
+through to v136 took 10 hours 25 minutes for the full migration chain and 14
+hours 17 minutes from `serve` startup until the service was ready. Migration
+v133 alone took 3 hours 41 minutes (about 3 hours 27 minutes for reclaim scan
+and apply, and about 14 minutes for commit). Plan a maintenance window at that
+scale: the daemon does not serve requests until migration finishes, and duration
+varies with database size, starting schema, and disk throughput.
+
+- **Before upgrading:** Stop the daemon and copy `$HOLON_HOME` (`~/.holon` by
+  default) to a separate location. At minimum, copy the runtime database
+  (`state/runtime.sqlite` by default) together with its `-wal` and `-shm`
+  sidecar files. Confirm you have enough disk space for both that copy and the
+  automatic pre-upgrade backup, and keep the previous binary or note how to
+  reinstall it. Before modifying an existing schema, the new binary writes a
+  verified backup next to the database at
+  `state/runtime.sqlite.schema-upgrade.<timestamp>.bak` and keeps the 3 most
+  recent backups. Because that backup sits on the same disk as the database, it
+  does not replace your own copy.
+- **Check and migrate:** With the daemon stopped, run
+  `holon daemon validate-startup` before starting the new version. It opens the
+  existing runtime database in read-only mode and checks whether the new binary
+  can start, exiting with code `22` when a schema migration is required. To
+  apply the upgrade during the maintenance window instead of on first start, run
+  `holon daemon validate-startup --migrate` while the daemon is stopped; it
+  applies pending migrations and backfills, after which you can start the
+  daemon. Other offline CLI inspection commands do not implicitly migrate an
+  existing schema; they fail with an upgrade hint instead.
+- **Monitoring:** `holon daemon logs` records when each migration starts and
+  finishes. The slow v133 migration also logs every phase as it starts
+  (`reclaim`, `reclaim_identities`, `current_scan`, `current_apply`,
+  `cold_scan`, `cold_apply`, `cold_check_index`, `cold_create_index`,
+  `drop_view`, `drop_table`, `register`, and `commit`), naming the table,
+  index, agent, or family it is working on and the time elapsed since the
+  migration started. Phases that process rows log a matching
+  `finished v133 phase` line with `processed_candidates` and `reclaimed_rows`,
+  and the heartbeat repeats the current phase about every 30 seconds. Neither
+  kind of line estimates a completion percentage or remaining time. At this
+  scale, a single phase taking several hours is normal; do not interrupt it.
+- **Rolling back:** Stop the daemon, restore your pre-upgrade backup, and run
+  the previous binary. An older binary cannot open a database whose schema is
+  newer than it supports, so replacing the binary alone is not a rollback.
+
+<a id="step-5-configure-models"></a>
+<a id="recommended-quick-setup-with-holon-onboard"></a>
+<a id="7-set-up-api-credentials"></a>
+
+<a id="step-2-configure-a-model"></a>
+
+## Step 2: Configure a model
 
 ```bash
-holon run "What is Holon?"
+holon onboard
+holon config doctor
 ```
 
-This executes one turn and exits. Great for quick tasks, but not ideal for interactive sessions.
+The wizard selects a provider, configures credentials, and chooses a model.
+Follow the [onboarding walkthrough](onboarding.md) if you need help with the
+prompts. Resolve missing credentials or an unavailable model before proceeding;
+never paste credentials into an agent conversation.
 
-### Option B: Daemon mode (recommended for agents)
+<a id="step-2-start-the-holon-runtime"></a>
+<a id="option-b-daemon-mode-recommended-for-agents"></a>
+<a id="4-run-as-a-background-daemon"></a>
 
-Start the background daemon:
+<a id="step-3-start-the-runtime"></a>
+
+## Step 3: Start the runtime
 
 ```bash
 holon daemon start
-```
-
-This starts Holon as a background service with:
-
-- **Unix socket** at `~/.holon/run/holon.sock` (local access)
-- **Control plane** for TUI and HTTP clients
-- **Persistent state** across sessions
-
-#### Verify the daemon is running
-
-```bash
 holon daemon status
 ```
 
-You should see runtime status including the default agent.
+<a id="verify-the-daemon-is-running"></a>
 
-#### Stop the daemon
+### Verify the daemon is running
+
+Check that status reports the expected running daemon. The daemon hosts agents
+and their work while clients connect and disconnect.
+
+<a id="step-4-create-an-agent"></a>
+<a id="2-create-an-agent"></a>
+
+<a id="step-4-create-a-named-agent"></a>
+
+## Step 4: Create a named agent
+
+Choose an unused ID; this example uses `first-helper`:
 
 ```bash
-holon daemon stop
+holon agent create first-helper
+holon agent list
+holon run --agent first-helper "Explain Rust ownership in three sentences. Do not change any files."
 ```
 
-## Step 3: Connect with the TUI
+Confirm that the list contains `first-helper` and that the request produces an
+answer. An agent appearing in the list proves creation, not that its model can
+answer; the small request checks both. If it fails, inspect the error and run
+`holon config doctor` again.
 
-The **Terminal UI (TUI)** provides an interactive interface for working with agents.
+<a id="the-default-agent"></a>
+
+### The default agent
+
+A new runtime also provides `main`. You can use it instead of creating a named
+agent. A named agent helps separate a continuing responsibility from other work;
+see [Agents and guidance](../concepts/agents.md).
+
+<a id="create-a-named-agent"></a>
+<a id="list-agents"></a>
+<a id="step-3-connect-with-the-tui"></a>
+<a id="5-use-the-terminal-ui-tui"></a>
+
+<a id="step-5-continue-in-a-client"></a>
+
+## Step 5: Continue in a client
+
+<a id="start-the-tui"></a>
 
 ### Start the TUI
 
@@ -126,209 +230,124 @@ The **Terminal UI (TUI)** provides an interactive interface for working with age
 holon tui
 ```
 
-The TUI connects to the local Unix socket by default.
+<a id="tui-basics"></a>
 
 ### TUI basics
 
-The TUI shows:
+Select `first-helper` before sending another request. Type `/` for the command
+menu and `/help` for the current shortcuts. See [TUI reference](../reference/tui.md)
+for navigation and commands.
 
-- **Agent list**: Current agents and their status
-- **Active agent**: The agent receiving your input
-- **Transcript**: Conversation history
-- **Task list**: Background tasks and work items
+<a id="basic-navigation"></a>
+<a id="switch-agents-in-the-tui"></a>
 
-### Basic navigation
+You can also use the [Web GUI](../guides/use-web-gui.md). Confirm the selected
+agent ID in either client so the follow-up goes to the same agent.
 
-- **Type** your message and press Enter to send
-- **Ctrl+C** to exit the TUI
-- **Arrow keys** or **Page Up/Down** to scroll through history
+<a id="option-a-cli-mode-quick-start"></a>
+<a id="1-one-shot-question"></a>
 
-### Remote TUI (optional)
+<a id="run-a-one-shot-question-instead"></a>
 
-To connect to a remote Holon instance:
+## Run a one-shot question instead
 
-```bash
-# On the remote host
-holon serve --access lan --host 192.168.1.10 --token-file ~/.holon/remote.token
-
-# From your local machine
-holon tui --connect http://192.168.1.10:7878 --token-file ~/.holon/remote.token
-```
-
-See [Remote TUI Access RFC](https://github.com/holon-run/holon/blob/main/docs/rfcs/remote-tui-access.md) for details.
-
-## Step 4: Create an agent
-
-Holon supports different agent types for different use cases.
-
-### The default agent
-
-When you start Holon, it automatically creates a **default agent** in `~/.holon/agents/main/`. This agent:
-
-- Has its own `agent_home` with `AGENTS.md`
-- Can have agent-local skills
-- Stores conversation history and work state
-
-### Create a named agent
-
-Create a specialized agent for a specific role:
+For a bounded request without a persistent daemon session:
 
 ```bash
-holon agent create reviewer
+holon run "Explain Rust ownership in three sentences"
 ```
 
-This creates a new agent in `~/.holon/agents/reviewer/` initialized with the default role contract.
+A one-shot run may use several model/tool turns before it finishes. Do not use
+it as a substitute for tracking work that must wait on CI or a later decision;
+see [Run a long-lived task](../guides/run-long-lived-task.md).
 
-### Use a template
+<a id="stop-the-daemon"></a>
 
-Templates provide reusable agent configurations:
+### Stop the daemon
 
-```bash
-# Use an installed or synced template by ID
-holon agent create docs-helper --template holon-developer
+After all work has finished, `holon daemon stop` stops the local daemon. Do not
+stop it merely to close a client: other agents may still be working.
 
-# Use a local template path
-holon agent create custom --template /path/to/template
-
-# Use a GitHub template URL
-holon agent create github-agent --template https://github.com/owner/repo/tree/main/template-path
-```
-
-### List agents
-
-```bash
-holon agent list
-```
-
-### Switch agents in the TUI
-
-In the TUI, you can switch between agents using the agent list view.
-
-## Step 5: Configure models
-
-### Recommended: Quick setup with `holon onboard`
-
-The fastest way to configure Holon is the interactive onboarding wizard:
-
-```bash
-holon onboard
-```
-
-In a terminal, this launches an interactive TUI that walks you through:
-
-1. **Provider selection** — choose from built-in providers (Anthropic, OpenAI,
-   DeepSeek, Codex, etc.) or a custom provider
-2. **Credential entry** — for OpenAI Codex: browser-based OAuth login; for other
-   providers: enter your API key (input is never echoed or stored in logs)
-3. **Model selection** — pick your default model, or enter a custom model id
-4. **Search configuration** — enable DuckDuckGo managed search, model-native
-   search, or keep search disabled
-
-`holon onboard` writes the config, stores credentials securely, and prints a
-summary. It's the recommended path for first-time setup.
-
-### Manual setup (alternative)
-
-Holon requires model configuration to work with providers like Anthropic or OpenAI.
-
-### Configuration layers
-
-Holon uses three configuration layers:
-
-1. **Startup settings** (environment variables, CLI flags)
-2. **Runtime configuration** (`config.json`)
-3. **Agent state** (per-agent overrides)
-
-See [Runtime Configuration Surface RFC](https://github.com/holon-run/holon/blob/main/docs/rfcs/runtime-configuration-surface.md) for details.
-
-### Set provider credentials
-
-#### Option A: Environment variables (quick start)
-
-```bash
-# Anthropic
-export ANTHROPIC_AUTH_TOKEN="your-api-key"
-
-# OpenAI
-export OPENAI_API_KEY="your-api-key"
-```
-
-#### Option B: Credential store (recommended for persistent config)
-
-Store credentials securely without exposing them in shell history or
-environment variables:
-
-```bash
-holon config credentials set --kind api_key --stdin anthropic
-# Paste your ANTHROPIC_AUTH_TOKEN and press Enter
-```
-
-### Set the default model
-
-```bash
-holon config set model.default "anthropic@default/claude-sonnet-4-6"
-```
-
-### Agent-level model override
-
-An agent can override the default model:
-
-```bash
-holon agent model set "anthropic@default/claude-sonnet-4-6" reviewer
-```
-
-See [Configuration reference](/reference/configuration.md) for more details on agent model overrides.
-
-### Verify model configuration
-
-```bash
-holon config get model.default
-holon config doctor
-```
-
-To see available models:
-
-```bash
-holon config models list
-```
+<a id="next-steps"></a>
 
 ## Next steps
 
-Now that you have your first agent running:
+### Try a handoff between two agents
 
-- **Explore concepts**: Read [Runtime model](/concepts/runtime-model.md) and [Trust boundaries](/concepts/trust-boundaries.md)
-- **Try examples**: See [Quick examples](/guides/quick-examples.md) for common tasks
-- **Build integrations**: Check the [Integration guide](/guides/integration.md)
-- **Reference documentation**: See [CLI reference](/reference/cli.md), [HTTP control plane](/reference/http-control-plane.md), and [Configuration reference](/reference/configuration.md)
+Give your first agent these two sample messages:
+
+> “Can I close the web client while a task runs?” and “If I shut down the server, will the agent keep working?” What’s the common question? Explain how the two situations differ.
+
+[Create a second agent](../guides/create-agent.md) to write the FAQ. Paste both messages and the first agent’s notes into its conversation, then ask:
+
+> Draft one FAQ entry. The runtime runs on the server. Closing the web client leaves it running, but shutting down the server stops it. Don’t publish anything.
+
+Check that the answer distinguishes closing the client from stopping the host. You decide whether to use it.
+
+For recurring work, [give each agent a dedicated role](../guides/organize-agent-skills-and-roles.md). For a one-time check, [delegate to a temporary subagent](../guides/delegate-work.md).
+
+### Share an agent with coworkers
+
+If several people need to work with the same agent, [set up a shared server and team login](../guides/share-with-your-team.md). You can skip this when you run multiple agents on your own.
+
+### More setup options
+
+<a id="use-a-template"></a>
+- [Create an agent from a template](../guides/create-agent.md) covers finding
+  and preparing a role template before creating another agent.
+
+<a id="3-switch-models"></a>
+<a id="manual-setup-alternative"></a>
+<a id="configuration-layers"></a>
+<a id="set-provider-credentials"></a>
+<a id="option-a-environment-variables-quick-start"></a>
+<a id="option-b-credential-store-recommended-for-persistent-config"></a>
+<a id="set-the-default-model"></a>
+<a id="agent-level-model-override"></a>
+<a id="verify-model-configuration"></a>
+<a id="8-inspect-configuration"></a>
+- [Configure models](../guides/configure-models.md) covers manual credentials,
+  per-agent model choices, fallback, and configuration inspection.
+
+<a id="remote-tui-optional"></a>
+- [Connect to a remote runtime](../guides/connect-remote-runtime.md) covers
+  access modes, authentication, and remote clients.
+
+<a id="6-start-the-http-server"></a>
+- [Automate over HTTP](../guides/automate-over-http.md) covers submitting and
+  following work through the API.
+
+<a id="9-run-a-multi-turn-task"></a>
+<a id="10-create-an-agent-with-a-custom-workspace"></a>
+- [Work with workspaces](../guides/work-with-workspaces.md) covers project
+  selection and isolated changes. [Run a long-lived task](../guides/run-long-lived-task.md)
+  covers goals that need durable progress and waits.
+
+<a id="see-also"></a>
+
+<a id="troubleshooting"></a>
 
 ## Troubleshooting
 
+<a id="daemon-wont-start"></a>
+
 ### Daemon won't start
 
-Check if another instance is running:
+Check `holon daemon status` and `holon daemon logs`. Resolve the reported startup
+error rather than deleting runtime state or repeatedly starting another daemon.
 
-```bash
-holon daemon status
-holon daemon stop
-holon daemon start
-```
+<a id="tui-cant-connect"></a>
 
 ### TUI can't connect
 
-Verify the daemon is running and the socket exists:
+Confirm that the daemon is running on the host you intend to use. For a remote
+connection, follow the remote guide above rather than assuming the local socket
+can reach another machine.
 
-```bash
-ls ~/.holon/run/holon.sock
-holon daemon status
-```
+<a id="model-errors"></a>
 
 ### Model errors
 
-Verify your credentials:
-
-```bash
-echo $ANTHROPIC_AUTH_TOKEN
-holon config get model.default
-```
-
-For more help, see [Troubleshooting guide](/guides/troubleshooting.md).
+Run `holon config doctor`. Check the chosen model and credentials with the
+model-configuration guide above. See [Troubleshooting](../guides/troubleshooting.md)
+for diagnosing a request that was accepted but failed or stopped making progress.

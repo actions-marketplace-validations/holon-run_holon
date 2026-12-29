@@ -1,0 +1,1 @@
+Start a shell command inside the workspace (`cmd`, optional `workdir`, `shell`, `login`, `tty`, `duplicate_policy` defaulting to `reuse_running`, `accepts_input`, `yield_time_ms` defaulting to `10_000` ms, and `max_output_tokens`). Short commands return inline; longer non-interactive commands promote to a managed `command_task` automatically.

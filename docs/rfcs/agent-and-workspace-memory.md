@@ -333,10 +333,24 @@ records and curated projections only:
 
 - `agent_home/memory/self.md`;
 - `agent_home/memory/operator.md`;
-- workspace profile records;
 - briefs;
 - context episodes;
 - work items.
+
+The workspace registry is not a memory source. Registering or updating a
+workspace does not enqueue index work, and search and exact reads do not
+expose legacy `workspace_profile` projections derived from the registry.
+Workspace IDs still scope runtime records that already use workspace visibility.
+
+Tool executions are not a memory source either. Running any tool, including
+`ExecCommand`, `ExecCommandBatch`, and `MemorySearch` itself, does not enqueue
+index work, so a search result is never re-indexed as its own input. Search and
+exact index reads do not return legacy projections of any kind an older runtime
+indexed for a tool execution (`tool_command_receipt`, `tool_command_output`,
+`tool_execution_output`, and their `*_preview` variants), and a rebuild prunes
+them. `MemoryGet` still resolves every
+`tool_execution:<id>[:batch_item:<n>]:{cmd,stdout,stderr,output}` ref directly
+from the tool execution record.
 
 The derived SQLite index stores both original source text and indexed text.
 Search uses the indexed projection, including CJK bigram expansion. `MemoryGet`
@@ -347,6 +361,9 @@ Workspace scoping is source-record owned. Runtime records that can become
 workspace evidence, including briefs, context episodes, and work items, persist
 their `workspace_id` at write time. Indexing reads that field directly rather
 than inferring scope from `workspace_entered` or `workspace_used` events.
+An agent without an active workspace entry writes its briefs with the canonical
+`agent_home:<agent_id>` id, which is also the default search scope of that
+agent.
 
 Normal workspace Markdown such as `README.md`, `docs/`, research notes, issue
 drafts, and arbitrary `*.md` files are not indexed by `MemorySearch`.
@@ -360,6 +377,57 @@ index dirty, successful controlled file writes repair known memory Markdown
 paths when they are touched, and `MemorySearch` performs bounded stale repair
 before querying. If the index is missing or dirty, it is rebuilt from the
 source-of-truth records.
+
+### Bounded rebuild convergence
+
+A full rebuild must be resumable and bounded at every expensive boundary. The
+runtime persists one rebuild job per agent, scans each source family with a
+keyset cursor, writes only a bounded page in one index transaction, prunes old
+documents in bounded pages, and finalizes checkpoints separately. The job and
+its seen-document set are derived state in the shared index database, so daemon
+restart resumes the current phase instead of restarting an unbounded scan.
+
+Prune pages candidates by document key, not only the documents absent from the
+seen set. An all-seen page still consumes the slice budget and persists its
+cursor. Healthy FTS removal uses the document-to-rowid map. If that map is
+incomplete, `prune_repair` scans FTS rowid candidates in bounded pages before
+`prune_repaired` resumes document cleanup; it never repeats an unindexed FTS-key
+scan for each stale document.
+
+The legacy `finalize` phase first transitions to `cleanup_pending`, which pages
+pending candidates by document key, and then `cleanup_seen`, which removes only
+a bounded page of the current generation's seen set. `finalize_commit` publishes
+checkpoints, metadata, the monotonic applied cursor, and job completion in one
+short index transaction. Existing jobs persisted at `finalize` enter the same
+cleanup path after restart.
+
+Maintenance batches release the per-path writer coordinator after each commit,
+so queued foreground writers can run before the next batch. Candidate pages are
+capped at 64 rows; document/FTS mutation loops also yield at a cooperative
+25-millisecond budget. This is not preemption of an individual SQLite statement
+or commit, nor a hard wall-clock latency guarantee. The foreground five-second
+queue/retry deadline is unchanged.
+
+These bounds cover shared-index writer turns. The `holon-memory-index` crate
+coordinates refresh, rebuild completion, and outbox acknowledgment. Runtime
+supplies scoped source reads, curated Markdown paths, and its outbox
+repository. Best-effort outbox GC runs through that repository after the
+index commits the contiguous applied prefix or the rebuild checkpoint.
+
+The rebuild captures the runtime outbox produced watermark at start. Finalize
+advances the applied cursor monotonically to at least that watermark and only
+acknowledges pending index rows that predate the rebuild. Writes after the
+snapshot remain pending for normal incremental consumption. The dirty marker is
+consumed when the job starts; a new dirty marker created while the job runs is
+not cleared by finalize and therefore schedules another self-heal pass.
+
+An agent with an active rebuild temporarily defers its own incremental drain,
+but one bounded slice returns control to the daemon's serial round so other
+agents can advance before that rebuild completes. Search remains available over
+the mixed old/new derived projection and reports `rebuild_in_progress` plus the
+current phase and last-progress timestamp. A daemon watchdog warns while an
+individual agent slice is still blocked; it is observability, not an unsafe
+attempt to cancel a running SQLite or blocking-thread operation.
 
 LLM extraction should not be required for every message. If Holon adds
 LLM-based extraction later, it should be boundary-triggered:

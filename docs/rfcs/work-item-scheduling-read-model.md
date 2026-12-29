@@ -26,7 +26,7 @@ The read model may use only:
 
 - `WorkItemRecord.state`;
 - scheduler-sensitive dispatch generation or its canonical source facts;
-- typed manual hold and compatibility blocker/recheck facts during migration;
+- typed execution protocol state, including explicit pauses;
 - WorkItem-scoped `WaitConditionRecord`s across `Active`, `Triggered`,
   `Consumed`, and terminal states, including owner, wait generation, trigger
   generation, and consuming activation identity;
@@ -41,6 +41,11 @@ The read model may use only:
 
 `AgentState.current_turn_work_item_id` is turn attribution and is never a
 fallback current-focus fact.
+
+`WorkItemRecord.blocked_by` is descriptive text for display and context only.
+Legacy `blocked_by_wait_id` and WorkItem recheck timestamps remain readable
+but do not affect scheduling. `WaitCondition.waiting_for` describes an actual
+wait; a `WaitFor` fallback belongs to that wait, not the WorkItem.
 
 `plan_status`, todo contents, plan text, assistant prose, and brief contents
 are coordination or display facts. They do not create or suppress scheduler
@@ -142,6 +147,11 @@ Candidate classes are derived from the same item projection:
 Ordering is stable within each class and is shared by prompt, HTTP, and TUI.
 Surfaces may truncate or group the projection but may not reinterpret it.
 
+`holon-scheduler` computes scheduler decisions and candidate proposals from
+borrowed scheduling facts. Runtime captures those facts from one observation,
+invokes selection hooks, and owns the admission checks and state changes
+that commit a dispatch.
+
 ## Public Projection
 
 HTTP state and WorkItem query endpoints return the shared projection. Canonical
@@ -195,7 +205,11 @@ Core properties:
 - active wait reason is retained;
 - a triggered wait does not clear a manual hold;
 - plan status never changes scheduler state; and
-- record-only and fully loaded projections use the same derivation function.
+- record-only and fully loaded projections use the same derivation function,
+  but record-only readiness intentionally omits wait and continuation facts.
+  Transition/audit paths must use a fact-backed projection when those facts are
+  available; reduced record readiness must not be presented as the current
+  scheduling posture.
 
 ## Migration
 

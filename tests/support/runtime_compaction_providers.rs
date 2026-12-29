@@ -58,6 +58,7 @@ impl AgentProvider for MaxOutputRecoveryProvider {
                 Log aggregation and analysis support debugging and compliance.";
 
             return Ok(ProviderTurnResponse {
+                normalized_token_usage: None,
                 blocks: vec![ModelBlock::Text {
                     text: extensive_text.into(),
                 }],
@@ -85,6 +86,7 @@ impl AgentProvider for MaxOutputRecoveryProvider {
             );
 
             return Ok(ProviderTurnResponse {
+                normalized_token_usage: None,
                 blocks: vec![ModelBlock::ToolUse {
                     id: "sleep-1".into(),
                     name: "Sleep".into(),
@@ -92,6 +94,7 @@ impl AgentProvider for MaxOutputRecoveryProvider {
                         "reason": "Generated comprehensive technical report covering architecture patterns, data flow strategies, security considerations, performance optimization, and monitoring approaches. All requested sections have been completed."
                     }),
                     kind: holon::provider::ModelToolCallKind::Function,
+                    provider_data: None,
                 }],
                 stop_reason: None,
                 input_tokens: 100,
@@ -138,6 +141,7 @@ impl AgentProvider for RepeatedCompactionProvider {
 
         match call_count {
             1 => Ok(ProviderTurnResponse {
+                normalized_token_usage: None,
                 blocks: vec![
                     ModelBlock::Text {
                         text: "Round 1: initial reconnaissance. ".repeat(140),
@@ -150,6 +154,7 @@ impl AgentProvider for RepeatedCompactionProvider {
                             "max_output_tokens": 12
                         }),
                         kind: holon::provider::ModelToolCallKind::Function,
+                        provider_data: None,
                     },
                 ],
                 stop_reason: Some("tool_use".into()),
@@ -161,6 +166,7 @@ impl AgentProvider for RepeatedCompactionProvider {
                 request_diagnostics: None,
             }),
             2 => Ok(ProviderTurnResponse {
+                normalized_token_usage: None,
                 blocks: vec![
                     ModelBlock::Text {
                         text: "Round 2: follow-up probing continues. ".repeat(140),
@@ -173,6 +179,7 @@ impl AgentProvider for RepeatedCompactionProvider {
                             "max_output_tokens": 12
                         }),
                         kind: holon::provider::ModelToolCallKind::Function,
+                        provider_data: None,
                     },
                 ],
                 stop_reason: Some("tool_use".into()),
@@ -184,6 +191,7 @@ impl AgentProvider for RepeatedCompactionProvider {
                 request_diagnostics: None,
             }),
             3 => Ok(ProviderTurnResponse {
+                normalized_token_usage: None,
                 blocks: vec![
                     ModelBlock::Text {
                         text: "Round 3: checkpoint anchor remains unchanged. ".repeat(140),
@@ -196,6 +204,7 @@ impl AgentProvider for RepeatedCompactionProvider {
                             "max_output_tokens": 12
                         }),
                         kind: holon::provider::ModelToolCallKind::Function,
+                        provider_data: None,
                     },
                 ],
                 stop_reason: Some("tool_use".into()),
@@ -207,6 +216,7 @@ impl AgentProvider for RepeatedCompactionProvider {
                 request_diagnostics: None,
             }),
             4 => Ok(ProviderTurnResponse {
+                normalized_token_usage: None,
                 blocks: vec![ModelBlock::Text {
                     text: "Round 4: checkpoint-ready continuation with deterministic next step. "
                         .repeat(140),
@@ -220,6 +230,7 @@ impl AgentProvider for RepeatedCompactionProvider {
                 request_diagnostics: None,
             }),
             _ => Ok(ProviderTurnResponse {
+                normalized_token_usage: None,
                 blocks: vec![ModelBlock::Text {
                     text: "Checkpointed review complete; carry the current discovery forward."
                         .into(),
@@ -267,6 +278,7 @@ impl AgentProvider for MaxOutputThenCompactionProvider {
 
         match call_count {
             1 => Ok(ProviderTurnResponse {
+                normalized_token_usage: None,
                 blocks: vec![ModelBlock::Text {
                     text: "[analysis] ".repeat(260),
                 }],
@@ -279,6 +291,7 @@ impl AgentProvider for MaxOutputThenCompactionProvider {
                 request_diagnostics: None,
             }),
             2 => Ok(ProviderTurnResponse {
+                normalized_token_usage: None,
                 blocks: vec![
                     ModelBlock::Text {
                         text:
@@ -293,6 +306,7 @@ impl AgentProvider for MaxOutputThenCompactionProvider {
                             "max_output_tokens": 16
                         }),
                         kind: holon::provider::ModelToolCallKind::Function,
+                        provider_data: None,
                     },
                 ],
                 stop_reason: Some("tool_use".into()),
@@ -304,6 +318,7 @@ impl AgentProvider for MaxOutputThenCompactionProvider {
                 request_diagnostics: None,
             }),
             3 => Ok(ProviderTurnResponse {
+                normalized_token_usage: None,
                 blocks: vec![
                     ModelBlock::Text {
                         text: "Round 3: continued verification without dropping context. "
@@ -317,6 +332,7 @@ impl AgentProvider for MaxOutputThenCompactionProvider {
                             "max_output_tokens": 16
                         }),
                         kind: holon::provider::ModelToolCallKind::Function,
+                        provider_data: None,
                     },
                 ],
                 stop_reason: Some("tool_use".into()),
@@ -328,6 +344,7 @@ impl AgentProvider for MaxOutputThenCompactionProvider {
                 request_diagnostics: None,
             }),
             4 => Ok(ProviderTurnResponse {
+                normalized_token_usage: None,
                 blocks: vec![ModelBlock::Text {
                     text: "Round 4: follow-up synthesis for compacted checkpoint continuity."
                         .into(),
@@ -341,6 +358,7 @@ impl AgentProvider for MaxOutputThenCompactionProvider {
                 request_diagnostics: None,
             }),
             _ => Ok(ProviderTurnResponse {
+                normalized_token_usage: None,
                 blocks: vec![ModelBlock::Text {
                     text: "Recovery path complete.".into(),
                 }],
@@ -418,6 +436,7 @@ impl AgentProvider for MultiPassCompactionRecoveryFlowProvider {
 
         match call_index {
             1 => Ok(ProviderTurnResponse {
+                normalized_token_usage: None,
                 blocks: vec![ModelBlock::Text {
                     text: format!(
                         "Round 1 planning {} {}",
@@ -434,6 +453,7 @@ impl AgentProvider for MultiPassCompactionRecoveryFlowProvider {
             request_diagnostics: None
             }),
             2 => Ok(ProviderTurnResponse {
+                normalized_token_usage: None,
                 blocks: vec![
                     ModelBlock::Text {
                         text: format!(
@@ -449,6 +469,7 @@ impl AgentProvider for MultiPassCompactionRecoveryFlowProvider {
                             "max_output_tokens": 24
                         }),
                         kind: holon::provider::ModelToolCallKind::Function,
+                        provider_data: None,
                     },
                 ],
                 stop_reason: Some("tool_use".into()),
@@ -467,6 +488,7 @@ impl AgentProvider for MultiPassCompactionRecoveryFlowProvider {
                     .clone()
                     .unwrap_or_else(|| "missing-task".into());
                 Ok(ProviderTurnResponse {
+                    normalized_token_usage: None,
                     blocks: vec![
                         ModelBlock::Text {
                             text: format!(
@@ -475,13 +497,13 @@ impl AgentProvider for MultiPassCompactionRecoveryFlowProvider {
                             )
                         },
                         ModelBlock::ToolUse {
-                            id: "task-output-round-3".into(),
-                            name: "TaskOutput".into(),
+                            id: "task-status-round-3".into(),
+                            name: "TaskStatus".into(),
                             input: serde_json::json!({
-                                "task_id": task_id,
-                                "block": false
+                                "task_id": task_id
                             }),
                             kind: holon::provider::ModelToolCallKind::Function,
+                            provider_data: None,
                         },
                     ],
                     stop_reason: Some("tool_use".into()),
@@ -493,13 +515,36 @@ impl AgentProvider for MultiPassCompactionRecoveryFlowProvider {
             request_diagnostics: None
                 })
             }
-            4 => Ok(ProviderTurnResponse {
+            4 => {
+                let output_path = request.conversation.iter().find_map(|message| {
+                    let ConversationMessage::UserToolResults(blocks) = message else {
+                        return None;
+                    };
+                    blocks.iter().find_map(|block| {
+                        let value: serde_json::Value = serde_json::from_str(&block.content).ok()?;
+                        value["result"]["task"]["command"]["output_path"]
+                            .as_str()
+                            .map(str::to_owned)
+                    })
+                }).expect("TaskStatus must confirm the seed task output path");
+                Ok(ProviderTurnResponse {
+                    normalized_token_usage: None,
                 blocks: vec![
                     ModelBlock::Text {
                         text: format!(
                             "Round 4 checkpointing {}",
                             "stable progression ".repeat(220)
                         )
+                    },
+                    ModelBlock::ToolUse {
+                        id: "read-seed-round-4".into(),
+                        name: "ExecCommand".into(),
+                        input: serde_json::json!({
+                            "cmd": format!("head -c 512 -- '{}'", output_path.replace('\'', "'\\''")),
+                            "max_output_tokens": 24
+                        }),
+                        kind: holon::provider::ModelToolCallKind::Function,
+                        provider_data: None,
                     },
                     ModelBlock::ToolUse {
                         id: "exec-round-4".into(),
@@ -509,6 +554,7 @@ impl AgentProvider for MultiPassCompactionRecoveryFlowProvider {
                             "max_output_tokens": 24
                         }),
                         kind: holon::provider::ModelToolCallKind::Function,
+                        provider_data: None,
                     },
                 ],
                 stop_reason: Some("tool_use".into()),
@@ -518,8 +564,10 @@ impl AgentProvider for MultiPassCompactionRecoveryFlowProvider {
                 provider_message_id: None,
             provider_request_id: None,
             request_diagnostics: None
-            }),
+            })
+            },
             _ => Ok(ProviderTurnResponse {
+                normalized_token_usage: None,
                 blocks: vec![ModelBlock::Text {
                     text: "Completed after bounded repeated compaction.".into()
                 }],

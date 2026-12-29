@@ -3,6 +3,7 @@ import { ArrowLeft, LayoutTemplate, PackageOpen } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { MarkdownContent } from "../../components/MarkdownContent";
+import { PageHeading } from "../../components/ui/PageHeading";
 import { Button } from "../../components/ui/Button";
 import { Card, CardContent, CardHeader } from "../../components/ui/Card";
 import { EmptyState } from "../../components/ui/EmptyState";
@@ -25,10 +26,12 @@ interface TemplatesPageProps {
   onInstallTemplate: (githubUrl: string) => Promise<boolean>;
   onRemoveTemplate: (templateId: string) => Promise<boolean>;
   onOpenTemplate: (catalogId: string) => void;
+  onCreateAgent?: (template: string) => void;
   onAddRemoteSource: (sourceId: string, url: string, gitRef?: string) => Promise<boolean>;
   onRemoveRemoteSource: (sourceId: string) => Promise<boolean>;
   onDismissDiagnostics: () => void;
   onDismissError: () => void;
+  embedded?: boolean;
 }
 
 interface TemplateDetailPageProps {
@@ -53,10 +56,12 @@ export function TemplatesPage({
   onInstallTemplate,
   onRemoveTemplate,
   onOpenTemplate,
+  onCreateAgent,
   onAddRemoteSource,
   onRemoveRemoteSource,
   onDismissDiagnostics,
   onDismissError,
+  embedded = false,
 }: TemplatesPageProps) {
   const { t } = useTranslation();
   const templates = catalog.catalog;
@@ -136,21 +141,21 @@ export function TemplatesPage({
   }
 
   return (
-    <div className="templates-inner skills-inner scroll-surface">
-      <section className="skills-hero context-card">
-        <div className="skills-hero-copy">
-          <span className="eyebrow">{t("templatesPage.templateLibrary")}</span>
-          <h1>{t("templatesPage.title")}</h1>
-        </div>
-        <div className="skills-actions" aria-label={t("templatesPage.templateLibrary")}>
+    <div
+      className={
+        embedded
+          ? "templates-inner skills-inner settings-embedded-section"
+          : "templates-inner skills-inner workspace-page workspace-page-content scroll-surface"
+      }
+    >
+      <PageHeading title={t("templatesPage.title")} actions={<>
           <Button type="button" variant="outline" disabled={loading || syncInProgress} onClick={() => void onSyncSources()}>
             {syncInProgress ? t("templatesPage.syncing") : t("templatesPage.syncSources")}
           </Button>
           <Button type="button" variant="outline" disabled={loading} onClick={onRefresh}>
             {loading ? t("common.refreshing") : t("common.refresh")}
           </Button>
-        </div>
-      </section>
+      </>} />
 
       {error ? (
         <div className="skills-error" role="alert">
@@ -188,6 +193,8 @@ export function TemplatesPage({
           </div>
         </CardHeader>
         <CardContent>
+          <details className="library-install">
+            <summary>{t("templatesPage.installTemplate")}</summary>
           <div className="template-actions-grid">
 
             <form className="skills-add-form" onSubmit={(event) => void handleInstall(event)}>
@@ -208,6 +215,8 @@ export function TemplatesPage({
           <p className="skills-add-help">
             {t("templatesPage.addHelp")}
           </p>
+
+          </details>
 
           <div className="skills-toolbar" role="search">
             <label className="skills-search">
@@ -240,6 +249,7 @@ export function TemplatesPage({
                   template={template}
                   loading={loading}
                   onOpen={onOpenTemplate}
+                  onCreateAgent={onCreateAgent}
                   onRemove={onRemoveTemplate}
                 />
               ))}
@@ -258,7 +268,7 @@ export function TemplatesPage({
         </CardContent>
       </Card>
 
-      <details className="template-remote-sources-collapse" open>
+      <details className="template-remote-sources-collapse">
         <summary className="template-remote-sources-toggle">
           {t("templatesPage.remoteSources")} ({catalog.sources.length})
         </summary>
@@ -353,7 +363,7 @@ export function TemplateDetailPage({
   const [viewMode, setViewMode] = useState<"rendered" | "source">("rendered");
 
   return (
-    <div className="skills-inner scroll-surface">
+    <div className="skills-inner workspace-page workspace-page-content scroll-surface">
       <section className="skill-detail-hero context-card">
         <div>
           <button className="text-button" type="button" onClick={onBack}>
@@ -463,11 +473,13 @@ function TemplateCard({
   template,
   loading,
   onOpen,
+  onCreateAgent,
   onRemove,
 }: {
   template: AgentTemplateCatalogEntry;
   loading: boolean;
   onOpen: (catalogId: string) => void;
+  onCreateAgent?: (template: string) => void;
   onRemove: (templateId: string) => Promise<boolean>;
 }) {
   const { t } = useTranslation();
@@ -477,7 +489,7 @@ function TemplateCard({
       <button className="template-card-open" type="button" onClick={() => onOpen(template.catalogId)}>
         <span className="template-card-title">
           <strong>{template.name}</strong>
-          <StatusBadge className="state-chip" kind="connection" value={template.source} />
+          <StatusBadge className="state-chip" kind="connection" value={template.source} showLabel />
         </span>
         <span className="template-card-description">{template.description || template.template}</span>
         <span className="template-card-meta">
@@ -486,13 +498,30 @@ function TemplateCard({
           {template.sourceId ? <span>{template.sourceId}</span> : null}
         </span>
       </button>
-      <div className="template-card-actions">
-        {canRemove ? (
-          <Button type="button" size="sm" variant="outline" disabled={loading} onClick={() => void onRemove(template.templateId)}>
-            {t("templatesPage.remove")}
-          </Button>
-        ) : null}
-      </div>
+      {onCreateAgent || canRemove ? (
+        <div className="template-card-actions">
+          {onCreateAgent ? (
+            <Button type="button" size="sm" variant="accent" disabled={loading} onClick={() => onCreateAgent(template.template)}>
+              {t("templatesPage.createAgent")}
+            </Button>
+          ) : null}
+          {canRemove ? (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={loading}
+              onClick={() => {
+                if (typeof window === "undefined" || window.confirm(t("templatesPage.removeConfirm", { name: template.name }))) {
+                  void onRemove(template.templateId);
+                }
+              }}
+            >
+              {t("templatesPage.remove")}
+            </Button>
+          ) : null}
+        </div>
+      ) : null}
     </li>
   );
 }

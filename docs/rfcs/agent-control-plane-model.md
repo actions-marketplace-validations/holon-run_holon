@@ -85,6 +85,62 @@ The important distinctions are:
 - fresh versus forked context derivation
 - inherited versus isolated workspace projection
 
+## Peer control-plane access
+
+**Decision (#5203).** Within one runtime, agents are peers for CLI and HTTP
+control operations. Holon does not know which agent will coordinate another.
+For example, A may be asked to bind a connector for B today and B to manage
+A's subscriptions tomorrow. Neither needs to supervise the other. The task
+defines what an agent is asked to do; reachability is not delegation.
+
+Separate three questions:
+
+1. **Which target?** An explicit target wins. For a command that defaults to
+   self, use the declared agent when the target is omitted. Without a declaration
+   keep the command's documented default or require a target. See the
+   [CLI invocation contract](./agent-aware-cli-invocation.md).
+2. **Who is declared?** `HOLON_CALLER_*` and corresponding HTTP headers can be
+   changed or cleared. Use them for defaults and tracing only. Record the
+   declared source separately from the target. Reject malformed context as
+   invalid input, not as a fallback to operator mode. Neither absence nor a
+   match with the target proves identity or grants authority.
+3. **Is the operation allowed?** Apply common control-plane admission and
+   enforce the actual resource contract independently of the declaration.
+   Do not add self-only, operator-only, parent/child, or approval gates based
+   on caller context. Decide transport trust (including loopback TCP) at the
+   control-plane level, not independently in feature handlers.
+
+For example, A may select B's inbox, but an ACK addressed to B must not
+change A's entries. A tool call targeting B still needs B's effective grant.
+Peer access neither pools resources nor changes runtime-bound message
+authority, tool execution identity, task ownership, supervision, or deletion
+safety. It does not turn external input into operator instructions.
+
+Shared connector writes, quarantine retry, queue dispositions, dead-letter
+acknowledgement and AgentHome recovery confirmation use ordinary control
+admission. Retry and ACK still check incarnation and resource state. Ordinary
+workspace exit does not confirm recovery; explicit confirmation restores control in verified AgentHome without resuming pending project work. Explicit safe cleanup (`DeleteAgent` and CLI/HTTP safe cleanup / `cleanup-preflight`) is likewise decoupled from supervision (#5526): `DeleteAgent` checks real `AgentCreation` capability and CLI/HTTP checks control-plane admission, both sharing one runtime target judgment and independent evidence cross-check without gating on parent/creator/supervisor identity or declared caller context. Offline database repair and local credential-file maintenance are not peer HTTP
+operations, but their CLI entry points (`config credentials oauth`, offline
+manual HTTP mappings, package credential setup, and `debug scheduler-recovery --rearm-task-result`)
+likewise do not reject declared callers (#5470): they enforce real execution
+conditions (exclusive maintenance locks, explicit flags such as `--apply` or
+`--confirm-binding` for legacy manual mappings, validation, and OAuth provider consent) while preserving
+caller provenance. Trigger `reveal` and `ensure` use ordinary control admission
+(#5205). Trusted-local access and supported sessions can therefore also read
+eligible non-default triggers by ID under the explicit target. Caller labels
+neither grant nor restrict access. Public callbacks still require their own
+capability.
+
+**Review and acceptance.** Hold credentials, transport, explicit target B,
+operation, and initial state fixed. With no declaration, A declared, or B
+declared, require the same admission decision and business effects, allowing
+different traces. Test both a permitted operation and a real denial (e.g.
+missing grant), plus omitted targets and malformed declarations separately.
+This decision supersedes conflicting caller-based restrictions in feature
+RFCs; existing implementations may still need migration. Before introducing
+isolation, update this RFC with the threat, trusted identity source,
+enforcement point, and impact on delegated workflows.
+
 ## Canonical Runtime Objects
 
 Holon should standardize on four primary control-plane objects.
@@ -233,14 +289,15 @@ This should be the only public way to create another reasoning context.
 The central inspection primitive should be:
 
 - `GetAgent`
-  - Returns a `GetAgentResult` envelope carrying the current `AgentSummary`.
+  - Returns one compact `GetAgentResult` for the requested agent, defaulting to self.
+  - `ListSubagents` pages through the caller’s directly supervised children with lightweight status/task references and optional cleanup diagnostics.
 
 `GetAgent` should read agent-plane state for the context-owning agent:
 
 - identity and visibility
 - lifecycle / closure posture
 - active work focus and waiting state
-- visible child-agent lineage where policy allows
+- the target’s own parent and lineage references where present
 
 `GetAgent` is distinct from task-plane inspection. `TaskStatus` should inspect a
 managed execution handle, while `GetAgent` should inspect the agent that owns
@@ -257,8 +314,67 @@ It should:
 - reject an optional stale `run_id` guard if the observed run has changed;
 - record an aborted terminal turn with reason `operator_aborted`;
 - record the dequeued message outcome as aborted rather than processed;
-- pause the agent by default after the abort so it does not immediately repeat
-  the same path.
+- leave the agent `Stopped` for `StopAfterAbort`, or scheduler-owned for
+  `IdleAfterAbort`, without releasing the physical execution lane before the
+  cancelled producer exits.
+
+An accepted operator abort is a durable negative replay decision for the exact
+current input, not an ordinary recoverable interruption. Before acknowledging
+the request or cancelling its future, commit the abort intent and Stop/Idle
+projection atomically. The intent records the agent incarnation, owner epoch,
+original cancellation lease, run, attempt, exact source message, and Turn.
+Failed persistence must not cancel the producer or acknowledge the abort.
+
+The producer's terminal settlement records `Aborted` with `operator_aborted`
+for the Turn and queue claim, and settles its admitted source consumption and
+execution attempt through the existing fenced settlement transaction. A late
+completion cannot replace an already committed terminal decision. This does
+not undo tool side effects, close the WorkItem, or cancel independent tasks,
+waits, timers, or business blockers.
+
+For a dispatch without an attempt, a confirmed rolled-back busy write may
+retry `operator_aborted` only against the original run, Turn, source and
+current incarnation. The writer rechecks the entire captured cancellation
+intent. This exception authorizes neither a completion nor a fallback abort.
+
+The attempt becomes `Settled`, with an owner-specific `Aborted` outcome rather
+than a recoverable `Interrupted` attempt. WorkItem cancellation leaves the
+WorkItem runnable without an input recovery anchor; admitted task-result
+consumption settles `InvalidOrStale`. Terminal submission rechecks the durable
+abort fence in its transaction, including precomputed completion and provider
+recovery. A supervised invocation reports this terminal outcome as cancelled.
+
+Exclusive startup may finish an unfinished dispatch-memory checkpoint for an
+aborted producer only with its exact persisted abort intent, original
+source/Turn/run, terminal queue claim, and settled attempt/outcome. Its
+session-bound proof is budgeted before decoding and revalidated at Finish;
+an abort is not converted into a recoverable startup interruption.
+
+Online terminal settlement retries transient locks only on proven non-commit.
+If readback is ambiguous, a retry or fallback abort must revalidate the same
+dequeued source, nonterminal Turn, and exact open attempt (or absence of one)
+under the writer lock. Changed evidence or cancellation prevents the fallback.
+
+The offline `debug runtime-db turn-settlement` and `debug scheduler-recovery`
+commands can repair a historical dispatch with a `started` memory checkpoint
+and no execution attempt. Holding the configured exclusive maintenance lock is
+necessary but is not evidence that a specific dispatch ended. The repair
+revalidates the original identity/incarnation, Turn/run, source and queue
+binding, checkpoint, and absence of live ownership in a single write
+transaction. It records the interruption and finishes the checkpoint with its
+original D1 memory settlement in that transaction. Live work and inconsistent
+receipts are refused; this authority is not available to online settlement or
+startup recovery. Serialized scheduler-recovery diagnostics are not an apply
+plan; the command applies only its in-memory audit candidate.
+
+Online admission, bootstrap, exact task/wait reentry, and debug recovery must
+all reject the cancelled source and its attached replay lineage. A new explicit
+submission has a new message identity and remains eligible. Historical
+`Interrupted` inputs with an exactly attached `operator_aborted` Turn converge
+idempotently to `Aborted` before admission; already `Processed` entries retain
+their recorded fact. Ambiguous associations fail closed rather than matching
+prompt text, timestamps, or WorkItem identity. Ordinary crash, interjection,
+provider recovery, and explicit task retry retain their existing policies.
 
 For bounded parent-supervised delegation, `SpawnAgent` should always return the
 new `agent_id` and return a task-plane handle when the parent keeps a
@@ -304,7 +420,7 @@ gravity.
 This means:
 
 - `ExecCommand` is the startup primitive
-- `TaskList`, `TaskStatus`, `TaskOutput`, `TaskStop`, and later `TaskInput`
+- `TaskList`, `TaskStatus`, `TaskStop`, and later `TaskInput`
   inspect and control managed execution state
 - delegated child context creation should move out of task language
 
@@ -641,7 +757,9 @@ task plane for bounded supervision:
 
 - `TaskStatus` for handle-level lifecycle state using `task_handle.task_id`
 - `TaskInput` for supervisor follow-up input
-- `TaskOutput` for progress and result output
+- bounded `holon tail --agent <id> --include-progress` for agent-scoped progress,
+  and `WaitFor(wake=task_result, resource=<task_id>, delivery=...)` for results;
+  observation is not task-exclusive and EOF is not completion
 - `TaskStop` for cancellation or termination of the supervised execution
 
 This should not replace future mailbox-style agent communication.

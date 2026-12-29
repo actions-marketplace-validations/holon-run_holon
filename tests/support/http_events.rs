@@ -9,7 +9,7 @@ use std::{
     sync::Arc,
 };
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use holon::{
     client::{EventStreamRequest, LocalClient},
     config::{AppConfig, ControlAuthMode},
@@ -22,8 +22,8 @@ use holon::{
         AdmissionContext, AgentStatus, AuditEvent, AuthorityClass, BriefCreatedAuditEvent,
         BriefKind, BriefRecord, CallbackDeliveryMode, CommandTaskSpec, ContinuationClass,
         ControlAction, ExternalTriggerStatus, MessageBody, MessageDeliverySurface, MessageEnvelope,
-        MessageKind, MessageOrigin, OperatorDeliveryStatus, Priority, TaskKind, TaskRecord,
-        TaskStatus, TodoItem, TodoItemState, ToolExecutionRecord, ToolExecutionStatus,
+        MessageKind, MessageOrigin, OperatorDeliveryStatus, Priority, QueueEntryStatus, TaskKind,
+        TaskRecord, TaskStatus, TodoItem, TodoItemState, ToolExecutionRecord, ToolExecutionStatus,
         WorkItemState,
     },
 };
@@ -129,13 +129,15 @@ async fn collect_sse_until_eof(response: reqwest::Response) -> Result<Vec<Parsed
     Ok(events)
 }
 
-fn append_lag_events(runtime: &holon::runtime::RuntimeHandle, count: usize) -> Result<()> {
+async fn append_lag_events(runtime: &holon::runtime::RuntimeHandle, count: usize) -> Result<()> {
     let padding = "x".repeat(64 * 1024);
     for n in 0..count {
-        runtime.storage().append_event(&AuditEvent::legacy(
-            "lag_test_event",
-            serde_json::json!({ "n": n, "padding": padding }),
-        ))?;
+        runtime
+            .append_audit_event_for_fixture(AuditEvent::legacy(
+                "lag_test_event",
+                serde_json::json!({ "n": n, "padding": padding }),
+            ))
+            .await?;
     }
     Ok(())
 }
@@ -162,25 +164,40 @@ async fn assert_lagged_stream_recovers(
         "the lagged stream should close before delivering every event"
     );
 
-    let page: serde_json::Value = client
-        .get(format!(
-            "{base}/api/agents/default/events?after_seq={last_contiguous_seq}&limit=512&order=asc"
-        ))
-        .send()
-        .await?
-        .json()
-        .await?;
-    let recovered = page["events"]
-        .as_array()
-        .expect("events")
-        .iter()
-        .filter(|event| event["type"] == "lag_test_event")
-        .count();
-    let streamed_count = streamed
+    let mut recovered_seqs: Vec<_> = streamed
         .iter()
         .filter(|event| event.event == "lag_test_event")
-        .count();
-    assert_eq!(streamed_count + recovered, expected_count);
+        .map(|event| event.data["event_seq"].as_u64().expect("stream sequence"))
+        .collect();
+    let mut after_seq = last_contiguous_seq;
+    loop {
+        let response = client
+            .get(format!(
+                "{base}/api/agents/default/events?after_seq={after_seq}&limit=512&order=asc"
+            ))
+            .send()
+            .await?;
+        let status = response.status();
+        let page: serde_json::Value = response.json().await?;
+        assert!(status.is_success(), "lag recovery HTTP {status}: {page}");
+        recovered_seqs.extend(
+            page["events"]
+                .as_array()
+                .expect("events")
+                .iter()
+                .filter(|event| event["type"] == "lag_test_event")
+                .map(|event| event["event_seq"].as_u64().expect("recovered sequence")),
+        );
+        let Some(next) = page["next_after_seq"].as_u64() else {
+            assert_eq!(page["has_newer"], false);
+            break;
+        };
+        assert_eq!(page["has_newer"], true);
+        assert!(next > after_seq, "recovery continuation must advance");
+        after_seq = next;
+    }
+    assert_eq!(recovered_seqs.len(), expected_count);
+    assert!(recovered_seqs.windows(2).all(|pair| pair[0] < pair[1]));
     Ok(())
 }
 
@@ -189,18 +206,24 @@ pub async fn events_route_supports_cursor_pagination() -> Result<()> {
     let runtime = host.default_runtime().await?;
     let client = reqwest::Client::new();
 
-    runtime.storage().append_event(&AuditEvent::legacy(
-        "test_event",
-        serde_json::json!({ "n": 1 }),
-    ))?;
-    runtime.storage().append_event(&AuditEvent::legacy(
-        "test_event",
-        serde_json::json!({ "n": 2 }),
-    ))?;
-    runtime.storage().append_event(&AuditEvent::legacy(
-        "test_event",
-        serde_json::json!({ "n": 3 }),
-    ))?;
+    runtime
+        .append_audit_event_for_fixture(AuditEvent::legacy(
+            "test_event",
+            serde_json::json!({ "n": 1 }),
+        ))
+        .await?;
+    runtime
+        .append_audit_event_for_fixture(AuditEvent::legacy(
+            "test_event",
+            serde_json::json!({ "n": 2 }),
+        ))
+        .await?;
+    runtime
+        .append_audit_event_for_fixture(AuditEvent::legacy(
+            "test_event",
+            serde_json::json!({ "n": 3 }),
+        ))
+        .await?;
     let latest: serde_json::Value = client
         .get(format!(
             "{base}/api/agents/default/events?limit=2&order=desc"
@@ -209,7 +232,9 @@ pub async fn events_route_supports_cursor_pagination() -> Result<()> {
         .await?
         .json()
         .await?;
-    let latest_events = latest["events"].as_array().expect("events");
+    let latest_events = latest["events"]
+        .as_array()
+        .unwrap_or_else(|| panic!("events page response: {latest}"));
     assert_eq!(latest_events.len(), 2);
     let latest_newest = latest_events[0]["event_seq"].as_u64().expect("newest seq");
     let latest_oldest = latest_events[1]["event_seq"].as_u64().expect("oldest seq");
@@ -313,6 +338,90 @@ pub async fn events_route_supports_cursor_pagination() -> Result<()> {
     Ok(())
 }
 
+pub async fn events_route_reads_raw_history_without_original_writer() -> Result<()> {
+    let (host, base, server) = spawn_server().await?;
+    let runtime = host.default_runtime().await?;
+    let event = AuditEvent::legacy(
+        "startup_external_side_effect_indeterminate",
+        serde_json::json!({ "original_writer": false }),
+    );
+    runtime.storage().append_event(&event)?;
+    let client = Client::new();
+    for limit in [8, 20, 5000] {
+        let response = client
+            .get(format!(
+                "{base}/api/agents/default/events?limit={limit}&order=desc"
+            ))
+            .send()
+            .await?;
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        let body: serde_json::Value = response.json().await?;
+        assert!(
+            body["events"]
+                .as_array()
+                .context("events")?
+                .iter()
+                .any(|row| row["id"] == event.id && row["payload"]["original_writer"] == false),
+            "committed history must be readable without qualifying it for live Current: {body}"
+        );
+    }
+    for index in 0..=holon::http::MAX_EVENT_STREAM_WINDOW {
+        runtime.storage().append_event(&AuditEvent::legacy(
+            "raw_cap_fixture",
+            serde_json::json!({"index": index}),
+        ))?;
+    }
+    let mut before_seq = None;
+    let mut raw_indexes = Vec::new();
+    let mut sequences = Vec::new();
+    let mut found_original = false;
+    loop {
+        let mut request = client.get(format!(
+            "{base}/api/agents/default/events?limit=5000&order=desc"
+        ));
+        if let Some(before) = before_seq {
+            request = request.query(&[("before_seq", before)]);
+        }
+        let response = request.send().await?;
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        let body: serde_json::Value = response.json().await?;
+        let events = body["events"].as_array().context("capped events")?;
+        assert_eq!(body["limit"], holon::http::MAX_EVENT_STREAM_WINDOW);
+        assert!(events.len() <= 256, "candidate budget bounds each page");
+        if before_seq.is_none() {
+            assert_eq!(events.len(), 256);
+            assert_eq!(body["has_older"], true);
+        }
+        for row in events {
+            sequences.push(row["event_seq"].as_u64().context("event sequence")?);
+            if row["type"] == "raw_cap_fixture" {
+                raw_indexes.push(row["payload"]["index"].as_u64().context("raw index")?);
+            }
+            found_original |= row["id"] == event.id && row["payload"]["original_writer"] == false;
+        }
+        let Some(next) = body["next_before_seq"].as_u64() else {
+            assert_eq!(body["has_older"], false);
+            break;
+        };
+        assert_eq!(body["has_older"], true);
+        assert!(
+            before_seq.is_none_or(|before| next < before),
+            "history continuation must advance"
+        );
+        before_seq = Some(next);
+    }
+    assert!(found_original, "raw history remains readable across pages");
+    assert_eq!(
+        raw_indexes,
+        (0..=holon::http::MAX_EVENT_STREAM_WINDOW as u64)
+            .rev()
+            .collect::<Vec<_>>()
+    );
+    assert!(sequences.windows(2).all(|pair| pair[0] > pair[1]));
+    server.abort();
+    Ok(())
+}
+
 pub async fn events_route_supports_cursor_replay() -> Result<()> {
     let (host, base, server) = spawn_server().await?;
     let runtime = host.default_runtime().await?;
@@ -389,12 +498,20 @@ pub async fn events_stream_supports_cursor_and_rfc3339_ts() -> Result<()> {
     assert!(replayed.data["event_log_epoch"]
         .as_str()
         .is_some_and(|epoch| epoch.starts_with("epoch_")));
-    assert_eq!(replayed.data["contract_version"].as_u64(), Some(1));
+    // Schema-less legacy events carry no constant per-event envelope metadata;
+    // the envelope contract version is declared once per stream instead.
+    assert!(replayed.data.get("contract_version").is_none());
+    assert!(replayed.data.get("payload_schema").is_none());
+    assert!(replayed.data.get("payload_schema_version").is_none());
+    let declared_contract_version = stream
+        .headers()
+        .get(holon::runtime_event::EVENT_CONTRACT_VERSION_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
     assert_eq!(
-        replayed.data["payload_schema"].as_str(),
-        Some("holon.runtime_event.legacy")
+        declared_contract_version,
+        Some(holon::runtime_event::RUNTIME_EVENT_CONTRACT_VERSION.to_string())
     );
-    assert_eq!(replayed.data["payload_schema_version"].as_u64(), Some(1));
 
     server.abort();
     Ok(())
@@ -409,10 +526,12 @@ pub async fn events_stream_receives_live_events_without_polling_replay() -> Resu
         .get(format!("{base}/api/agents/default/events/stream"))
         .send()
         .await?;
-    runtime.storage().append_event(&AuditEvent::legacy(
-        "live_test_event",
-        serde_json::json!({ "live": true }),
-    ))?;
+    runtime
+        .append_audit_event_for_fixture(AuditEvent::legacy(
+            "live_test_event",
+            serde_json::json!({ "live": true }),
+        ))
+        .await?;
 
     let event = next_sse_event_kind(&mut stream, "live_test_event").await?;
     assert_eq!(event.data["agent_id"], "default");
@@ -422,7 +541,7 @@ pub async fn events_stream_receives_live_events_without_polling_replay() -> Resu
     Ok(())
 }
 
-pub async fn global_events_stream_receives_live_agent_events() -> Result<()> {
+pub async fn global_events_stream_receives_roster_hints_without_event_payloads() -> Result<()> {
     let (host, base, server) = spawn_server().await?;
     let runtime = host.default_runtime().await?;
     let client = reqwest::Client::new();
@@ -431,18 +550,17 @@ pub async fn global_events_stream_receives_live_agent_events() -> Result<()> {
         .get(format!("{base}/api/events/stream"))
         .send()
         .await?;
-    runtime.storage().append_event(&AuditEvent::legacy(
-        "global_live_test_event",
-        serde_json::json!({ "global": true }),
-    ))?;
+    runtime
+        .append_audit_event_for_fixture(AuditEvent::legacy(
+            "global_live_test_event",
+            serde_json::json!({ "global": true }),
+        ))
+        .await?;
 
-    let event = next_sse_event_kind(&mut stream, "global_live_test_event").await?;
+    let event = next_sse_event_kind(&mut stream, "agent_roster_hint").await?;
     assert_eq!(event.data["agent_id"], "default");
-    assert_eq!(
-        event.data["event_seq"].as_u64(),
-        Some(event._id.parse::<u64>()?)
-    );
-    assert_eq!(event.data["payload"]["global"], true);
+    assert!(event._id.is_empty());
+    assert_eq!(event.data.as_object().map(|data| data.len()), Some(1));
 
     server.abort();
     Ok(())
@@ -458,7 +576,7 @@ pub async fn events_stream_closes_on_lag_and_recovers_from_contiguous_cursor() -
         .get(format!("{base}/api/agents/default/events/stream"))
         .send()
         .await?;
-    append_lag_events(&runtime, 256)?;
+    append_lag_events(&runtime, 256).await?;
     assert_lagged_stream_recovers(&base, &client, stream, 256).await?;
 
     server.abort();
@@ -475,14 +593,14 @@ pub async fn global_events_stream_closes_on_lag_and_recovers_per_agent() -> Resu
         .get(format!("{base}/api/events/stream"))
         .send()
         .await?;
-    append_lag_events(&runtime, 256)?;
+    append_lag_events(&runtime, 256).await?;
     assert_lagged_stream_recovers(&base, &client, stream, 256).await?;
 
     server.abort();
     Ok(())
 }
 
-pub async fn events_route_preserves_replay_provenance() -> Result<()> {
+pub async fn events_route_keeps_correlation_facts_in_payload() -> Result<()> {
     let (host, base, server) = spawn_server().await?;
     let runtime = host.default_runtime().await?;
     let client = reqwest::Client::new();
@@ -511,15 +629,18 @@ pub async fn events_route_preserves_replay_provenance() -> Result<()> {
     let replayed = next_sse_event_kind(&mut stream, "message_admitted").await?;
     assert_eq!(replayed.event, "message_admitted");
     assert_eq!(replayed.data["type"], "message_admitted");
-    assert_eq!(replayed.data["provenance"]["origin"]["kind"], "operator");
+    // Correlation facts live in the payload; the envelope no longer duplicates
+    // them into a `provenance` object.
+    assert_eq!(replayed.data["payload"]["origin"]["kind"], "operator");
     assert_eq!(
-        replayed.data["provenance"]["authority_class"],
+        replayed.data["payload"]["authority_class"],
         "operator_instruction"
     );
     assert_eq!(
-        replayed.data["provenance"]["delivery_surface"],
+        replayed.data["payload"]["delivery_surface"],
         "http_control_prompt"
     );
+    assert!(replayed.data.get("provenance").is_none());
     assert!(replayed.data.get("projection").is_none());
 
     server.abort();
@@ -531,29 +652,46 @@ pub async fn events_route_payload_includes_full_fields() -> Result<()> {
     let runtime = host.default_runtime().await?;
     let client = reqwest::Client::new();
 
-    client
+    let receipt: serde_json::Value = client
         .post(format!("{base}/api/control/agents/default/prompt"))
         .json(&serde_json::json!({ "text": "stable operator event bootstrap" }))
         .send()
+        .await?
+        .error_for_status()?
+        .json()
         .await?;
-    wait_until(|| Ok(runtime.storage().read_recent_events(1)?.first().is_some())).await?;
+    let message_id = receipt["message_id"]
+        .as_str()
+        .expect("bootstrap message id");
+    wait_until(|| {
+        let turns = runtime.storage().read_recent_turns(10)?;
+        let queue = runtime.storage().read_recent_queue_entries(20)?;
+        Ok(turns.iter().any(|turn| {
+            turn.input_message_ids.iter().any(|id| id == message_id) && turn.terminal.is_some()
+        }) && queue.iter().any(|entry| {
+            entry.message_id == message_id && entry.status == QueueEntryStatus::Processed
+        }))
+    })
+    .await?;
 
     let after_seq = newest_event_seq(&base, &client, None).await?;
 
-    runtime.storage().append_event(&AuditEvent::legacy(
-        "message_admitted",
-        serde_json::json!({
-            "agent_id": "default",
-            "message_id": "msg-stable",
-            "origin": { "kind": "operator" },
-            "authority_class": "operator_instruction",
-            "delivery_surface": "http_control_prompt",
-            "priority": "interject",
-            "summary": "operator prompt admitted",
-            "text_preview": "inspect status",
-            "raw_text": "debug-only prompt body"
-        }),
-    ))?;
+    runtime
+        .append_audit_event_for_fixture(AuditEvent::legacy(
+            "message_admitted",
+            serde_json::json!({
+                "agent_id": "default",
+                "message_id": "msg-stable",
+                "origin": { "kind": "operator" },
+                "authority_class": "operator_instruction",
+                "delivery_surface": "http_control_prompt",
+                "priority": "interject",
+                "summary": "operator prompt admitted",
+                "text_preview": "inspect status",
+                "raw_text": "debug-only prompt body"
+            }),
+        ))
+        .await?;
     let mut brief = BriefRecord::new(
         "default",
         BriefKind::Result,
@@ -563,22 +701,26 @@ pub async fn events_route_payload_includes_full_fields() -> Result<()> {
     );
     brief.work_item_id = Some("work-stable".into());
     let brief_id = brief.id.clone();
-    runtime.storage().append_event(&AuditEvent::legacy(
-        "brief_created",
-        serde_json::to_value(BriefCreatedAuditEvent::from_brief(&brief))?,
-    ))?;
-    runtime.storage().append_event(&AuditEvent::legacy(
-        "task_status_updated",
-        serde_json::json!({
-            "agent_id": "default",
-            "task_id": "task-stable",
-            "status": "completed",
-            "duration_ms": 123,
-            "exit_status": 0,
-            "summary": "cargo check passed",
-            "stdout": "debug-only output"
-        }),
-    ))?;
+    runtime
+        .append_audit_event_for_fixture(AuditEvent::legacy(
+            "brief_created",
+            serde_json::to_value(BriefCreatedAuditEvent::from_brief(&brief))?,
+        ))
+        .await?;
+    runtime
+        .append_audit_event_for_fixture(AuditEvent::legacy(
+            "task_status_updated",
+            serde_json::json!({
+                "agent_id": "default",
+                "task_id": "task-stable",
+                "status": "completed",
+                "duration_ms": 123,
+                "exit_status": 0,
+                "summary": "cargo check passed",
+                "stdout": "debug-only output"
+            }),
+        ))
+        .await?;
 
     let page = fetch_events_page_until(
         &client,
@@ -639,7 +781,7 @@ pub async fn events_route_payload_includes_full_fields() -> Result<()> {
     Ok(())
 }
 
-pub async fn events_route_max_level_filters_with_bounded_visible_pages() -> Result<()> {
+pub async fn events_route_keeps_all_display_levels_with_bounded_pages() -> Result<()> {
     let (host, base, server) = spawn_server().await?;
     let runtime = host.default_runtime().await?;
     let client = reqwest::Client::new();
@@ -657,18 +799,22 @@ pub async fn events_route_max_level_filters_with_bounded_visible_pages() -> Resu
             text: "visible operator input".into(),
         },
     );
-    runtime.storage().append_event(&AuditEvent::legacy(
-        "message_enqueued",
-        serde_json::to_value(operator_message)?,
-    ))?;
+    runtime
+        .append_audit_event_for_fixture(AuditEvent::legacy(
+            "message_enqueued",
+            serde_json::to_value(operator_message)?,
+        ))
+        .await?;
     for index in 0..150 {
-        runtime.storage().append_event(&AuditEvent::legacy(
-            "callback_delivered",
-            serde_json::json!({
-                "waiting_intent_id": format!("wait-{index}"),
-                "source": "github"
-            }),
-        ))?;
+        runtime
+            .append_audit_event_for_fixture(AuditEvent::legacy(
+                "callback_delivered",
+                serde_json::json!({
+                    "waiting_intent_id": format!("wait-{index}"),
+                    "source": "github"
+                }),
+            ))
+            .await?;
     }
     let brief = BriefRecord::new(
         "default",
@@ -677,19 +823,21 @@ pub async fn events_route_max_level_filters_with_bounded_visible_pages() -> Resu
         None,
         None,
     );
-    runtime.storage().append_event(&AuditEvent::legacy(
-        "brief_created",
-        serde_json::to_value(BriefCreatedAuditEvent::from_brief(&brief))?,
-    ))?;
+    runtime
+        .append_audit_event_for_fixture(AuditEvent::legacy(
+            "brief_created",
+            serde_json::to_value(BriefCreatedAuditEvent::from_brief(&brief))?,
+        ))
+        .await?;
 
     let page = fetch_events_page_until(
         &client,
-        format!("{base}/api/agents/default/events?limit=2&order=desc&max_level=info"),
+        format!("{base}/api/agents/default/events?limit=2&order=desc"),
         |page| {
             page["events"].as_array().is_some_and(|events| {
                 events.len() == 2
                     && events[0]["type"] == "brief_created"
-                    && events[1]["type"] == "message_enqueued"
+                    && events[1]["type"] == "callback_delivered"
             })
         },
     )
@@ -697,8 +845,8 @@ pub async fn events_route_max_level_filters_with_bounded_visible_pages() -> Resu
     let events = page["events"].as_array().expect("events");
     assert_eq!(events.len(), 2);
     assert_eq!(events[0]["type"], "brief_created");
-    assert_eq!(events[1]["type"], "message_enqueued");
-    assert_eq!(page["has_older"], false);
+    assert_eq!(events[1]["type"], "callback_delivered");
+    assert_eq!(page["has_older"], true);
     assert!(page["cursor_seq"].as_u64().is_some());
 
     let unfiltered: serde_json::Value = client
@@ -733,18 +881,20 @@ pub async fn events_stream_includes_tool_payload() -> Result<()> {
 
     let after_seq = newest_event_seq(&base, &client, None).await?;
 
-    runtime.storage().append_event(&AuditEvent::legacy(
-        "tool_executed",
-        serde_json::json!({
-            "agent_id": "default",
-            "tool_name": "ExecCommand",
-            "task_id": "task-tool",
-            "exec_command_cmd": "cargo test --lib",
-            "raw_output": "test result: ok",
-            "local_path": "/tmp/output.txt",
-            "artifact_ref": "artifact://test-output"
-        }),
-    ))?;
+    runtime
+        .append_audit_event_for_fixture(AuditEvent::legacy(
+            "tool_executed",
+            serde_json::json!({
+                "agent_id": "default",
+                "tool_name": "ExecCommand",
+                "task_id": "task-tool",
+                "exec_command_cmd": "cargo test --lib",
+                "raw_output": "test result: ok",
+                "local_path": "/tmp/output.txt",
+                "artifact_ref": "artifact://test-output"
+            }),
+        ))
+        .await?;
 
     let mut stream = client
         .get(format!(
@@ -796,6 +946,7 @@ pub async fn tool_execution_route_returns_canonical_output() -> Result<()> {
             "stdout_preview": "full-output".repeat(128)
         }),
         summary: "command completed".into(),
+        call_binding: None,
         invocation_surface: None,
     };
     runtime.storage().append_tool_execution(&record)?;
@@ -857,6 +1008,7 @@ pub async fn tool_execution_artifact_route_reads_scoped_content() -> Result<()> 
             }
         }),
         summary: "command completed".into(),
+        call_binding: None,
         invocation_surface: None,
     };
     runtime.storage().append_tool_execution(&record)?;
@@ -913,6 +1065,7 @@ pub async fn tool_execution_artifact_route_rejects_outside_data_dir() -> Result<
             "stdout_artifact": 0
         }),
         summary: "command completed".into(),
+        call_binding: None,
         invocation_surface: None,
     };
     runtime.storage().append_tool_execution(&record)?;
@@ -934,34 +1087,59 @@ pub async fn events_stream_includes_assistant_round_payload() -> Result<()> {
     let runtime = host.default_runtime().await?;
     let client = reqwest::Client::new();
 
-    client
+    let receipt: serde_json::Value = client
         .post(format!("{base}/api/control/agents/default/prompt"))
         .json(&serde_json::json!({ "text": "assistant round stream bootstrap" }))
         .send()
+        .await?
+        .error_for_status()?
+        .json()
         .await?;
-    wait_until(|| Ok(runtime.storage().read_recent_events(1)?.first().is_some())).await?;
+    let message_id = receipt["message_id"]
+        .as_str()
+        .expect("bootstrap message id");
+    wait_until(|| {
+        let turns = runtime.storage().read_recent_turns(10)?;
+        let queue = runtime.storage().read_recent_queue_entries(20)?;
+        Ok(turns.iter().any(|turn| {
+            turn.input_message_ids.iter().any(|id| id == message_id) && turn.terminal.is_some()
+        }) && queue.iter().any(|entry| {
+            entry.message_id == message_id && entry.status == QueueEntryStatus::Processed
+        }))
+    })
+    .await?;
 
     let after_seq = newest_event_seq(&base, &client, None).await?;
 
-    runtime.storage().append_event(&AuditEvent::legacy(
-        "assistant_round_recorded",
-        serde_json::json!({
-            "agent_id": "default",
-            "run_id": "run-1",
-            "turn_index": 7,
-            "round": 2,
-            "stop_reason": "tool_use",
-            "text_preview": "I will inspect the files.",
-            "text_block_count": 1,
-            "text_char_count": 25,
-            "tool_call_count": 2,
-            "tool_names": ["ExecCommand", "ReadFile"],
-            "has_text": true,
-            "has_tool_calls": true,
-            "raw_text": "full assistant text included in operator replay",
-            "provider_trace": { "detail": "debug-info" }
-        }),
-    ))?;
+    runtime
+        .append_audit_event_for_fixture(AuditEvent::legacy(
+            "assistant_round_recorded",
+            serde_json::json!({
+                "agent_id": "default",
+                "run_id": "run-1",
+                "turn_index": 7,
+                "round": 2,
+                "stop_reason": "tool_use",
+                "text_preview": "I will inspect the files.",
+                "text_block_count": 1,
+                "text_char_count": 25,
+                "tool_call_count": 2,
+                "tool_names": ["ExecCommand", "ReadFile"],
+                "has_text": true,
+                "has_tool_calls": true,
+                "raw_text": "full assistant text included in operator replay",
+                "provider_trace": { "detail": "debug-info" },
+                "prompt_cache_key": "internal-cache-key",
+                "context_fingerprint": "internal-context",
+                "compression_epoch": 4,
+                "provider_request_id": "internal-request",
+                "provider_message_id": "internal-message",
+                "provider_request_diagnostics": { "debug": true },
+                "provider_attempt_timeline": [{ "model": "internal" }],
+                "only_sleep_tools": true
+            }),
+        ))
+        .await?;
 
     let mut stream = client
         .get(format!(
@@ -997,6 +1175,21 @@ pub async fn events_stream_includes_assistant_round_payload() -> Result<()> {
         "full assistant text included in operator replay"
     );
     assert!(replayed.data["payload"].get("provider_trace").is_some());
+    for key in [
+        "prompt_cache_key",
+        "context_fingerprint",
+        "compression_epoch",
+        "provider_request_id",
+        "provider_message_id",
+        "provider_request_diagnostics",
+        "provider_attempt_timeline",
+        "only_sleep_tools",
+    ] {
+        assert!(
+            replayed.data["payload"].get(key).is_none(),
+            "provider diagnostic {key} must not be exposed on the public stream"
+        );
+    }
 
     server.abort();
     Ok(())
@@ -1028,18 +1221,20 @@ pub async fn events_stream_preserves_raw_payload_with_control_auth() -> Result<(
 
     let after_seq = newest_event_seq(&base, &client, Some(&token)).await?;
 
-    runtime.storage().append_event(&AuditEvent::legacy(
-        "workspace_used",
-        serde_json::json!({
-            "agent_id": "default",
-            "workspace_id": "ws-1",
-            "workspace_label": "holon",
-            "workspace_anchor": "/repo/holon",
-            "execution_root": "/repo/holon/worktree",
-            "projection_kind": "worktree",
-            "access_mode": "shared_read"
-        }),
-    ))?;
+    runtime
+        .append_audit_event_for_fixture(AuditEvent::legacy(
+            "workspace_used",
+            serde_json::json!({
+                "agent_id": "default",
+                "workspace_id": "ws-1",
+                "workspace_label": "holon",
+                "workspace_anchor": "/repo/holon",
+                "execution_root": "/repo/holon/worktree",
+                "projection_kind": "worktree",
+                "access_mode": "shared_read"
+            }),
+        ))
+        .await?;
 
     let mut stream = client
         .get(format!(
@@ -1069,22 +1264,24 @@ pub async fn events_page_cursor_seq_seeds_stream_resume() -> Result<()> {
     let runtime = host.default_runtime().await?;
     let client = reqwest::Client::new();
 
-    runtime.storage().append_event(&AuditEvent::legacy(
-        "assistant_round_recorded",
-        serde_json::json!({
-            "agent_id": "default",
-            "run_id": "run-state",
-            "turn_index": 3,
-            "round": 1,
-            "stop_reason": "tool_use",
-            "text_preview": null,
-            "tool_names": ["ExecCommand"],
-            "tool_call_count": 1,
-            "has_text": false,
-            "has_tool_calls": true,
-            "raw_text": "debug-only assistant body"
-        }),
-    ))?;
+    runtime
+        .append_audit_event_for_fixture(AuditEvent::legacy(
+            "assistant_round_recorded",
+            serde_json::json!({
+                "agent_id": "default",
+                "run_id": "run-state",
+                "turn_index": 3,
+                "round": 1,
+                "stop_reason": "tool_use",
+                "text_preview": null,
+                "tool_names": ["ExecCommand"],
+                "tool_call_count": 1,
+                "has_text": false,
+                "has_tool_calls": true,
+                "raw_text": "debug-only assistant body"
+            }),
+        ))
+        .await?;
 
     let page: serde_json::Value = client
         .get(format!(
@@ -1111,14 +1308,16 @@ pub async fn events_page_cursor_seq_seeds_stream_resume() -> Result<()> {
         serde_json::json!(["ExecCommand"])
     );
 
-    runtime.storage().append_event(&AuditEvent::legacy(
-        "tool_executed",
-        serde_json::json!({
-            "agent_id": "default",
-            "tool_name": "ReadFile",
-            "task_id": "task-tail"
-        }),
-    ))?;
+    runtime
+        .append_audit_event_for_fixture(AuditEvent::legacy(
+            "tool_executed",
+            serde_json::json!({
+                "agent_id": "default",
+                "tool_name": "ReadFile",
+                "task_id": "task-tail"
+            }),
+        ))
+        .await?;
 
     let mut stream = client
         .get(format!(
@@ -1287,17 +1486,23 @@ pub async fn events_page_and_stream_emit_matching_projection_effects() -> Result
     // scheduler diagnostic, a display-invalidating brief, and a historical
     // contract-version-2 typed brief that must still classify from the
     // registry.
-    runtime.storage().append_event(&AuditEvent::legacy(
-        "turn_started",
-        serde_json::json!({ "agent_id": "default" }),
-    ))?;
-    runtime.storage().append_event(&typed_event_from_registry(
-        holon::runtime_event::RuntimeEventKind::SchedulerDiagnostic,
-    )?)?;
+    runtime
+        .append_audit_event_for_fixture(AuditEvent::legacy(
+            "turn_started",
+            serde_json::json!({ "agent_id": "default" }),
+        ))
+        .await?;
+    runtime
+        .append_audit_event_for_fixture(typed_event_from_registry(
+            holon::runtime_event::RuntimeEventKind::SchedulerDiagnostic,
+        )?)
+        .await?;
     let mut historical =
         typed_event_from_registry(holon::runtime_event::RuntimeEventKind::BriefCreated)?;
     historical.contract_version = 2;
-    runtime.storage().append_event(&historical)?;
+    runtime
+        .append_audit_event_for_fixture(historical.clone())
+        .await?;
 
     let page: serde_json::Value = client
         .get(format!(
@@ -1375,7 +1580,8 @@ pub async fn events_page_and_stream_emit_matching_projection_effects() -> Result
     Ok(())
 }
 
-pub async fn projection_effect_capability_gates_envelope_emission() -> Result<()> {
+pub async fn unsafe_event_blocks_replay_without_disabling_projection_effect_after_reopen(
+) -> Result<()> {
     let data_dir = tempdir()?.keep();
     let workspace_dir = tempdir()?.keep();
     std::fs::create_dir_all(&workspace_dir)?;
@@ -1392,12 +1598,13 @@ pub async fn projection_effect_capability_gates_envelope_emission() -> Result<()
     let (base, server) = spawn_server_for_host(host.clone()).await?;
     let client = reqwest::Client::new();
 
-    // Before any unclassifiable event lands, the capability is advertised
-    // and envelopes carry the field.
-    runtime.storage().append_event(&AuditEvent::legacy(
-        "turn_started",
-        serde_json::json!({ "agent_id": "default" }),
-    ))?;
+    // Record a safe cursor before the unclassifiable event lands.
+    runtime
+        .append_audit_event_for_fixture(AuditEvent::legacy(
+            "turn_started",
+            serde_json::json!({ "agent_id": "default" }),
+        ))
+        .await?;
     let page: serde_json::Value = client
         .get(format!("{base}/api/agents/default/events?order=asc"))
         .send()
@@ -1409,12 +1616,11 @@ pub async fn projection_effect_capability_gates_envelope_emission() -> Result<()
         .expect("event")
         .contains_key("projection_effect"));
 
-    // A typed-shaped event this binary cannot inventory flips the durable
-    // verification after reopen.
+    let safe_seq = page["cursor_seq"].as_u64().expect("safe cursor");
     let mut future = AuditEvent::legacy("future_kind", serde_json::json!({ "opaque": true }));
     future.contract_version = holon::runtime_event::RUNTIME_EVENT_CONTRACT_VERSION;
     future.payload_schema = "holon.runtime_event.future".into();
-    runtime.storage().append_event(&future)?;
+    runtime.append_audit_event_for_fixture(future).await?;
 
     host.shutdown().await?;
     server.abort();
@@ -1425,31 +1631,26 @@ pub async fn projection_effect_capability_gates_envelope_emission() -> Result<()
 
     let capabilities = handshake_capabilities(&base2, &client).await?;
     assert!(
-        !capabilities
+        capabilities
             .iter()
             .any(|capability| capability == "events.projection-effect.v1"),
-        "unclassifiable stored event must disable the capability: {capabilities:?}"
+        "a stored gap must not disable the runtime capability: {capabilities:?}"
     );
-    let page_after: serde_json::Value = client
-        .get(format!("{base2}/api/agents/default/events?order=asc"))
-        .send()
-        .await?
-        .json()
-        .await?;
-    let events = page_after["events"].as_array().expect("events");
-    for event in events {
-        assert!(
-            !event
-                .as_object()
-                .expect("event")
-                .contains_key("projection_effect"),
-            "envelope must omit projection_effect while the capability is off: {event}"
-        );
+    for path in [
+        format!("events?order=asc&after_seq={safe_seq}"),
+        format!("events/stream?after_seq={safe_seq}"),
+    ] {
+        let response = client
+            .get(format!("{base2}/api/agents/default/{path}"))
+            .send()
+            .await?;
+        assert_eq!(response.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+        let gap: serde_json::Value = response.json().await?;
+        assert_eq!(gap["code"], "unsafe_event_gap");
+        assert_eq!(gap["agent_id"], "default");
+        assert_eq!(gap["kind"], "future_kind");
+        assert_eq!(gap["event_seq"], safe_seq + 1);
     }
-    assert!(
-        events.iter().any(|event| event["type"] == "future_kind"),
-        "the unclassifiable event must still be served as raw evidence: {page_after}"
-    );
 
     server2.abort();
     Ok(())
@@ -1473,21 +1674,23 @@ pub async fn filtered_event_page_does_not_claim_raw_continuity() -> Result<()> {
             text: "visible operator input".into(),
         },
     );
-    runtime.storage().append_event(&AuditEvent::legacy(
-        "message_enqueued",
-        serde_json::to_value(operator_message)?,
-    ))?;
+    runtime
+        .append_audit_event_for_fixture(AuditEvent::legacy(
+            "message_enqueued",
+            serde_json::to_value(operator_message)?,
+        ))
+        .await?;
     // Non-matching raw events both below and above the visible window.
     for index in 0..5 {
-        runtime.storage().append_event(&AuditEvent::legacy(
+        runtime.append_audit_event_for_fixture(AuditEvent::legacy(
             "callback_delivered",
             serde_json::json!({ "waiting_intent_id": format!("wait-{index}"), "source": "github" }),
-        ))?;
+        )).await?;
     }
 
     let page: serde_json::Value = client
         .get(format!(
-            "{base}/api/agents/default/events?limit=10&order=desc&max_level=info"
+            "{base}/api/agents/default/events?limit=10&order=desc&event_kind=message_enqueued"
         ))
         .send()
         .await?

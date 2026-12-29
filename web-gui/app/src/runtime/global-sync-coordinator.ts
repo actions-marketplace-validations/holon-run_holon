@@ -2,16 +2,9 @@ import {
   createRuntimeClient,
   httpRetryAfterMs,
   isAuthRequiredError,
-  rosterAgentEntries,
-  type AgentEventStreamSubscription,
   type AgentRosterSnapshotDto,
-  type StreamEventEnvelopeDto,
+  type AgentRosterSnapshotResult,
 } from "./client";
-import {
-  eventLogEpochFromEvents,
-  shouldResetForEventLogEpoch,
-} from "./conversation-store";
-import { EventGapRecoveryTracker, recoverEventGap } from "./event-gap-recovery";
 import {
   createRuntimeTrace,
   startRuntimeSpan,
@@ -20,10 +13,6 @@ import type {
   RosterDiscoveryIdentity,
   RosterDiscoveryState,
 } from "./types";
-import type {
-  AgentLiveStatus,
-  AgentSessionState,
-} from "./runtime-store-helpers";
 
 type RuntimeClient = ReturnType<typeof createRuntimeClient>;
 
@@ -32,9 +21,7 @@ export type GlobalSyncStoreState = {
     agents: Array<{ id: string }>;
     capabilities?: string[];
   };
-  globalStreamStatus: "idle" | "connecting" | "catching_up" | "streaming" | "reconnecting";
   discovery: RosterDiscoveryState;
-  sessionsByAgentId: Record<string, AgentSessionState>;
 };
 
 export type GlobalSyncStoreSet<State extends GlobalSyncStoreState> = (
@@ -51,194 +38,75 @@ interface ClientRequest {
 }
 
 interface GlobalSyncCoordinatorDependencies<State extends GlobalSyncStoreState> {
-  applyStreamEvents: (
-    set: GlobalSyncStoreSet<State>,
-    agentId: string,
-    events: StreamEventEnvelopeDto[],
-  ) => void;
   captureClientRequest: () => ClientRequest;
   isCurrentClientRequest: (request: ClientRequest) => boolean;
-  setAgentLiveStatus: (
-    set: GlobalSyncStoreSet<State>,
-    agentId: string,
-    liveStatus: AgentLiveStatus,
-  ) => void;
-  setStreamState: (
-    set: GlobalSyncStoreSet<State>,
-    agentId: string,
-    liveStatus: AgentLiveStatus,
-    updates?: Partial<AgentSessionState>,
-  ) => void;
   /** Fetch the authoritative roster snapshot from the embedded daemon. */
-  fetchRosterSnapshot: (request: ClientRequest) => Promise<AgentRosterSnapshotDto>;
+  fetchRosterSnapshot: (request: ClientRequest) => Promise<AgentRosterSnapshotResult>;
   /**
    * Atomically apply one complete roster snapshot: validate identity,
    * replace the roster, reset stale-scope sessions, and purge omitted
    * agents. Returns the ids of agents that were present before and are
-   * omitted now; the coordinator unregisters them.
+   * omitted now.
    */
   applyRosterSnapshot: (
     set: GlobalSyncStoreSet<State>,
     snapshot: AgentRosterSnapshotDto,
     context: { previousIdentity?: RosterDiscoveryIdentity; request: ClientRequest },
   ) => string[] | Promise<string[]>;
-  /** Register per-Agent recovery (W3) anchored on the roster event window. */
-  registerAgentRecovery: (
-    agentId: string,
-    hint: { eventHeadSeq?: number; oldestRetainedSeq?: number | null },
-  ) => void;
 }
 
-const STREAM_FLUSH_INTERVAL_MS = 100;
-const STREAM_RECONNECT_BASE_MS = 1_000;
-const STREAM_RECONNECT_MAX_MS = 15_000;
-const GLOBAL_STREAM_STALE_TIMEOUT_MS = 45_000;
-const GLOBAL_BACKFILL_LIMIT = 100;
+/**
+ * Minimum spacing between roster fan-out requests. Any caller that must wait
+ * for a refresh gated by this throttle has to budget more than this window;
+ * it is exported so such waits are derived from the throttle instead of
+ * repeating a hard-coded duration that races its boundary.
+ */
+export const ROSTER_REFRESH_INTERVAL_MS = 1_000;
 
-// Once transient roster retries pass this attempt count (backoff fully
-// saturated at STREAM_RECONNECT_MAX_MS), the dashboard escalates the stale
-// banner so an extended outage stays visible to the operator.
+/**
+ * Once transient roster retries pass this attempt count (backoff fully
+ * saturated), the dashboard escalates the stale banner so an extended
+ * outage stays visible to the operator.
+ */
 export const ROSTER_STALE_EXTENDED_RETRY_ATTEMPTS = 6;
 
-const GLOBAL_BACKFILL_MAX_PAGES = 10;
-const GLOBAL_BACKFILL_CONCURRENCY = 4;
-/** Low-rate safety net: full roster reconciliation at most this often. */
-const ROSTER_RECONCILIATION_INTERVAL_MS = 5 * 60_000;
-
+/**
+ * Owns the authoritative roster HTTP discovery cycle (#3808 slice 2): the
+ * dormant global/agent SSE transports and their in-memory per-agent event
+ * catch-up were removed; the conversation read model plus roster snapshots carry
+ * all live data. No raw event replay is registered from roster discovery.
+ * The payload-free global roster hint stream (#4310) re-enters here as
+ * throttled snapshot refreshes only.
+ */
 export class GlobalSyncCoordinator<State extends GlobalSyncStoreState> {
-  private readonly pendingStreamEvents = new Map<string, StreamEventEnvelopeDto[]>();
-  private readonly streamFlushTimers = new Map<string, number>();
-  private globalEventStream: AgentEventStreamSubscription | undefined;
-  private globalStreamReconnectTimer: number | undefined;
-  private globalStreamStaleTimer: number | undefined;
-  private globalStreamReconnectAttempt = 0;
-  private readonly subscribedAgents = new Set<string>();
-  private readonly catchUpPendingAgents = new Set<string>();
-  private readonly recovery = new EventGapRecoveryTracker();
-  private readonly backfillRetryTimers = new Map<string, number>();
-  private readonly backfillRetryAttempts = new Map<string, number>();
-  private readonly recoveryBaselineInFlight = new Map<string, Promise<void>>();
-  /** Authoritative discovery cycle (W4): in-flight snapshot + coalescing. */
+  /** Authoritative discovery cycle: in-flight snapshot + coalescing. */
   private rosterRefreshPromise: Promise<void> | undefined;
   private rosterDirty = false;
+  private rosterQueuedRefresh: { promise: Promise<void>; resolve: () => void } | undefined;
   private rosterIdentity: RosterDiscoveryIdentity | undefined;
-  private rosterRetryTimer: number | undefined;
+  /** One timer covers both the completion-based cadence and server backoff. */
+  private rosterRefreshTimer: number | undefined;
+  private rosterRefreshNotBefore = 0;
+  private rosterRetryAt = 0;
   private rosterRetryAttempt = 0;
-  private lastRosterAppliedAt = 0;
+  private rosterAuthRejected = false;
+  private rosterGeneration = 0;
 
   constructor(private readonly dependencies: GlobalSyncCoordinatorDependencies<State>) {}
 
   start(get: () => State, set: GlobalSyncStoreSet<State>): void {
-    if (this.globalEventStream) return;
-
-    set({ globalStreamStatus: "connecting" } as Partial<State>);
-    const trace = createRuntimeTrace("stream.connect", { trigger: "stream.connect" });
-    const connectSpan = startRuntimeSpan(trace, "sse.connect");
-    const request = this.dependencies.captureClientRequest();
-    const subscription = request.client.streamGlobalEvents({
-      onOpen: () => {
-        if (!this.dependencies.isCurrentClientRequest(request)) return;
-        this.globalStreamReconnectAttempt = 0;
-        connectSpan.end("ok");
-        this.scheduleStaleWatchdog(get, set);
-        // Discovery first: the authoritative roster (when the capability is
-        // served) settles before per-agent catch-up registers its agents.
-        // Every successful reconnect repeats the roster snapshot.
-        void Promise.resolve().then(() => this.beginDiscovery(get, set, request));
-      },
-      onActivity: () => {
-        if (!this.dependencies.isCurrentClientRequest(request)) return;
-        this.scheduleStaleWatchdog(get, set);
-      },
-      onEvent: (event) => {
-        if (!this.dependencies.isCurrentClientRequest(request)) return;
-        this.scheduleStaleWatchdog(get, set);
-        this.dispatch(get, set, event);
-      },
-      onClose: () => {
-        if (this.dependencies.isCurrentClientRequest(request)) {
-          this.scheduleReconnect(get, set, "global event stream closed");
-        }
-      },
-      onError: (error) => {
-        if (this.dependencies.isCurrentClientRequest(request)) {
-          this.scheduleReconnect(get, set, error.message);
-        }
-      },
-    });
-    if (!subscription) return;
-    this.globalEventStream = subscription;
+    void this.beginDiscovery(get, set, this.dependencies.captureClientRequest());
   }
 
-  stop(set: GlobalSyncStoreSet<State>): void {
-    this.globalEventStream?.close();
-    this.globalEventStream = undefined;
-    this.clearRosterRetrySchedule();
-    if (this.globalStreamReconnectTimer != null) {
-      window.clearTimeout(this.globalStreamReconnectTimer);
-      this.globalStreamReconnectTimer = undefined;
-    }
-    if (this.globalStreamStaleTimer != null) {
-      window.clearTimeout(this.globalStreamStaleTimer);
-      this.globalStreamStaleTimer = undefined;
-    }
-    this.globalStreamReconnectAttempt = 0;
-    this.catchUpPendingAgents.clear();
-    for (const agentId of Array.from(this.backfillRetryTimers.keys())) {
-      this.clearBackfillRetry(agentId);
-    }
-    set({ globalStreamStatus: "idle" } as Partial<State>);
-    for (const agentId of this.subscribedAgents) {
-      this.flushStreamEvents(set, agentId);
-    }
-  }
-
-  register(get: () => State, set: GlobalSyncStoreSet<State>, agentId: string): void {
-    const wasSubscribed = this.subscribedAgents.has(agentId);
-    this.subscribedAgents.add(agentId);
-    if (!wasSubscribed && !this.recovery.snapshotFor(agentId)) {
-      const session = get().sessionsByAgentId[agentId];
-      this.recovery.register(
-        agentId,
-        contiguousEventSeq(session),
-        session?.eventLogEpoch,
-        observedEventSeq(session),
-      );
-    }
-    this.start(get, set);
-    const globalStreamStatus = get().globalStreamStatus;
-    if (
-      !wasSubscribed
-      && (globalStreamStatus === "streaming" || globalStreamStatus === "catching_up")
-    ) {
-      void this.catchUpRegisteredAgent(get, set, agentId);
-    }
-  }
-
-  unregister(agentId: string): void {
-    this.subscribedAgents.delete(agentId);
-    this.catchUpPendingAgents.delete(agentId);
-    this.recoveryBaselineInFlight.delete(agentId);
-    this.clearBackfillRetry(agentId);
-    this.recovery.unregister(agentId);
-  }
-
-  syncRoster(get: () => State, set: GlobalSyncStoreSet<State>): void {
-    const agentIds = new Set(get().bootstrap.agents.map((agent) => agent.id));
-    for (const agentId of Array.from(this.subscribedAgents)) {
-      if (!agentIds.has(agentId)) this.unregister(agentId);
-    }
-    for (const agentId of agentIds) {
-      this.register(get, set, agentId);
-    }
+  stop(): void {
+    this.cancelRosterRefresh();
   }
 
   /**
-   * Request one authoritative roster refresh outside the stream lifecycle,
-   * for example after a local create/delete.
+   * Request one authoritative roster refresh outside the discovery cycle,
+   * for example after a local create/delete/rename.
    */
   refreshRoster(get: () => State, set: GlobalSyncStoreSet<State>): void {
-    if (!this.globalEventStream) return;
     void this.refreshRosterInner(
       get,
       set,
@@ -248,98 +116,140 @@ export class GlobalSyncCoordinator<State extends GlobalSyncStoreState> {
   }
 
   /**
-   * Discovery state machine (W4): request the authoritative roster after
-   * the stream opens, apply it atomically, register per-Agent recovery,
-   * then run the in-memory catch-up for the UI projection.
+   * Global roster hint stream (#4310): one agent_roster_hint frame pokes the
+   * same throttled snapshot cycle; the hint itself carries no payload and
+   * never bypasses the trailing merge or server backoff.
+   */
+  refreshRosterFromStream(get: () => State, set: GlobalSyncStoreSet<State>): void {
+    void this.refreshRosterInner(
+      get,
+      set,
+      this.dependencies.captureClientRequest(),
+      "stream_hint",
+    );
+  }
+
+  /**
+   * Operator-driven sync retry forces one authoritative roster snapshot.
+   */
+  retryAgentSync(get: () => State, set: GlobalSyncStoreSet<State>, _agentId: string): void {
+    this.refreshRosterInner(
+      get,
+      set,
+      this.dependencies.captureClientRequest(),
+      "agent_retry",
+    ).catch(() => undefined);
+  }
+
+  /**
+   * Discovery state machine (W4): request the authoritative roster, apply
+   * it atomically.
    */
   private async beginDiscovery(
     get: () => State,
     set: GlobalSyncStoreSet<State>,
     request: ClientRequest,
   ): Promise<void> {
-    await this.refreshRosterInner(get, set, request, "stream_open");
-    if (
-      !this.dependencies.isCurrentClientRequest(request)
-      || !this.globalEventStream
-    ) return;
-    await this.catchUp(get, set, request);
+    await this.refreshRosterInner(get, set, request, "discovery_start");
   }
 
-  private async refreshRosterInner(
+  private refreshRosterInner(
     get: () => State,
     set: GlobalSyncStoreSet<State>,
     request: ClientRequest,
     trigger: string,
   ): Promise<void> {
-    if (this.rosterRefreshPromise) {
-      // A hint while the snapshot is in flight coalesces into exactly one
-      // additional refresh inside the running cycle.
-      this.rosterDirty = true;
-      return this.rosterRefreshPromise;
+    if (
+      !this.dependencies.isCurrentClientRequest(request)
+      || this.rosterAuthRejected
+    ) return Promise.resolve();
+    this.rosterDirty = true;
+    if (!this.rosterQueuedRefresh) {
+      let resolve!: () => void;
+      const promise = new Promise<void>((done) => { resolve = done; });
+      this.rosterQueuedRefresh = { promise, resolve };
     }
+    const pending = this.rosterQueuedRefresh.promise;
+    this.scheduleRosterRefresh(get, set, request, trigger);
+    return pending;
+  }
+
+  private scheduleRosterRefresh(
+    get: () => State,
+    set: GlobalSyncStoreSet<State>,
+    request: ClientRequest,
+    trigger: string,
+  ): void {
+    if (
+      this.rosterRefreshPromise
+      || this.rosterRefreshTimer != null
+      || !this.rosterDirty
+      || this.rosterAuthRejected
+      || !this.dependencies.isCurrentClientRequest(request)
+    ) return;
+    const generation = this.rosterGeneration;
+    const isCurrent = () => generation === this.rosterGeneration
+      && this.dependencies.isCurrentClientRequest(request)
+      && !this.rosterAuthRejected;
+    const delay = Math.max(this.rosterRefreshNotBefore, this.rosterRetryAt) - Date.now();
+    if (delay > 0) {
+      // Local changes never move this deadline: continuous traffic cannot
+      // debounce discovery forever, nor undercut a Retry-After deadline.
+      this.rosterRefreshTimer = window.setTimeout(() => {
+        this.rosterRefreshTimer = undefined;
+        if (isCurrent()) this.scheduleRosterRefresh(get, set, request, trigger);
+      }, delay);
+      return;
+    }
+    this.rosterDirty = false;
+    const queued = this.rosterQueuedRefresh;
+    this.rosterQueuedRefresh = undefined;
     const span = startRuntimeSpan(
       createRuntimeTrace("roster.refresh", { trigger }),
       "roster.snapshot",
     );
     const cycle = (async () => {
-      let refreshAgain = true;
-      let settledFromSnapshot = false;
-      while (
-        refreshAgain
-        && this.dependencies.isCurrentClientRequest(request)
-        && this.globalEventStream
-      ) {
-        refreshAgain = false;
-        this.rosterDirty = false;
-        let snapshot: AgentRosterSnapshotDto;
-        try {
-          snapshot = await this.dependencies.fetchRosterSnapshot(request);
-        } catch (error) {
-          if (!this.dependencies.isCurrentClientRequest(request)) return;
-          span.end("error");
-          this.handleRosterSnapshotFailure(get, set, error);
-          return;
-        }
-        if (!this.dependencies.isCurrentClientRequest(request)) return;
-        settledFromSnapshot = true;
-        this.clearRosterRetrySchedule();
-        this.rosterRetryAttempt = 0;
-        const identity: RosterDiscoveryIdentity = {
-          runtimeId: snapshot.runtime_id,
-          visibilityScopeId: snapshot.visibility_scope_id,
-          eventLogEpoch: snapshot.event_log_epoch,
-        };
-        const omittedAgentIds = await this.dependencies.applyRosterSnapshot(
-          set,
-          snapshot,
-          { previousIdentity: this.rosterIdentity, request },
-        );
-        this.rosterIdentity = identity;
-        this.lastRosterAppliedAt = Date.now();
-        for (const agentId of omittedAgentIds) {
-          this.unregister(agentId);
-        }
-        for (const { agentId, eventWindow } of rosterAgentEntries(snapshot)) {
-          this.dependencies.registerAgentRecovery(agentId, {
-            eventHeadSeq: eventWindow.eventHeadSeq,
-            oldestRetainedSeq: eventWindow.oldestRetainedSeq,
-          });
-        }
-        // Align in-memory subscriptions with the applied roster.
-        this.syncRoster(get, set);
-        if (this.rosterDirty) refreshAgain = true;
-        span.end("ok", { agentCount: snapshot.agents.length, omitted: omittedAgentIds.length });
-      }
-      // A cycle that never applied a snapshot (for example a roster retry
-      // firing while the stream is down and reconnecting) must not mark
-      // discovery fresh; the previous stale state stays authoritative
-      // until a real snapshot settles.
-      if (!settledFromSnapshot) {
-        span.end("skipped", { reason: "stream_unavailable" });
+      const result = await this.dependencies.fetchRosterSnapshot(request);
+      if (!isCurrent()) return;
+      const { snapshot, projectionStale } = result;
+      const identity: RosterDiscoveryIdentity = {
+        runtimeId: snapshot.runtime_id,
+        visibilityScopeId: snapshot.visibility_scope_id,
+        eventLogEpoch: snapshot.event_log_epoch,
+      };
+      const omittedAgentIds = await this.dependencies.applyRosterSnapshot(
+        set,
+        snapshot,
+        { previousIdentity: this.rosterIdentity, request },
+      );
+      if (!isCurrent()) return;
+      this.rosterIdentity = identity;
+      span.end("ok", { agentCount: snapshot.agents.length, omitted: omittedAgentIds.length });
+      if (projectionStale) {
+        // The runtime served its last good projection marked stale (via
+        // x-holon-projection-stale). The applied roster stays usable, but
+        // discovery must not present it as fresh authoritative data; keep
+        // the stale state visible and retry with bounded backoff until a
+        // fresh snapshot settles.
+        this.rosterRetryAttempt += 1;
+        const delay = retryDelayWithServerHintMs(this.rosterRetryAttempt);
+        this.rosterRetryAt = Date.now() + delay;
+        this.rosterDirty = true;
+        set((state) => ({
+          discovery: {
+            ...state.discovery,
+            mode: "authoritative",
+            freshness: "stale",
+            staleReason: "runtime served a stale roster projection",
+            unauthorizedReason: undefined,
+            retryAttempt: this.rosterRetryAttempt,
+            retryAt: Date.now() + delay,
+          },
+        } as Partial<State>));
         return;
       }
-      // Discovery is marked fresh only after the settle of the last
-      // (possibly coalesced) successful refresh.
+      this.rosterRetryAt = 0;
+      this.rosterRetryAttempt = 0;
       set((state) => ({
         discovery: {
           ...state.discovery,
@@ -352,16 +262,22 @@ export class GlobalSyncCoordinator<State extends GlobalSyncStoreState> {
           retryAt: undefined,
         },
       } as Partial<State>));
-    })();
+    })().catch((error: unknown) => {
+      if (!isCurrent()) return;
+      span.end("error");
+      this.handleRosterSnapshotFailure(set, error);
+    });
     const tracked = cycle.finally(() => {
-      if (this.rosterRefreshPromise === tracked) this.rosterRefreshPromise = undefined;
+      queued?.resolve();
+      if (generation !== this.rosterGeneration || this.rosterRefreshPromise !== tracked) return;
+      this.rosterRefreshPromise = undefined;
+      this.rosterRefreshNotBefore = Date.now() + ROSTER_REFRESH_INTERVAL_MS;
+      if (isCurrent()) this.scheduleRosterRefresh(get, set, request, "roster_trailing");
     });
     this.rosterRefreshPromise = tracked;
-    return tracked;
   }
 
   private handleRosterSnapshotFailure(
-    get: () => State,
     set: GlobalSyncStoreSet<State>,
     error: unknown,
   ): void {
@@ -369,8 +285,12 @@ export class GlobalSyncCoordinator<State extends GlobalSyncStoreState> {
     if (isAuthRequiredError(error)) {
       // Authorization failed: the cached roster must stop being presented
       // as currently authorized data. No automatic retries; a successful
-      // reauthentication followed by a reconnect restarts discovery.
-      this.clearRosterRetrySchedule();
+      // reauthentication followed by a new discovery cycle restarts it.
+      this.rosterAuthRejected = true;
+      this.clearRosterRefreshSchedule();
+      this.rosterDirty = false;
+      this.rosterQueuedRefresh?.resolve();
+      this.rosterQueuedRefresh = undefined;
       this.rosterRetryAttempt = 0;
       set((state) => ({
         discovery: {
@@ -389,7 +309,8 @@ export class GlobalSyncCoordinator<State extends GlobalSyncStoreState> {
     // stale, and retry with bounded backoff. Nothing is purged.
     this.rosterRetryAttempt += 1;
     const delay = retryDelayWithServerHintMs(this.rosterRetryAttempt, error);
-    if (this.rosterRetryTimer != null) window.clearTimeout(this.rosterRetryTimer);
+    this.rosterRetryAt = Date.now() + delay;
+    this.rosterDirty = true;
     set((state) => ({
       discovery: {
         ...state.discovery,
@@ -400,531 +321,66 @@ export class GlobalSyncCoordinator<State extends GlobalSyncStoreState> {
         retryAt: Date.now() + delay,
       },
     } as Partial<State>));
-    this.rosterRetryTimer = window.setTimeout(() => {
-      this.rosterRetryTimer = undefined;
-      void this.refreshRosterInner(
-        get,
-        set,
-        this.dependencies.captureClientRequest(),
-        "roster_retry",
-      );
-    }, delay);
   }
 
-  private clearRosterRetrySchedule(): void {
-    if (this.rosterRetryTimer != null) {
-      window.clearTimeout(this.rosterRetryTimer);
-      this.rosterRetryTimer = undefined;
+  private clearRosterRefreshSchedule(): void {
+    if (this.rosterRefreshTimer != null) {
+      window.clearTimeout(this.rosterRefreshTimer);
+      this.rosterRefreshTimer = undefined;
     }
   }
 
-  /**
-   * Live envelopes are roster hints. Events for agents outside the roster
-   * trigger one immediate (coalesced) refresh; events for known agents
-   * only allow the low-rate full-reconciliation safety net, because a
-   * deletion may emit no stream event at all.
-   */
-  private noteRosterHint(get: () => State, set: GlobalSyncStoreSet<State>, agentId: string | undefined): void {
-    if (!this.globalEventStream) return;
-    if (this.rosterRefreshPromise) {
-      this.rosterDirty = true;
-      return;
-    }
-    const known = agentId != null && this.subscribedAgents.has(agentId);
-    if (known && Date.now() - this.lastRosterAppliedAt < ROSTER_RECONCILIATION_INTERVAL_MS) {
-      return;
-    }
-    void this.refreshRosterInner(
-      get,
-      set,
-      this.dependencies.captureClientRequest(),
-      known ? "safety_reconciliation" : "unknown_agent_hint",
-    );
-  }
-
-  retryAgentSync(get: () => State, set: GlobalSyncStoreSet<State>, agentId: string): void {
-    if (!this.subscribedAgents.has(agentId)) {
-      this.register(get, set, agentId);
-      return;
-    }
-    this.clearBackfillRetry(agentId);
-    this.dependencies.setStreamState(set, agentId, "recovering", {
-      syncError: undefined,
-      syncRetryAttempt: undefined,
-      syncRetryAt: undefined,
-    });
-    if (!this.globalEventStream) {
-      this.start(get, set);
-      return;
-    }
-    this.catchUpPendingAgents.add(agentId);
-    set({ globalStreamStatus: "catching_up" } as Partial<State>);
-    void this.recoverRegisteredAgent(
-      get,
-      set,
-      agentId,
-      this.dependencies.captureClientRequest(),
-    );
-  }
-
-  enqueueStreamEvent(
-    set: GlobalSyncStoreSet<State>,
-    agentId: string,
-    event: StreamEventEnvelopeDto,
-  ): void {
-    const pending = this.pendingStreamEvents.get(agentId);
-    const incomingEpoch = event.event_log_epoch || undefined;
-    const pendingEpoch = pending ? eventLogEpochFromEvents(pending) : undefined;
-    if (pending && incomingEpoch && pendingEpoch && incomingEpoch !== pendingEpoch) {
-      this.pendingStreamEvents.set(agentId, [event]);
-      return;
-    }
-    if (pending) {
-      pending.push(event);
-    } else {
-      this.pendingStreamEvents.set(agentId, [event]);
-    }
-
-    if (this.streamFlushTimers.has(agentId)) return;
-    const timer = window.setTimeout(() => {
-      this.streamFlushTimers.delete(agentId);
-      this.flushStreamEvents(set, agentId);
-    }, STREAM_FLUSH_INTERVAL_MS);
-    this.streamFlushTimers.set(agentId, timer);
-  }
-
-  flushStreamEvents(set: GlobalSyncStoreSet<State>, agentId: string): void {
-    const events = this.pendingStreamEvents.get(agentId);
-    if (!events?.length) return;
-    this.pendingStreamEvents.delete(agentId);
-    this.dependencies.applyStreamEvents(set, agentId, events);
-  }
-
-  stopBatchingAgent(set: GlobalSyncStoreSet<State>, agentId: string): void {
-    this.flushStreamEvents(set, agentId);
-    const timer = this.streamFlushTimers.get(agentId);
-    if (timer != null) window.clearTimeout(timer);
-    this.streamFlushTimers.delete(agentId);
-  }
-
-  discardPendingEvents(agentId: string): void {
-    this.pendingStreamEvents.delete(agentId);
-  }
-
-  unregisterRecovery(agentId: string): void {
-    this.recovery.unregister(agentId);
-  }
-
-  isRecovering(agentId: string): boolean {
-    return Boolean(this.recovery.snapshotFor(agentId)?.recovering);
-  }
-
-  rebaseRecoveryFromSession(agentId: string, session: AgentSessionState | undefined): void {
-    if (!this.subscribedAgents.has(agentId)) return;
-    this.recoveryBaselineInFlight.delete(agentId);
-    this.recovery.rebase(
-      agentId,
-      contiguousEventSeq(session),
-      session?.eventLogEpoch,
-      observedEventSeq(session),
-    );
+  private cancelRosterRefresh(): void {
+    this.rosterGeneration += 1;
+    this.clearRosterRefreshSchedule();
+    this.rosterQueuedRefresh?.resolve();
+    this.rosterQueuedRefresh = undefined;
+    this.rosterRefreshPromise = undefined;
+    this.rosterDirty = false;
+    this.rosterRefreshNotBefore = 0;
+    this.rosterRetryAt = 0;
+    this.rosterRetryAttempt = 0;
+    this.rosterAuthRejected = false;
   }
 
   cancelClientGenerationWork(): void {
-    for (const timer of this.backfillRetryTimers.values()) window.clearTimeout(timer);
-    this.backfillRetryTimers.clear();
-    this.backfillRetryAttempts.clear();
-    this.recoveryBaselineInFlight.clear();
-    this.catchUpPendingAgents.clear();
+    this.cancelRosterRefresh();
   }
 
   resetForClientChange(): void {
-    this.cancelClientGenerationWork();
-    this.globalEventStream?.close();
-    this.globalEventStream = undefined;
-    this.clearRosterRetrySchedule();
-    this.rosterRefreshPromise = undefined;
-    this.rosterDirty = false;
+    this.cancelRosterRefresh();
     this.rosterIdentity = undefined;
-    this.rosterRetryAttempt = 0;
-    this.lastRosterAppliedAt = 0;
-    if (this.globalStreamReconnectTimer != null) {
-      window.clearTimeout(this.globalStreamReconnectTimer);
-      this.globalStreamReconnectTimer = undefined;
-    }
-    if (this.globalStreamStaleTimer != null) {
-      window.clearTimeout(this.globalStreamStaleTimer);
-      this.globalStreamStaleTimer = undefined;
-    }
-    for (const timer of this.streamFlushTimers.values()) window.clearTimeout(timer);
-    this.streamFlushTimers.clear();
-    this.pendingStreamEvents.clear();
-    this.subscribedAgents.clear();
-    this.recovery.clear();
-    this.globalStreamReconnectAttempt = 0;
   }
 
-  closeForResume(set: GlobalSyncStoreSet<State>): void {
-    this.stop(set);
-    this.clearRosterRetrySchedule();
-    for (const timer of this.streamFlushTimers.values()) window.clearTimeout(timer);
-    this.streamFlushTimers.clear();
-    this.pendingStreamEvents.clear();
-    this.subscribedAgents.clear();
-    this.recovery.clear();
-  }
-
-  private async catchUp(
-    get: () => State,
-    set: GlobalSyncStoreSet<State>,
-    request: ClientRequest,
-  ): Promise<void> {
-    const agentIds = Array.from(this.subscribedAgents);
-    this.catchUpPendingAgents.clear();
-    agentIds.forEach((agentId) => this.catchUpPendingAgents.add(agentId));
-    set({ globalStreamStatus: "catching_up" } as Partial<State>);
-    await runWithConcurrencyLimit(
-      agentIds,
-      GLOBAL_BACKFILL_CONCURRENCY,
-      async (agentId) => {
-        if (!this.dependencies.isCurrentClientRequest(request) || !this.globalEventStream) return;
-        await this.recoverRegisteredAgent(get, set, agentId, request);
-      },
-      () => this.dependencies.isCurrentClientRequest(request) && Boolean(this.globalEventStream),
-    );
-    if (
-      this.dependencies.isCurrentClientRequest(request)
-      && this.globalEventStream
-      && this.catchUpPendingAgents.size === 0
-    ) {
-      set({ globalStreamStatus: "streaming" } as Partial<State>);
-    }
-  }
-
-  private catchUpRegisteredAgent(
-    get: () => State,
-    set: GlobalSyncStoreSet<State>,
-    agentId: string,
-  ): Promise<void> {
-    if (this.catchUpPendingAgents.has(agentId)) return Promise.resolve();
-    const request = this.dependencies.captureClientRequest();
-    this.catchUpPendingAgents.add(agentId);
-    set({ globalStreamStatus: "catching_up" } as Partial<State>);
-    return this.recoverRegisteredAgent(get, set, agentId, request);
-  }
-
-  private async recoverRegisteredAgent(
-    get: () => State,
-    set: GlobalSyncStoreSet<State>,
-    agentId: string,
-    request: ClientRequest,
-  ): Promise<void> {
-    try {
-      await this.ensureRecoveryBaseline(get, set, agentId, request);
-      if (!this.dependencies.isCurrentClientRequest(request) || !this.globalEventStream) return;
-      const recovered = await this.backfillAgentEvents(get, set, agentId, request, true);
-      if (recovered) this.completeCatchUp(set, agentId);
-    } catch (error) {
-      this.scheduleBackfillRetry(get, set, agentId, error);
-    }
-  }
-
-  private completeCatchUp(set: GlobalSyncStoreSet<State>, agentId: string): void {
-    this.catchUpPendingAgents.delete(agentId);
-    if (this.globalEventStream && this.catchUpPendingAgents.size === 0) {
-      set({ globalStreamStatus: "streaming" } as Partial<State>);
-    }
-  }
-
-  private async ensureRecoveryBaseline(
-    get: () => State,
-    set: GlobalSyncStoreSet<State>,
-    agentId: string,
-    request: ClientRequest,
-  ): Promise<void> {
-    const session = get().sessionsByAgentId[agentId];
-    if (session?.eventSeqs.length) {
-      this.rebaseRecoveryFromSession(agentId, session);
-      return;
-    }
-    const existing = this.recoveryBaselineInFlight.get(agentId);
-    if (existing) return existing;
-    let initialization!: Promise<void>;
-    initialization = (async () => {
-      const page = await request.client.getAgentEvents(agentId, {
-        order: "desc",
-        limit: GLOBAL_BACKFILL_LIMIT,
-      });
-      if (
-        !this.dependencies.isCurrentClientRequest(request)
-        || this.recoveryBaselineInFlight.get(agentId) !== initialization
-        || !this.subscribedAgents.has(agentId)
-      ) return;
-      const events = (page.events ?? [])
-        .filter((event) => event.event_seq != null)
-        .map((event) => streamEventFromBackfill(event, agentId, page.event_log_epoch));
-      const seqs = eventSeqs(events);
-      const baselineSeq = seqs.length ? Math.max(0, seqs[0] - 1) : 0;
-      this.recovery.rebase(agentId, baselineSeq, page.event_log_epoch);
-      for (const seq of seqs) {
-        this.recovery.observe(agentId, seq, page.event_log_epoch);
-      }
-      if (events.length) this.dependencies.applyStreamEvents(set, agentId, events);
-    })().finally(() => {
-      if (this.recoveryBaselineInFlight.get(agentId) === initialization) {
-        this.recoveryBaselineInFlight.delete(agentId);
-      }
-    });
-    this.recoveryBaselineInFlight.set(agentId, initialization);
-    return initialization;
-  }
-
-  private dispatch(
-    get: () => State,
-    set: GlobalSyncStoreSet<State>,
-    event: StreamEventEnvelopeDto,
-  ): void {
-    const agentId = event.agent_id;
-    this.noteRosterHint(get, set, agentId);
-    if (!agentId || !this.subscribedAgents.has(agentId)) return;
-
-    const incomingEpoch = event.event_log_epoch || undefined;
-    const session = get().sessionsByAgentId[agentId];
-    if (session && shouldResetForEventLogEpoch(session, incomingEpoch)) {
-      this.pendingStreamEvents.delete(agentId);
-    }
-    const seq = event.event_seq;
-    if (seq != null) {
-      const recovery = this.recovery.observe(agentId, seq, incomingEpoch);
-      if (recovery.recovering) {
-        this.dependencies.setAgentLiveStatus(set, agentId, "recovering");
-        void this.backfillAgentEvents(
-          get,
-          set,
-          agentId,
-          this.dependencies.captureClientRequest(),
-        );
-      }
-    }
-
-    this.enqueueStreamEvent(set, agentId, event);
-  }
-
-  private async backfillAgentEvents(
-    get: () => State,
-    set: GlobalSyncStoreSet<State>,
-    agentId: string,
-    request: ClientRequest,
-    force = false,
-  ): Promise<boolean> {
-    const span = startRuntimeSpan(
-      createRuntimeTrace("stream.reconnect", { agentId, trigger: "events.backfill" }),
-      "events.backfill",
-      { force },
-    );
-    let eventCount = 0;
-    try {
-      const result = await recoverEventGap(this.recovery, agentId, {
-        force,
-        limit: GLOBAL_BACKFILL_LIMIT,
-        maxPages: GLOBAL_BACKFILL_MAX_PAGES,
-        fetchPage: async (afterSeq) => {
-          const page = await request.client.getAgentEvents(agentId, {
-            afterSeq,
-            order: "asc",
-            limit: GLOBAL_BACKFILL_LIMIT,
-          });
-          if (!this.dependencies.isCurrentClientRequest(request)) {
-            return { eventLogEpoch: page.event_log_epoch, events: [] };
-          }
-          return {
-            eventLogEpoch: page.event_log_epoch,
-            events: (page.events ?? [])
-              .filter((event) => event.event_seq != null)
-              .map((event) => streamEventFromBackfill(event, agentId, page.event_log_epoch)),
-          };
-        },
-        applyEvents: (events) => {
-          eventCount += events.length;
-          if (this.dependencies.isCurrentClientRequest(request)) {
-            this.dependencies.applyStreamEvents(set, agentId, events);
-          }
-        },
-      });
-      if (!result.complete) {
-        this.scheduleBackfillRetry(get, set, agentId);
-        span.end("ok", { eventCount, incomplete: true });
-        return false;
-      }
-      this.clearBackfillRetry(agentId);
-      this.dependencies.setStreamState(set, agentId, "streaming", {
-        syncError: undefined,
-        syncRetryAttempt: undefined,
-        syncRetryAt: undefined,
-      });
-      span.end("ok", { eventCount });
-      return true;
-    } catch (error) {
-      span.end("error");
-      this.scheduleBackfillRetry(get, set, agentId, error);
-      return false;
-    }
-  }
-
-  private scheduleBackfillRetry(
-    get: () => State,
-    set: GlobalSyncStoreSet<State>,
-    agentId: string,
-    error?: unknown,
-  ): void {
-    if (!this.subscribedAgents.has(agentId) || this.backfillRetryTimers.has(agentId)) return;
-    const attempt = (this.backfillRetryAttempts.get(agentId) ?? 0) + 1;
-    this.backfillRetryAttempts.set(agentId, attempt);
-    const delay = retryDelayWithServerHintMs(attempt, error);
-    this.dependencies.setStreamState(set, agentId, "recovering", {
-      syncError: error == null ? undefined : error instanceof Error ? error.message : String(error),
-      syncRetryAttempt: attempt,
-      syncRetryAt: Date.now() + delay,
-    });
-    const timer = window.setTimeout(() => {
-      this.backfillRetryTimers.delete(agentId);
-      void this.recoverRegisteredAgent(
-        get,
-        set,
-        agentId,
-        this.dependencies.captureClientRequest(),
-      );
-    }, delay);
-    this.backfillRetryTimers.set(agentId, timer);
-  }
-
-  private clearBackfillRetry(agentId: string): void {
-    const timer = this.backfillRetryTimers.get(agentId);
-    if (timer != null) window.clearTimeout(timer);
-    this.backfillRetryTimers.delete(agentId);
-    this.backfillRetryAttempts.delete(agentId);
-  }
-
-  private scheduleStaleWatchdog(
-    get: () => State,
-    set: GlobalSyncStoreSet<State>,
-  ): void {
-    if (this.globalStreamStaleTimer != null) window.clearTimeout(this.globalStreamStaleTimer);
-    this.globalStreamStaleTimer = window.setTimeout(() => {
-      if (!this.globalEventStream) return;
-      for (const agentId of this.subscribedAgents) {
-        this.flushStreamEvents(set, agentId);
-      }
-      this.scheduleReconnect(get, set, "global event stream idle timeout");
-    }, GLOBAL_STREAM_STALE_TIMEOUT_MS);
-  }
-
-  private scheduleReconnect(
-    get: () => State,
-    set: GlobalSyncStoreSet<State>,
-    reason: string,
-  ): void {
-    this.globalEventStream?.close();
-    this.globalEventStream = undefined;
-    this.catchUpPendingAgents.clear();
-    for (const agentId of Array.from(this.backfillRetryTimers.keys())) {
-      this.clearBackfillRetry(agentId);
-    }
-    if (this.globalStreamStaleTimer != null) {
-      window.clearTimeout(this.globalStreamStaleTimer);
-      this.globalStreamStaleTimer = undefined;
-    }
-    if (this.globalStreamReconnectTimer != null) return;
-
-    this.globalStreamReconnectAttempt += 1;
-    set({ globalStreamStatus: "reconnecting" } as Partial<State>);
-    const delay = reconnectDelayMs(this.globalStreamReconnectAttempt);
-    for (const agentId of this.subscribedAgents) {
-      this.dependencies.setStreamState(set, agentId, "reconnecting", {
-        reconnectAttempt: this.globalStreamReconnectAttempt,
-        error: reason,
-      });
-    }
-    this.globalStreamReconnectTimer = window.setTimeout(() => {
-      this.globalStreamReconnectTimer = undefined;
-      this.start(get, set);
-    }, delay);
+  closeForResume(): void {
+    this.cancelRosterRefresh();
   }
 }
 
 export async function runWithConcurrencyLimit<T>(
-  values: readonly T[],
-  limit: number,
-  run: (value: T) => Promise<void>,
-  shouldContinue: () => boolean = () => true,
+  items: readonly T[],
+  concurrency: number,
+  run: (item: T) => Promise<void>,
+  isCurrent: () => boolean = () => true,
 ): Promise<void> {
-  const workerCount = Math.min(values.length, Math.max(1, Math.floor(limit)));
-  let nextIndex = 0;
-  const worker = async () => {
-    while (shouldContinue()) {
-      const index = nextIndex;
-      nextIndex += 1;
-      if (index >= values.length) return;
-      await run(values[index]);
+  let cursor = 0;
+  const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+    while (isCurrent()) {
+      const index = cursor++;
+      if (index >= items.length) return;
+      await run(items[index]);
     }
-  };
-  await Promise.all(Array.from({ length: workerCount }, worker));
+  });
+  await Promise.all(workers);
 }
 
+/** Backoff ladder shared by roster retries and dashboard bootstrap retries. */
 export function backfillRetryDelayMs(attempt: number): number {
-  return Math.min(
-    STREAM_RECONNECT_MAX_MS,
-    STREAM_RECONNECT_BASE_MS * 2 ** Math.max(0, attempt - 1),
-  );
+  return retryDelayWithServerHintMs(attempt);
 }
 
-/**
- * Retry delay that never undercuts the server's Retry-After hint (for
- * example 429 projection_busy): wait at least as long as the server asks.
- */
 export function retryDelayWithServerHintMs(attempt: number, error?: unknown): number {
-  const computed = backfillRetryDelayMs(attempt);
-  const hintMs = httpRetryAfterMs(error);
-  return hintMs == null ? computed : Math.max(computed, hintMs);
-}
-
-export function streamEventFromBackfill(
-  event: StreamEventEnvelopeDto,
-  agentId: string,
-  pageEventLogEpoch: string,
-): StreamEventEnvelopeDto {
-  return {
-    ...event,
-    event_log_epoch: event.event_log_epoch || pageEventLogEpoch,
-    agent_id: agentId,
-  };
-}
-
-function contiguousEventSeq(session: AgentSessionState | undefined): number {
-  if (!session) return 0;
-  return session.gaps[0]?.afterSeq ?? highestSeq(session.eventSeqs) ?? session.newestSeq ?? 0;
-}
-
-function observedEventSeq(session: AgentSessionState | undefined): number {
-  return session ? highestSeq(session.eventSeqs) ?? session.newestSeq ?? 0 : 0;
-}
-
-function eventSeqs(events: StreamEventEnvelopeDto[]): number[] {
-  return events
-    .map((event) => event.event_seq)
-    .filter((seq): seq is number => seq != null)
-    .sort((left, right) => left - right);
-}
-
-function highestSeq(eventSeqs: number[]): number | undefined {
-  return eventSeqs.length ? eventSeqs[eventSeqs.length - 1] : undefined;
-}
-
-function reconnectDelayMs(attempt: number): number {
-  const exponential = Math.min(
-    STREAM_RECONNECT_MAX_MS,
-    STREAM_RECONNECT_BASE_MS * 2 ** Math.max(0, attempt - 1),
-  );
-  const jitter = Math.floor(Math.random() * 500);
-  return exponential + jitter;
+  const exponential = Math.min(15_000, 1_000 * 2 ** Math.max(0, attempt - 1));
+  const hint = httpRetryAfterMs(error);
+  return Math.max(exponential, hint ?? 0);
 }

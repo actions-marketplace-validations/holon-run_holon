@@ -24,6 +24,11 @@ use serde_json::Value;
 use tempfile::TempDir;
 use tower::ServiceExt;
 
+#[path = "support/child_state.rs"]
+mod child_state;
+#[path = "support/http_observation.rs"]
+mod observation;
+
 const DEFAULT_SAMPLES: usize = 10;
 const WARMUP_SAMPLES: usize = 1;
 const EXTRA_AGENTS: usize = 100;
@@ -40,12 +45,16 @@ struct BenchmarkArtifact {
     environment: Environment,
     config: BenchmarkConfig,
     results: Vec<BenchmarkResult>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    child_state: Vec<Value>,
 }
 
 #[derive(Serialize)]
 struct Environment {
     git_revision: Option<String>,
     git_dirty: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    build_source_sha256: Option<&'static str>,
     os: &'static str,
     arch: &'static str,
     cpu_model: Option<String>,
@@ -64,6 +73,8 @@ struct BenchmarkConfig {
     performance_requests_per_sample: usize,
     work_item_requests_per_sample: usize,
     transport: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    observation_seconds: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -72,6 +83,8 @@ struct BenchmarkResult {
     operations_per_sample: usize,
     samples: Vec<Sample>,
     summary: Summary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    observation: Option<observation::Observation>,
 }
 
 #[derive(Clone, Serialize)]
@@ -108,22 +121,48 @@ fn main() -> Result<()> {
         .context("HOLON_BENCH_SAMPLES must be a positive integer")?
         .unwrap_or(DEFAULT_SAMPLES);
     anyhow::ensure!(samples > 0, "HOLON_BENCH_SAMPLES must be positive");
+    let observation = observation::Settings::load(samples)?;
+    if observation.is_some() {
+        let fingerprint = option_env!("HOLON_BENCH_SOURCE_SHA256").unwrap_or_default();
+        anyhow::ensure!(
+            fingerprint.len() == 64 && fingerprint.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            "window observations require HOLON_BENCH_SOURCE_SHA256 at compile time"
+        );
+    }
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .context("building HTTP benchmark runtime")?;
-    let fixture = runtime.block_on(build_fixture())?;
     let filter = benchmark_filter();
-    let results = run_benchmarks(&runtime, &fixture, samples, &filter)?;
+    let child_state = child_state::run(&runtime, samples, &filter)?;
+    let child_state_aborted = child_state
+        .iter()
+        .any(|result| result["load"]["aborted"] == true);
+    let results = if !child_state_aborted
+        && (filter.is_empty() || filter.iter().any(|id| !id.starts_with("http.child_state.")))
+    {
+        let fixture = runtime.block_on(build_fixture())?;
+        if let Some(settings) = observation {
+            observation::run(&runtime, &fixture, settings, &filter)?
+        } else {
+            run_benchmarks(&runtime, &fixture, samples, &filter)?
+        }
+    } else {
+        Vec::new()
+    };
     anyhow::ensure!(
-        !results.is_empty(),
+        !results.is_empty() || !child_state.is_empty(),
         "HOLON_BENCH_FILTER selected no workloads"
     );
     let artifact = BenchmarkArtifact {
         schema_version: "holon.performance.v0",
         benchmark_suite: "http_control",
-        workload_version: "v1",
+        workload_version: if observation.is_some() {
+            "v3-window"
+        } else {
+            "v2"
+        },
         started_at: Utc::now().to_rfc3339(),
         environment: environment(),
         config: BenchmarkConfig {
@@ -134,8 +173,10 @@ fn main() -> Result<()> {
             performance_requests_per_sample: PERFORMANCE_REQUESTS_PER_SAMPLE,
             work_item_requests_per_sample: WORK_ITEM_REQUESTS_PER_SAMPLE,
             transport: "tower.oneshot.in_process",
+            observation_seconds: observation.map(|settings| settings.seconds),
         },
         results,
+        child_state,
     };
 
     println!("{}", serde_json::to_string_pretty(&artifact)?);
@@ -167,8 +208,11 @@ async fn build_fixture() -> Result<HttpFixture> {
         home.path().join("config.json"),
         r#"{"model":{"default":"openai/gpt-5.4"}}"#,
     )?;
-    let config = AppConfig::load_with_home(Some(home.path().to_path_buf()))?;
-    let default_agent_id = config.default_agent_id.clone();
+    let mut config = AppConfig::load_with_home(Some(home.path().to_path_buf()))?;
+    // Measure the fixed control-plane fixture, not the operator's resource catalog.
+    config.user_home_dir = None;
+    config.workspace_dir = home.path().join("workspace");
+    std::fs::create_dir_all(&config.workspace_dir)?;
     let host = RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("done")))?;
 
     for index in 0..EXTRA_AGENTS {
@@ -176,6 +220,9 @@ async fn build_fixture() -> Result<HttpFixture> {
             .await?;
     }
 
+    let default_agent_id = host
+        .configured_default_agent_id()?
+        .context("HTTP benchmark fixture did not create a default agent")?;
     let runtime = host.get_or_create_agent(&default_agent_id).await?;
     for index in 0..WORK_ITEMS {
         runtime
@@ -189,7 +236,7 @@ async fn build_fixture() -> Result<HttpFixture> {
     }
 
     let app = router(AppState::for_unix(host.clone()));
-    validate_json_array(&app, "/api/agents/list", EXTRA_AGENTS + 1).await?;
+    validate_json_array(&app, "/api/agents/list", EXTRA_AGENTS).await?;
     validate_json_array(
         &app,
         &format!("/api/agents/{default_agent_id}/work-items?limit={WORK_ITEMS}"),
@@ -335,6 +382,7 @@ fn measure_projection_gate(
             operations_per_sample: 1,
             summary: summarize(&samples, 1),
             samples,
+            observation: None,
         })
         .collect())
 }
@@ -346,12 +394,13 @@ async fn repeat_request(app: &Router, uri: &str, repetitions: usize) -> Result<(
             .oneshot(Request::builder().uri(uri).body(Body::empty())?)
             .await
             .expect("axum router is infallible");
-        anyhow::ensure!(
-            response.status() == StatusCode::OK,
-            "{uri} returned {}",
-            response.status()
-        );
+        let status = response.status();
         let body = to_bytes(response.into_body(), usize::MAX).await?;
+        anyhow::ensure!(
+            status == StatusCode::OK,
+            "{uri} returned {status}: {}",
+            String::from_utf8_lossy(&body)
+        );
         anyhow::ensure!(!body.is_empty(), "{uri} returned an empty body");
         black_box(body);
     }
@@ -379,12 +428,13 @@ async fn request_json(app: &Router, uri: &str) -> Result<Value> {
         .oneshot(Request::builder().uri(uri).body(Body::empty())?)
         .await
         .expect("axum router is infallible");
-    anyhow::ensure!(
-        response.status() == StatusCode::OK,
-        "{uri} returned {}",
-        response.status()
-    );
+    let status = response.status();
     let body = to_bytes(response.into_body(), usize::MAX).await?;
+    anyhow::ensure!(
+        status == StatusCode::OK,
+        "{uri} returned {status}: {}",
+        String::from_utf8_lossy(&body)
+    );
     serde_json::from_slice(&body).with_context(|| format!("parsing JSON response from {uri}"))
 }
 
@@ -423,6 +473,7 @@ fn measure(
         operations_per_sample,
         samples,
         summary,
+        observation: None,
     })
 }
 
@@ -496,6 +547,7 @@ fn environment() -> Environment {
         git_revision: command_output("git", &["rev-parse", "HEAD"]),
         git_dirty: command_output("git", &["status", "--porcelain"])
             .map(|output| !output.is_empty()),
+        build_source_sha256: option_env!("HOLON_BENCH_SOURCE_SHA256"),
         os: std::env::consts::OS,
         arch: std::env::consts::ARCH,
         cpu_model: cpu_model(),

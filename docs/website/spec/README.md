@@ -6,6 +6,8 @@ order: 1
 
 # Runtime specs
 
+> **Maintainer notice:** This section contains internal runtime specifications, state transitions, and implementation contracts for developers contributing to the Holon core engine. For user guides and command references, see [Guides](/guides/) and [Reference](/reference/).
+
 Spec pages describe the **current runtime contract** — what the Holon runtime
 actually does today, verified against implementation and tests.
 
@@ -21,6 +23,7 @@ how the runtime behaves.
 | [Concepts](/concepts/) | Mental model | Users, evaluators |
 | [Reference](/reference/) | CLI, config, control-plane snapshots | Users, integrators |
 | **Specs** (here) | Current runtime contracts | Maintainers, contributors |
+| [Maintainers](/maintainers/) | Build, test, and documentation workflows | Maintainers, contributors |
 | [RFCs](https://github.com/holon-run/holon/tree/main/docs/rfcs) | Design records and rationale | Maintainers |
 
 Specs bridge the gap between user-facing docs and RFC design history. When an

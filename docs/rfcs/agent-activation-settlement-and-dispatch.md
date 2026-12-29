@@ -546,6 +546,24 @@ reducer-only; it must not create a lifecycle nudge or consume queue-head
 no-progress budget. A duplicate or historical result cannot resume the wait
 because its message identity does not match the resolved generation.
 
+For a WorkItem-owned terminal task result, durable acceptance and activation
+authority are separate decisions. The terminal task transition atomically
+records a result settlement keyed by the durable task fence and result message.
+If another task wait currently owns the WorkItem lane, the result is processed
+reducer-only: it does not resolve that wait, claim an activation, or get
+dropped. A later canonical activation for the same WorkItem may admit a bounded
+oldest-first batch of pending results into that activation's model context.
+Results beyond the batch remain pending for a later activation.
+
+An admitted result belongs to one open activation and cannot be reassigned
+while that activation remains open. Recovery may rebind an admission only after
+the prior activation is no longer open. Delivery settlement is part of the same
+transaction as queue and Turn terminal settlement; a failed terminal commit
+therefore leaves the result eligible for recovery instead of marking it
+delivered. Duplicate result messages do not recreate a settled obligation, and
+results whose WorkItem owner is missing or closed settle deterministically
+without authorizing re-entry.
+
 Canonical scheduler tables persist `owner_kind + owner_id` and retain
 row-local primary-key, unique, `NOT NULL`, `CHECK`, generation, and idempotency
 constraints. Cross-table lifecycle consistency is enforced by typed commands,
@@ -636,6 +654,12 @@ A cross-WorkItem `PickWorkItem` issued by an execution-bound activation is a
 terminal targeted yield. It ends the current Turn and activation. The target
 becomes durable focus but may execute only in a later activation; no target
 tool, task, or mutation may run under the source activation.
+
+A terminal targeted yield records no continuation frame. The source WorkItem
+keeps its running activation instead of pausing as a yielded parent, so there is
+no return path to resume; writing a frame anyway would leave an active frame
+whose suspended WorkItem is not paused-yielded, and resolving it would fail the
+exact-yield fence when the target later completes.
 
 All terminal tools lower into the same runtime settlement command:
 
@@ -872,6 +896,16 @@ AgentLifecycle(agent_id, reason)
 
 Ordinary conversation waits use an interaction owner, not an unscoped generic
 agent wait.
+
+For task-result waits, the wait owner (who pauses and resumes) and the task
+owner (who produced the dependency) are distinct. Any WorkItem of the same
+agent may hold the wait; the waiter is resolved from the current execution
+binding first (a conflicting explicit `work_item_id` is ignored and
+disclosed in the receipt), and the task's captured owner never changes.
+One result message admits one consumed trigger marker per agent, so when
+several waiters share one dependency the task owner's own wait wins first
+and then the earliest wait deterministically; other waiters keep their
+unsatisfied waits as durable evidence.
 
 Wait states:
 
@@ -1188,6 +1222,59 @@ changing legacy dispatch authority. In authoritative mode it runs before
 ordinary candidate admission. Legacy queue state, including whether the
 source entry is already processed, does not determine whether canonical
 `NeedsSettlement` is discoverable or repairable.
+
+When the Host rebuilds a failed operator loop, its retired dispatch can own an
+actual Turn even before an input batch exists. Reconciliation uses the current
+binding, canonical attempt, original dispatch receipt and exact Dequeued
+claim. It commits the interrupted Turn with the queue, attempt and any
+remaining dispatch-memory responsibility before another run can claim the
+source. Fenced operator Turns commit their existing context-built audit at a
+stable receipt address before entering provider execution. Only a fenced Turn
+with no such receipt and no external-effect evidence can replay. A committed
+provider entry or an older Turn without the fence retains the source in
+quarantine for operator review. Exclusive daemon startup applies the same
+provider-entry check before making a retained claim runnable. Existing
+completed settlements are preserved.
+
+Exclusive daemon startup separates **review** from replay. If an interrupted
+operator Turn's source is aborted for a possible external effect, or quarantined
+because provider entry cannot be excluded, the same transaction may append a
+distinct runtime-owned `InternalFollowup` and queued claim. Its stable address
+binds the original incarnation and Turn. Only the transition that settles that
+claim can create it; startup never sweeps historical interruptions. The durable
+queue survives a crash before dispatch and can start a fresh Turn without an
+open WorkItem. Interruption of the review is not an operator interruption.
+
+Selection and claim recheck the original operator evidence, incarnation,
+terminal disposition and original WorkItem, not a substitute focus. Newer user
+input, takeover, cancellation, stop or obsolete ownership preempts review.
+Unprovable sources do not run. The review points to the original request,
+Turn and tool evidence within normal context limits. It grants no authority,
+does not release quarantine or resend a call, and directs the agent to reuse
+saved results, verify uncertain effects and ask before proceeding if unsure.
+
+Automatic dispatch-memory lookup follows the canonical current execution
+binding and its original Turn, source, incarnation and Start receipt. A present
+`State.current_run_id` must match that Turn's physical run. Failure cleanup may
+clear the physical run while retaining an unfinished Turn and binding; this
+does not erase the dispatch-memory address or prevent an original command from
+recording a deferred obligation. Deferred revalidates the original whole-Posture
+Start receipt inside its business transaction before recording that obligation.
+
+When no execution binding is present but `State.current_turn_id` still points
+at a Turn, lookup classifies that residual pointer instead of assuming a
+missing binding. WorkItem completion cleanup may retire the physical run and
+binding while the historical pointer survives and the next dispatch's
+committed `turn_index` allocation advances the State index past it. Such a
+pointer names a completed execution only when the Turn belongs to this agent,
+is already terminal, sits at or below the current State index, and no run
+remains. An unfinished Turn, a future Turn address, a foreign agent's Turn, or
+a live run without a binding still fails closed, and the diagnostic names the
+residual Turn and both indexes so the failure stays locatable.
+
+Lookup and Deferred do not prove that a producer ended, authorize Finish,
+revive a physical run, or permit a new dispatch. Those transitions retain their
+own original-transaction checks.
 
 Automatic recovery and `holon debug scheduler-recovery --apply` call the same
 restricted transition implementation. The debug command without `--apply` is
@@ -1638,6 +1725,29 @@ demand, missing or mismatched wait generation, unresolved canonical
 scenario, or incompatible WorkItem state cannot silently fall back to a
 legacy model turn and cannot return an ordinary pre-claim error that leaves a
 hot retry loop.
+
+`ReduceOnly` is also a final canonical admission outcome. In particular, an
+unbound terminal task result without an exact durable wait and without
+unconditional terminal re-entry must be reduced and settled with
+`model_reentry=false`; a continuation decision cannot reopen a provider turn
+after canonical planning selects reducer-only execution.
+
+A WorkItem-bound task result whose canonical execution is temporarily not
+runnable — another activation holds the lane, or the lane is paused or
+otherwise not activatable — settles the same way. The pending settlement is
+the durable obligation, the queue notification does not consume queue-head
+no-progress budget, and no model turn is opened; a later legal activation for
+the same owner admits the pending result through bounded oldest-first
+admission. A validated runtime input without a result payload (for example a
+bound internal followup) is not dropped either: the durable queued entry is
+the retention obligation, selection skips it for the rest of that poll so
+later legal inputs keep advancing, and each poll re-derives the deferral from
+current state instead of accumulating no-progress attempts toward quarantine.
+Such deferral is not activation authority: it must not clear business
+blockers, consume an unrelated wait, or rebuild a runnable binding.
+Permanently invalid inputs — wrong owner, forged authority, stale or
+already-consumed sources, and owner closure fences — keep their existing
+deterministic rejection and settlement semantics.
 
 An external input carrying an exact wait correlation is terminally dropped only
 when durable authority proves that wait generation is obsolete, inactive, or

@@ -5,10 +5,22 @@ on:
     paths:
       - '.github/workflows/**'
       - 'action.yml'
+      - 'scripts/beta_train_attestation_discover*.sh'
+      - 'scripts/beta_train_ci_gate*.sh'
+      - 'scripts/release_notes*.sh'
+      - 'scripts/gradle_flake_retry*.sh'
+      - 'scripts/release_mirror/**'
+      - 'tests/release_mirror_test.py'
   push:
     paths:
       - '.github/workflows/**'
       - 'action.yml'
+      - 'scripts/beta_train_attestation_discover*.sh'
+      - 'scripts/beta_train_ci_gate*.sh'
+      - 'scripts/release_notes*.sh'
+      - 'scripts/gradle_flake_retry*.sh'
+      - 'scripts/release_mirror/**'
+      - 'tests/release_mirror_test.py'
   workflow_dispatch:
 
 permissions:
@@ -26,3 +38,70 @@ jobs:
         uses: rhysd/actionlint@v1.7.9
         with:
           args: -shellcheck=
+
+  beta-train-ci-gate:
+    name: beta-train CI gate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run beta-train CI gate tests
+        run: bash scripts/beta_train_ci_gate_test.sh
+
+  beta-train-attestation-discover:
+    name: beta-train attestation discovery
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run beta-train attestation discovery tests
+        run: bash scripts/beta_train_attestation_discover_test.sh
+
+  gradle-flake-retry:
+    name: Gradle flake retry tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run Gradle flake retry tests
+        run: bash scripts/gradle_flake_retry_test.sh
+
+  release-mirror-fixtures:
+    name: Release mirror fixtures
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify the parsed mirror environment has no line breaks
+        run: >-
+          yq eval --exit-status
+          '.jobs.sync.environment | (tag == "!!str" and length > 0 and (test("[\\r\\n]") | not))'
+          .github/workflows/release-mirror.yml
+      - name: Verify mirror identifiers are masked before the script runs
+        run: |
+          workflow=.github/workflows/release-mirror.yml
+          for namespace in HOLON_OSS HOLON_OSS_REHEARSAL; do
+            for setting in BUCKET REGION OIDC_PROVIDER_ARN ROLE_ARN; do
+              key="${namespace}_${setting}"
+              binding=$(key="$key" yq eval '.jobs.sync.steps[] | select(.name == "Sync the selected Release") | .env[strenv(key)]' "$workflow")
+              expected='$'"{{ secrets.$key }}"
+              if [[ "$binding" != "$expected" ]] || grep -Fq "vars.$key" "$workflow"; then
+                echo "Expected a secret-only binding for $key" >&2
+                exit 1
+              fi
+            done
+          done
+      - name: Verify the mirror without network or credentials
+        run: python3 -m unittest discover -s tests -p release_mirror_test.py
+
+  stable-release-notes:
+    name: stable release notes
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run stable release notes tests
+        run: bash scripts/release_notes_test.sh

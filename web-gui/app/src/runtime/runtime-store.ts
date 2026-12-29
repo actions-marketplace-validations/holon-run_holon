@@ -1,13 +1,32 @@
+import i18next from "i18next";
+import { agentAvatarResources } from "./agent-avatar-resources";
+import { nextAgentResourceReadId } from "./agent-resource-read-id";
+import {
+  bootstrapProgress,
+  validCreationIdentity,
+  validCreationResponse,
+  type AgentCreationLookup,
+  type AgentCreationProgress,
+  type AgentCreationResult,
+  type AgentDriverOverride,
+} from "./agent-creation";
+import { hydrateInputActivity, inputPresentation } from "./conversation-input";
+import { readPanelPreferences, writePanelPreferences, rememberPanelView } from "./panel-preferences";
+import { panelLayout, PANEL_DEFAULT } from "../features/right-panel/panel-layout";
+import { clearConversationCaches } from "./conversation-cache-lifecycle";
+import { refreshSelectedAgentResources } from "./selected-agent-resource-invalidation";
+import { setResumeAdmissionStatus, useResumeAdmission } from "./selected-agent-refresh-context";
 import type { CurrentUser } from "./client";
 import { create } from "zustand";
 
 import {
   createRuntimeClient,
+  isAuthRejectionError,
   isProjectionBusyError,
   isTimeoutAbortError,
   projectRosterAgents,
   RuntimeHttpError,
-  type AgentEventStreamSubscription,
+  type BriefReadStateDto,
   type OperatorPromptAttachment,
   type AgentRosterSnapshotDto,
   type StreamEventEnvelopeDto,
@@ -15,42 +34,28 @@ import {
 import {
   AgentSessionRepository,
   isSessionCacheContextCurrent,
-  snapshotRepairFromClient,
 } from "./agent-session-repository";
 import {
-  applyProjectionAction,
   emptyAgentSession,
   eventLogEpochFromEvents,
-  hasEventIdentityConflict,
   materializeProjectionDetail,
-  mergeCachedSessionIntoCurrent,
   mergeEventPageIntoConversation,
-  resetSessionForEventConflict,
-  semanticHistoryState,
-  semanticTimelineHasNewItem,
-  semanticTimelineItemIds,
   sessionForEventLogEpoch,
-  withSemanticHistoryState,
 } from "./conversation-store";
 import {
   backfillRetryDelayMs,
   GlobalSyncCoordinator,
   runWithConcurrencyLimit,
-  streamEventFromBackfill,
 } from "./global-sync-coordinator";
+import { ReadStateBus } from "./read-state-bus";
 import {
-  cachedReadState,
-  evaluateLedgerReadMarkerGate,
-  mergeCachedReadState,
-  mergeCachedReadStates,
   readStoredRosterActivity,
   touchRosterActivity,
   touchRosterActivityFromEvent,
   writeStoredRosterActivity,
+  evaluateConversationReadMarkerGate,
   type AgentRosterActivity,
-  type LedgerUnreadView,
 } from "./read-state";
-import { ReadStateBus, shouldAutoRestoreExactCertainty } from "./event-ledger";
 import {
   CACHE_SCHEMA_VERSION,
   cacheGetModelCatalog,
@@ -58,6 +63,9 @@ import {
 } from "./idb-cache";
 import { ResumeReconciliationCoordinator } from "./resume-reconciliation";
 import { currentRemoteKey } from "./session-cache";
+import { agentPresentationCacheKey, readCachedAgents, writeCachedAgents } from "./agent-presentation-cache";
+import { resolveConversationScopeKey, conversationScopeSnapshot, disposeAllConversationScopes } from "./conversation-scope-store";
+import { clearAgentAccessRecords } from "./agent-access-records";
 import {
   createRuntimeTrace,
   installRuntimeTraceDebugApi,
@@ -70,14 +78,12 @@ import {
 } from "./session-reducer";
 import { generateUuid } from "./uuid";
 import {
-  briefIdsForProjectionHydration,
   deriveSessionTimeline,
-  messageIdsForProjectionHydration,
   projectionEvents,
-  transcriptEntryIdsForProjectionHydration,
   type SessionProjectionAction,
 } from "./session-projection";
 import { canApplySessionEvent } from "./session-events";
+import { patchAgentAccessIdentity } from "./agent-access-records";
 import type {
   AddSkillInput,
   AgentDetail,
@@ -96,12 +102,13 @@ import type {
   RuntimeBootstrap,
   RuntimeConnectionConfig,
   TaskSummary,
-  RuntimeConnectionProfile,
   RuntimeConfigState,
+  RuntimeLocalOnnxPresetStatus,
   TaskStatusSnapshot,
   CodexDeviceLoginState,
   CredentialMutationResult,
   CredentialStoreState,
+  SetCredentialOptions,
   RuntimeBriefRecord,
   RuntimeTaskOutputResult,
   RuntimeMessageEnvelope,
@@ -111,12 +118,18 @@ import type {
   RuntimeSearchOptions,
   SkillCatalogState,
   SkillDetailState,
+  SubagentSummary,
   RuntimeTranscriptEntry,
   RuntimeToolExecutionRecord,
+  FileReference,
+  ResolveFileReferencesResponse,
   WorkItemSummary,
   SearchResponse,
+  WorkspaceBrowserLocation,
+  FileOpenTarget,
   WorkspaceDirectoryListing,
   WorkspaceFileContent,
+  WorkspaceFileLocation,
   WorkspacePathInfo,
   ToolExecutionArtifactContent,
 } from "./types";
@@ -124,28 +137,23 @@ import type {
 import type {
   AgentLiveStatus,
   AgentSessionState,
-  SemanticHistoryState,
-  TimelineEventsState,
+  PendingOperatorPrompt,
   WorkItemDetailState,
   TaskDetailState,
   ToolExecutionDetailState,
 } from "./runtime-store-helpers";
-export type { AgentLiveStatus, AgentSessionState, SemanticHistoryState, TimelineEventsState };
+export type { AgentLiveStatus, AgentSessionState, PendingOperatorPrompt };
 export {
-  hasEventIdentityConflict,
   materializeProjectionDetail,
-  mergeCachedSessionIntoCurrent,
   sessionForEventLogEpoch,
 } from "./conversation-store";
 export {
-  mergeCachedReadState,
   readStoredRosterActivity,
   touchRosterActivityFromEvent,
 } from "./read-state";
 export {
   backfillRetryDelayMs,
   runWithConcurrencyLimit,
-  streamEventFromBackfill,
 } from "./global-sync-coordinator";
 export { isSessionCacheContextCurrent } from "./agent-session-repository";
 export type { AgentRosterActivity } from "./read-state";
@@ -158,9 +166,21 @@ export interface BootstrapRefreshOptions {
 }
 
 export interface AgentDetailRefreshOptions {
-  force?: boolean;
+  incarnation?: number;
+  retry?: boolean;
   trace?: RuntimeTraceContext;
   trigger?: string;
+}
+
+export interface AgentResourceRefreshOptions {
+  incarnation?: number;
+  signal?: AbortSignal;
+  /** The selected scope's scheduler owns retry/backoff when set. */
+  throwOnError?: boolean;
+}
+
+export interface AgentObjectDetailRefreshOptions extends AgentResourceRefreshOptions {
+  force?: boolean;
 }
 
 function createLiveAgentDetail(agent: AgentSummary | undefined): AgentDetail | null {
@@ -173,11 +193,75 @@ function createLiveAgentDetail(agent: AgentSummary | undefined): AgentDetail | n
   };
 }
 
+function isKnownExecutionDriverKind(kind: string | undefined): kind is "native" | "acp" {
+  return kind === "native" || kind === "acp";
+}
+
+function normalizedExecutionHarnessProfile(
+  driver: AgentSummary["executionDriver"],
+): string | undefined {
+  const profile = driver?.harnessProfile?.trim();
+  return profile ? profile : undefined;
+}
+
+function hasMatchingBootstrapIdentity(
+  httpAgent: AgentSummary,
+  cachedAgent: AgentSummary,
+): boolean {
+  if (httpAgent.id !== cachedAgent.id) return false;
+  if (httpAgent.incarnation != null || cachedAgent.incarnation != null) {
+    return httpAgent.incarnation === cachedAgent.incarnation;
+  }
+  return true;
+}
+
 export function mergeBootstrapAgentState(httpAgent: AgentSummary, cachedAgent: AgentSummary): AgentSummary {
+  if (!hasMatchingBootstrapIdentity(httpAgent, cachedAgent)) {
+    return httpAgent;
+  }
+  const httpDriver = httpAgent.executionDriver;
+  const cachedDriver = cachedAgent.executionDriver;
+  const executionDriver =
+    httpDriver != null
+      ? httpDriver
+      : isKnownExecutionDriverKind(cachedDriver?.kind)
+        ? cachedDriver
+        : undefined;
+  const cachedMatchesAcpProfile =
+    cachedDriver?.kind === "acp"
+    && (httpDriver == null
+      || (httpDriver.kind === "acp"
+        && normalizedExecutionHarnessProfile(httpDriver)
+          === normalizedExecutionHarnessProfile(cachedDriver)));
+  const acpModel =
+    executionDriver?.kind === "acp"
+      ? (httpDriver?.kind === "acp" ? httpAgent.acpModel : undefined)
+        ?? (cachedMatchesAcpProfile ? cachedAgent.acpModel : undefined)
+      : undefined;
+  const backfillNativeModelGroup =
+    httpDriver == null
+    && cachedDriver?.kind === "native"
+    && !httpAgent.model.trim()
+    && Boolean(cachedAgent.model.trim());
+
   return {
     ...httpAgent,
-    currentWork: cachedAgent.currentWork ?? httpAgent.currentWork,
-    workItems: cachedAgent.workItems?.length ? cachedAgent.workItems : httpAgent.workItems,
+    ...(backfillNativeModelGroup
+      ? {
+          model: cachedAgent.model,
+          modelSource: cachedAgent.modelSource,
+          modelSelection: cachedAgent.modelSelection,
+          runtimeDefaultModel: cachedAgent.runtimeDefaultModel,
+          modelReasoningEffort: cachedAgent.modelReasoningEffort,
+          modelServiceTier: cachedAgent.modelServiceTier,
+          modelServiceTierOverride: cachedAgent.modelServiceTierOverride,
+        }
+      : {}),
+    currentWork: cachedAgent.workItems !== undefined ? cachedAgent.currentWork : httpAgent.currentWork,
+    workItems: cachedAgent.workItems ?? httpAgent.workItems,
+    activeWorkItemCount: httpAgent.activeWorkItemCount ?? cachedAgent.activeWorkItemCount,
+    activeTimerCount: httpAgent.activeTimerCount ?? cachedAgent.activeTimerCount,
+    timers: httpAgent.timers ?? cachedAgent.timers,
     // Tasks come from the live /state endpoint, not the /agents/list bootstrap.
     // When httpAgent.tasks is empty it may mean "no tasks" (from /state) or
     // "tasks not included" (from /agents/list). Only overwrite cached tasks
@@ -190,6 +274,8 @@ export function mergeBootstrapAgentState(httpAgent: AgentSummary, cachedAgent: A
     attachedWorkspaces: httpAgent.attachedWorkspaces?.length
       ? httpAgent.attachedWorkspaces
       : cachedAgent.attachedWorkspaces,
+    executionDriver,
+    acpModel,
   };
 }
 
@@ -207,15 +293,11 @@ function isLiveRunningAgent(agent: AgentSummary): boolean {
   return Boolean(agent.currentRunId) || agent.lifecycle.toLowerCase() === "awake-running";
 }
 
-function isAgentEventStreamActive(agentId: string, liveStatus: AgentLiveStatus | undefined): boolean {
-  return activeEventStreams.has(agentId) && (liveStatus === "streaming" || liveStatus === "recovering");
-}
-
 function cachedAgentsByIdFromState(state: RuntimeStoreState): Record<string, AgentSummary> {
   const agentsById: Record<string, AgentSummary> = Object.fromEntries(state.bootstrap.agents.map((agent) => [agent.id, agent]));
   for (const session of Object.values(state.sessionsByAgentId)) {
     const agent = session.detail?.agent;
-    if (!agent) continue;
+    if (!agent || session.detail?.source === "fixture") continue;
     agentsById[agent.id] = agentsById[agent.id] ? mergeBootstrapAgentState(agentsById[agent.id], agent) : agent;
   }
   return agentsById;
@@ -257,62 +339,58 @@ function rebuildProvisionalDetailsWithAgents(
   return changed ? updated : null;
 }
 
-const OPTIMISTIC_OPERATOR_PROMPT_SOURCE = "pending-operator-prompt";
-const OPTIMISTIC_OPERATOR_CLIENT_PREFIX = "operator-prompt-client:";
-const OPTIMISTIC_OPERATOR_MESSAGE_PREFIX = "operator-prompt-message:";
 const MAX_SEMANTIC_HISTORY_PAGES_PER_LOAD = 5;
+/** Opportunistic age-out applied whenever a prune pass runs. */
+const PENDING_OPERATOR_PROMPT_TTL_MS = 5 * 60_000;
 
-export function appendOptimisticOperatorPrompt(
-  detail: AgentDetail | null,
-  agent: AgentSummary | undefined,
-  prompt: string,
-  clientId: string,
-  senderName: string | undefined,
-): AgentDetail | null {
-  const baseDetail = detail ?? createLiveAgentDetail(agent);
-  if (!baseDetail) return null;
-  const timestamp = new Date().toISOString();
-  return {
-    ...baseDetail,
-    timeline: [
-      ...baseDetail.timeline,
-      {
-        id: `operator-prompt:pending:${clientId}`,
-        kind: "operator",
-        label: "Operator input",
-        senderName,
-        body: prompt,
-        timestamp,
-        meta: "sending",
-        minDisplayLevel: "info",
-        sourceIds: [OPTIMISTIC_OPERATOR_PROMPT_SOURCE, `${OPTIMISTIC_OPERATOR_CLIENT_PREFIX}${clientId}`],
-      },
-    ],
-  };
-}
-
-function confirmOptimisticOperatorPrompt(
-  detail: AgentDetail | null,
+function markPendingOperatorPromptConfirmed(
+  prompts: readonly PendingOperatorPrompt[],
   clientId: string,
   messageId: string,
-): AgentDetail | null {
-  if (!detail) return detail;
-  let changed = false;
-  const timeline = detail.timeline.map((item) => {
-    if (
-      item.kind !== "operator" ||
-      !item.sourceIds.includes(`${OPTIMISTIC_OPERATOR_CLIENT_PREFIX}${clientId}`)
-    ) {
-      return item;
-    }
-    changed = true;
-    return {
-      ...item,
-      meta: "Sent",
-      sourceIds: [...item.sourceIds, `${OPTIMISTIC_OPERATOR_MESSAGE_PREFIX}${messageId}`],
-    };
-  });
-  return changed ? { ...detail, timeline } : detail;
+): PendingOperatorPrompt[] {
+  return prompts.map((entry) =>
+    entry.clientId === clientId ? { ...entry, messageId } : entry,
+  );
+}
+
+function retainPendingOperatorPrompts(
+  prompts: readonly PendingOperatorPrompt[],
+  confirmedMessageIds: ReadonlySet<string>,
+  now: number,
+): PendingOperatorPrompt[] | null {
+  const retained = prompts.filter((entry) =>
+    (entry.messageId === undefined || !confirmedMessageIds.has(entry.messageId))
+    && now - Date.parse(entry.createdAt) < PENDING_OPERATOR_PROMPT_TTL_MS);
+  return retained.length === prompts.length ? null : retained;
+}
+
+export interface FoldedSubagentsState {
+  items: SubagentSummary[];
+  nextCursor: string | null;
+  loading: boolean;
+  loaded: boolean;
+  /** True when a newer roster snapshot changed this root's folded count or active subagent membership. */
+  stale?: boolean;
+  /** Monotonic invalidation revision so in-flight fetches started before an invalidation never clear `stale`. */
+  revision?: number;
+  error?: string;
+}
+
+interface AgentManagementTarget {
+  agentId: string;
+  incarnation: number;
+  isAdmitted: (state: RuntimeStoreState) => boolean;
+}
+
+function isCurrentManagementTarget(state: RuntimeStoreState, target: AgentManagementTarget): boolean {
+  if (!target || state.route !== "agent" || state.selectedAgentId !== target.agentId) return false;
+  const roster = state.bootstrap.agents.find((agent) => agent.id === target.agentId);
+  const detail = state.sessionsByAgentId[target.agentId]?.detail?.agent;
+  // An admitted supervised child need not appear in the roster. A conflicting identity is different.
+  return [roster, detail].every((agent) => !agent || (
+    agent.id === target.agentId && (agent.incarnation === undefined || agent.incarnation === target.incarnation)
+    && agent.lifecycle.toLowerCase() !== "deleted"
+  )) && target.isAdmitted(state);
 }
 
 export interface RuntimeStoreState {
@@ -321,23 +399,22 @@ export interface RuntimeStoreState {
   selectedSkillId: string;
   selectedSkillAgentId: string;
   selectedTemplateId: string;
-  displayLevel: DisplayLevel;
-  displayLevelsByAgentId: Record<string, DisplayLevel>;
   rightPanelViewStack: RightPanelView[];
   rightPanelOpen: boolean;
   rightPanelMode: "normal" | "expanded";
   // navCollapsed snapshot restored when the expanded panel returns to normal.
   rightPanelExpandedNavWasCollapsed?: boolean;
   rightPanelView?: RightPanelView;
-  timelineEventsByAgentId: Record<string, TimelineEventsState>;
   navCollapsed: boolean;
 
   bootstrap: RuntimeBootstrap;
   bootstrapLoading: boolean;
+  /** Persisted summaries are presentation only, not an authoritative roster. */
+  agentRosterSource?: "cache" | "http";
   /** Identity behind the current session, used to attribute pending operator prompts. */
   currentUser?: CurrentUser;
+  currentUserLoaded: boolean;
   bootstrapError?: string;
-  globalStreamStatus: "idle" | "connecting" | "catching_up" | "streaming" | "reconnecting";
   discovery: RosterDiscoveryState;
   modelCatalog: RuntimeModelCatalog;
   modelCatalogLoading: boolean;
@@ -355,6 +432,8 @@ export interface RuntimeStoreState {
   templateCatalog: AgentTemplateCatalogState;
   templateCatalogLoading: boolean;
   templateCatalogError?: string;
+  agentCreations: Record<string, AgentCreationProgress>;
+  agentCreationContext: number;
   dismissedTemplateDiagnostics: string[];
   templateSyncInProgress: boolean;
   templateSyncMessage?: string;
@@ -375,64 +454,62 @@ export interface RuntimeStoreState {
   searchResultContentLoadingBySourceRef: Record<string, boolean>;
   searchResultContentErrorBySourceRef: Record<string, string | undefined>;
   rosterActivityByAgentId: Record<string, AgentRosterActivity>;
-  /** Ledger-backed unread views (W5); absent entries use the legacy path. */
-  ledgerUnreadByAgentId: Record<string, LedgerUnreadView>;
-  /** Monotonic signal for durable ledger readiness transitions. */
-  ledgerReadinessRevisionByAgentId: Record<string, number>;
+  /** Server-authoritative unread state keyed by public agent id. */
+  briefReadStateByAgentId: Record<string, BriefReadStateDto>;
+  briefReadStatesLoading: boolean;
+  briefReadStatesError?: string;
+  foldedSubagentsByRootId: Record<string, FoldedSubagentsState>;
   sessionsByAgentId: Record<string, AgentSessionState>;
   skillInstallJobs: SkillInstallJob[];
   resumeRevision: number;
 
   setRoute: (route: RouteKey) => void;
-  openAgent: (agentId: string, targetEventSeq?: number) => void;
-  markAgentConversationRead: (agentId: string) => void;
-  refreshLedgerUnread: (agentId: string) => Promise<void>;
-  acknowledgeAgentTruncation: (agentId: string) => Promise<void>;
+  openAgent: (agentId: string) => void;
+  /** Returns true only when the read-marker gate accepted an advance. */
+  markAgentConversationRead: (agentId: string, scopeKey?: string) => boolean;
+  refreshBriefReadStates: () => Promise<void>;
   openSkill: (skillId: string, agentId?: string) => void;
   openTemplate: (catalogId: string) => void;
-  setDisplayLevel: (displayLevel: DisplayLevel, agentId?: string) => void;
-  disableDeveloperDiagnosticsUi: (agentId?: string) => void;
   setRightPanelOpen: (open: boolean) => void;
   toggleRightPanelExpanded: () => void;
   showAgentOverview: (agentId?: string) => void;
-  showTimelineEvents: (agentId: string) => void;
-  refreshTimelineEvents: (agentId: string) => Promise<void>;
-  loadOlderTimelineEvents: (agentId: string) => Promise<void>;
   showWorkItemDetail: (agentId: string, workItem: WorkItemSummary) => void;
   showTaskDetail: (agentId: string, task: TaskSummary) => void;
-  showToolExecutionDetail: (agentId: string, toolExecutionId: string, toolName?: string, relatedStateObjectRef?: TimelineStateObjectRef) => void;
+  showToolExecutionDetail: (agentId: string, toolExecutionId: string, toolName?: string, relatedStateObjectRef?: TimelineStateObjectRef, fallbackActivity?: AgentTimelineActivity) => void;
   inspectActivity: (agentId: string, activity: AgentTimelineActivity) => void;
-  showFileBrowser: (agentId: string, workspaceId: string, initialPath?: string, executionRootId?: string, initialFilePath?: string) => void;
-  browseWorkspaceDir: (workspaceId: string, path?: string, executionRootId?: string) => Promise<WorkspaceDirectoryListing>;
-  readWorkspaceFile: (workspaceId: string, path: string, executionRootId?: string) => Promise<WorkspaceFileContent>;
-  fetchWorkspacePath: (workspaceId: string, path: string, executionRootId?: string) => Promise<WorkspacePathInfo>;
+  /** Full display text of one message, beyond the byte-bounded read-model preview. */
+  fetchAgentMessageText: (agentId: string, messageId: string) => Promise<string | null>;
+  showFileBrowser: (agentId: string, location: WorkspaceBrowserLocation) => void;
+  openResolvedFile: (agentId: string, location: FileOpenTarget) => void;
+  resolveFileReferences: (references: FileReference[]) => Promise<ResolveFileReferencesResponse>;
+  browseWorkspaceDir: (location: WorkspaceFileLocation) => Promise<WorkspaceDirectoryListing>;
+  readWorkspaceFile: (location: WorkspaceFileLocation) => Promise<WorkspaceFileContent>;
+  fetchWorkspacePath: (location: WorkspaceFileLocation) => Promise<WorkspacePathInfo>;
   readToolExecutionArtifact: (
     agentId: string,
     toolExecutionId: string,
     artifactIndex: number,
   ) => Promise<ToolExecutionArtifactContent>;
-  fetchWorkspaceFileBlob: (
-    workspaceId: string,
-    path: string,
-    executionRootId?: string,
-    options?: { download?: boolean; timeoutMs?: number },
-  ) => Promise<Blob>;
-  workspaceFileUrl: (
-    workspaceId: string,
-    path: string,
-    executionRootId?: string,
-    options?: { download?: boolean },
-  ) => string;
+  fetchWorkspaceFileBlob: (location: WorkspaceFileLocation, options?: { download?: boolean; timeoutMs?: number }) => Promise<Blob>;
+  workspaceFileUrl: (location: WorkspaceFileLocation, options?: { download?: boolean }) => string;
   navigateBack: () => void;
+  restoreRightPanelView: (view: RightPanelView) => void;
   toggleRightPanel: () => void;
   toggleNavCollapsed: () => void;
   setRuntimeConnection: (config: RuntimeConnectionConfig) => Promise<void>;
   refreshBootstrap: (options?: BootstrapRefreshOptions) => Promise<void>;
+  queryAgentRecentTasks: (agentId: string, options?: AgentResourceRefreshOptions) => Promise<TaskSummary[]>;
+  queryAgentTimers: (agentId: string, options?: AgentResourceRefreshOptions & { status?: "active" | "terminal" }) => Promise<import("./generated/openapi").components["schemas"]["TimerRecord"][]>;
+  queryAgentCompletedWorkItems: (agentId: string, options?: AgentResourceRefreshOptions) => Promise<WorkItemSummary[]>;
+  controlAgentTimer: (agentId: string, timerId: string, action: Parameters<RuntimeClient["controlAgentTimer"]>[2], incarnation?: number) => Promise<void>;
+  editAgentTimerContent: (agentId: string, timerId: string, patch: Parameters<RuntimeClient["editAgentTimerContent"]>[2], incarnation: number) => Promise<void>;
   reconcileAfterResume: () => Promise<void>;
-  refreshModelCatalog: () => Promise<void>;
+  refreshModelCatalog: (options?: { refresh: boolean }) => Promise<void>;
   refreshRuntimeConfig: () => Promise<void>;
   updateRuntimeConfig: (updates: Array<{ key: string; value?: unknown; unset?: boolean }>) => Promise<RuntimeConfigState | undefined>;
-  refreshSkillCatalog: () => Promise<void>;
+  downloadLocalOnnxPreset: (preset: string) => Promise<RuntimeLocalOnnxPresetStatus>;
+  cancelLocalOnnxPreset: (preset: string) => Promise<RuntimeLocalOnnxPresetStatus>;
+  refreshSkillCatalog: (options?: { force?: boolean }) => Promise<void>;
   refreshSkillDetail: (skillId: string | undefined, agentId?: string) => Promise<void>;
   refreshTemplateCatalog: () => Promise<void>;
   refreshTemplateDetail: (catalogId: string | undefined) => Promise<void>;
@@ -441,49 +518,46 @@ export interface RuntimeStoreState {
   syncTemplateRemoteSources: () => Promise<boolean>;
   dismissTemplateDiagnostics: () => void;
   dismissTemplateError: () => void;
-  createAgentFromTemplate: (agentId: string, template: string) => Promise<boolean>;
+  createAgentFromTemplate: (agentId: string, template: string | undefined, name?: string, initialResponseLanguage?: string, driver?: AgentDriverOverride) => Promise<AgentCreationResult>;
+  lookupCreatedAgent: (agentId: string) => Promise<AgentCreationLookup>;
+  refreshAgentCreation: (agentId: string) => Promise<void>;
+  dismissAgentCreation: (agentId: string) => void;
   addSkillToCatalog: (input: AddSkillInput) => Promise<boolean>;
   removeSkillFromCatalog: (name: string) => Promise<boolean>;
   updateSkillCatalog: (name?: string) => Promise<boolean>;
   dismissSkillJob: (jobId: string) => void;
   checkSkillCatalog: (name?: string) => Promise<boolean>;
-  refreshAgentSkillCatalog: (agentId: string | undefined) => Promise<void>;
-  enableAgentSkill: (agentId: string | undefined, name: string) => Promise<boolean>;
-  disableAgentSkill: (agentId: string | undefined, name: string) => Promise<boolean>;
+  refreshAgentSkillCatalog: (agentId: string | undefined, options?: { force?: boolean }) => Promise<void>;
+  enableAgentSkill: (target: AgentManagementTarget, name: string) => Promise<boolean>;
+  disableAgentSkill: (target: AgentManagementTarget, name: string) => Promise<boolean>;
   refreshCredentialStore: () => Promise<void>;
-  setCredential: (profile: string, kind: string, material: string) => Promise<CredentialMutationResult | undefined>;
+  setCredential: (profile: string, kind: string, material: string, options?: SetCredentialOptions) => Promise<CredentialMutationResult | undefined>;
   deleteCredential: (profile: string) => Promise<void>;
   startCodexDeviceLogin: (providerId?: string) => Promise<void>;
   clearCodexDeviceLogin: () => void;
   runSearch: (query: string, options?: RuntimeSearchOptions) => Promise<void>;
   loadSearchResultContent: (sourceRef: string) => Promise<void>;
-  ensureAgentSession: (agentId: string | undefined, displayLevel: DisplayLevel) => Promise<void>;
-  refreshAgentDetail: (
-    agentId: string | undefined,
-    displayLevel: DisplayLevel,
-    options?: AgentDetailRefreshOptions,
-  ) => Promise<void>;
-  refreshAgentWorkItems: (agentId: string | undefined) => Promise<void>;
-  refreshAgentState: (agentId: string | undefined) => Promise<void>;
-  retryBriefHydration: (agentId: string, briefId: string) => void;
-  loadAgentWorkItemDetail: (agentId: string | undefined, workItemId: string | undefined) => Promise<void>;
-  loadAgentTaskDetail: (agentId: string | undefined, taskId: string | undefined, force?: boolean) => Promise<void>;
-  loadAgentToolExecutionDetail: (agentId: string | undefined, toolExecutionId: string | undefined, fallbackActivity?: AgentTimelineActivity) => Promise<void>;
-  loadOlderAgentEvents: (agentId: string | undefined, displayLevel: DisplayLevel) => Promise<void>;
-  sendOperatorPrompt: (agentId: string | undefined, text: string, displayLevel: DisplayLevel, attachments?: OperatorPromptAttachment[]) => Promise<void>;
+  refreshAgentDetail: (agentId: string | undefined, options?: AgentDetailRefreshOptions) => Promise<void>;
+  refreshAgentWorkItems: (agentId: string | undefined, options?: AgentResourceRefreshOptions) => Promise<void>;
+  refreshAgentState: (agentId: string | undefined, options?: AgentResourceRefreshOptions) => Promise<void>;
+  loadAgentWorkItemDetail: (agentId: string | undefined, workItemId: string | undefined, options?: AgentObjectDetailRefreshOptions) => Promise<void>;
+  loadAgentTaskDetail: (agentId: string | undefined, taskId: string | undefined, force?: boolean, options?: AgentObjectDetailRefreshOptions) => Promise<void>;
+  loadAgentToolExecutionDetail: (agentId: string | undefined, toolExecutionId: string | undefined, fallbackActivity?: AgentTimelineActivity, conversationRevision?: number, options?: AgentObjectDetailRefreshOptions) => Promise<void>;
+  sendOperatorPrompt: (agentId: string | undefined, text: string, attachments?: OperatorPromptAttachment[], expectedIncarnation?: number) => Promise<void>;
+  /** Drop locally echoed prompts once the server view carries them. */
+  pruneOperatorPrompts: (agentId: string, confirmedMessageIds: readonly string[]) => void;
   abortCurrentRun: (agentId: string | undefined, runId: string | null | undefined) => Promise<void>;
-  setAgentModel: (agentId: string | undefined, model: string, displayLevel: DisplayLevel, reasoningEffort?: string) => Promise<void>;
-  clearAgentModel: (agentId: string | undefined, displayLevel: DisplayLevel) => Promise<void>;
-  controlAgent: (agentId: string | undefined, action: AgentControlAction) => Promise<void>;
-  deleteAgent: (agentId: string | undefined, cascadePrivateChildren?: boolean) => Promise<void>;
-  renameAgent: (agentId: string | undefined, name: string) => Promise<void>;
-  // Debug inspector compatibility path; globalSyncCoordinator owns default correctness.
-  startAgentEventStream: (agentId: string | undefined, displayLevel: DisplayLevel) => void;
-  stopAgentEventStream: (agentId: string | undefined) => void;
-  startGlobalEventStream: () => void;
-  stopGlobalEventStream: () => void;
-  registerAgentForEvents: (agentId: string) => void;
-  unregisterAgentForEvents: (agentId: string) => void;
+  setAgentAcpModel: (agentId: string, modelId: string | null) => Promise<void>;
+  setAgentAcpThinkingLevel: (agentId: string, thinkingLevel: string | null) => Promise<void>;
+  refreshAgentAcpModels: (agentId: string) => Promise<void>;
+  setAgentModel: (agentId: string | undefined, model: string, reasoningEffort?: string, serviceTier?: string) => Promise<void>;
+  clearAgentModel: (agentId: string | undefined) => Promise<void>;
+  controlAgent: (target: AgentManagementTarget, action: AgentControlAction) => Promise<void>;
+  deleteAgent: (target: AgentManagementTarget, cascadeSupervisedChildren?: boolean) => Promise<boolean>;
+  renameAgent: (target: AgentManagementTarget, name: string) => Promise<void>;
+  loadFoldedSubagents: (rootAgentId: string, options?: { append?: boolean; refresh?: boolean; limit?: number }) => Promise<void>;
+  clearFoldedSubagentsForRoot: (rootAgentId: string) => void;
+  /** Operator-triggered per-agent sync retry over the roster HTTP cycle (#3808 slice 2). */
   retryAgentSync: (agentId: string) => void;
 }
 
@@ -500,18 +574,17 @@ export function resetTransientRuntimeStateForResume(
     templateSyncInProgress: false,
     templateDetailLoadingById: resetBooleanMap(state.templateDetailLoadingById),
     agentSkillCatalogLoadingByAgentId: resetBooleanMap(state.agentSkillCatalogLoadingByAgentId),
+    // Drop skill-catalog error placeholders so the fetch effect re-runs against
+    // the new client generation; clean catalogs survive as last-known-good.
+    agentSkillCatalogByAgentId: Object.fromEntries(
+      Object.entries(state.agentSkillCatalogByAgentId).filter(([, catalog]) => !catalog.error),
+    ),
     credentialStoreLoading: false,
     codexDeviceLogin: { status: "idle" },
     searchLoading: false,
     searchResultContentLoadingBySourceRef: resetBooleanMap(state.searchResultContentLoadingBySourceRef),
     rightPanelView: resetRightPanelLoading(state.rightPanelView),
     rightPanelViewStack: state.rightPanelViewStack.map(resetRightPanelLoading).filter((view): view is RightPanelView => view !== undefined),
-    timelineEventsByAgentId: Object.fromEntries(
-      Object.entries(state.timelineEventsByAgentId).map(([agentId, timelineEvents]) => [
-        agentId,
-        { ...timelineEvents, loading: false, loadingOlder: false },
-      ]),
-    ),
     sessionsByAgentId: resetSessionsForResume(state.sessionsByAgentId),
   };
 }
@@ -527,11 +600,8 @@ function resetRightPanelLoading(view: RightPanelView | undefined): RightPanelVie
 
 const LEGACY_RUNTIME_CONNECTION_STORAGE_KEY = "holon.webGui.runtimeConnection.v1";
 const ACTIVE_RUNTIME_CONNECTION_STORAGE_KEY = "holon.webGui.activeRuntimeConnection.v1";
-const RUNTIME_CONNECTION_PROFILES_STORAGE_KEY = "holon.webGui.runtimeConnectionProfiles.v1";
-const DISPLAY_LEVEL_STORAGE_KEY = "holon.webGui.displayLevelsByAgentId.v1";
 let runtimeConnectionConfig = readStoredRuntimeConnectionConfig();
 let runtimeClient = createRuntimeClient(runtimeClientOptions(runtimeConnectionConfig));
-const activeEventStreams = new Map<string, AgentEventStreamSubscription>();
 export interface SkillInstallJob {
   jobId: string;
   source: string;
@@ -543,6 +613,27 @@ export interface SkillInstallJob {
 
 const SKILL_INSTALL_JOBS_STORAGE_KEY = "holon.webGui.skillInstallJobs.v1";
 const SKILL_JOB_TERMINAL_RETENTION = 20;
+
+/**
+ * Current runtime connection config (module-level source of truth). Auxiliary
+ * clients such as the conversation SDK scope store read this to build
+ * transport with identical base URL and bearer semantics.
+ */
+export function getRuntimeConnectionConfig(): RuntimeConnectionConfig {
+  return runtimeConnectionConfig;
+}
+
+/**
+ * One global agent_roster_hint frame (#4310): schedule an authoritative
+ * roster snapshot through the standard throttled coordinator cycle. The
+ * hint carries no payload, so there is nothing else to apply here.
+ */
+export function refreshRosterFromStreamHint(): void {
+  globalSyncCoordinator.refreshRosterFromStream(
+    useRuntimeStore.getState,
+    useRuntimeStore.setState,
+  );
+}
 
 function retainSkillJobs(jobs: SkillInstallJob[]): SkillInstallJob[] {
   let terminalToDrop = Math.max(
@@ -581,37 +672,68 @@ function saveSkillInstallJobs(jobs: SkillInstallJob[]): void {
   }
 }
 
-const reconnectTimers = new Map<string, number>();
-const staleTimers = new Map<string, number>();
 const inspectorDetailInFlight = new Set<string>();
-const workItemRefreshInFlight = new Set<string>();
-const workItemDetailInFlight = new Set<string>();
-const taskDetailInFlight = new Set<string>();
-const toolExecutionDetailInFlight = new Set<string>();
-const agentStateRefreshInFlight = new Map<string, number>();
-const agentDetailRefreshInFlight = new Map<string, { generation: number; promise: Promise<void> }>();
+const workItemRefreshInFlight = new Map<string, AgentResourceRequest>();
+const objectDetailInFlight = new Map<string, AgentResourceRequest>();
+const agentStateRefreshInFlight = new Map<string, AgentResourceRequest>();
+const agentDetailRefreshInFlight = new Map<string, {
+  generation: number; contextKey: string; incarnation?: number; promise: Promise<void>;
+}>();
 const agentDetailRequestSequence = new Map<string, number>();
 const agentDetailRetryTimers = new Map<string, number>();
 const agentDetailRetryAttempts = new Map<string, number>();
+const agentSkillCatalogRetryTimers = new Map<string, number>();
+const agentSkillCatalogRetryAttempts = new Map<string, number>();
+const skillCatalogInFlight = new Map<string, ClientRequest & { scopeKey: string; promise: Promise<void> }>();
+const SKILL_CATALOG_TTL_MS = 60_000;
 let bootstrapRefreshInFlight: Promise<void> | undefined;
-let bootstrapRefreshTimer: number | undefined;
+let bootstrapRefreshTimer: ReturnType<typeof setTimeout> | undefined;
 let clientGeneration = 0;
+let runtimeConfigRequestSequence = 0;
+let runtimeConfigSaveSequence = 0;
+let confirmedPresentationSubjectKey: string | undefined;
 let resumeReconciliationInFlight: Promise<void> | undefined;
 let resumeReconciliationCoordinator: ResumeReconciliationCoordinator | undefined;
-const STREAM_STALE_TIMEOUT_MS = 45_000;
-const STREAM_RECONNECT_BASE_MS = 1_000;
-const STREAM_RECONNECT_MAX_MS = 15_000;
 const AGENT_VALIDATION_TTL_MS = 60_000;
 const RESUME_RECONCILIATION_THRESHOLD_MS = 60_000;
 const AGENT_DETAIL_RETRY_DELAYS_MS = [2_000, 5_000, 15_000] as const;
+const AGENT_SKILL_CATALOG_RETRY_DELAYS_MS = [2_000, 5_000, 15_000] as const;
 
 function nextClientGeneration(): number {
+  agentAvatarResources.reset();
   clientGeneration += 1;
+  return clientGeneration;
+}
+
+export function getRuntimeClientGeneration(): number {
   return clientGeneration;
 }
 
 function isCurrentClientGeneration(generation: number): boolean {
   return generation === clientGeneration;
+}
+
+let resumeReconciliationSchedules = 0;
+let resumeAdmissionToken = 0;
+
+/**
+ * Deferred resume reconciliation replaces the client generation and resets
+ * transient resource state. Partitions hold automatic reads while it is
+ * pending so each resource performs exactly one post-resume read.
+ */
+export function markResumeReconciliationScheduled(): void {
+  resumeReconciliationSchedules += 1;
+  if (useResumeAdmission.getState().status.pending) return;
+  resumeAdmissionToken += 1;
+  setResumeAdmissionStatus({ pending: true, token: resumeAdmissionToken });
+}
+
+function settleResumeReconciliationAdmission(schedulesAtStart: number): void {
+  // A schedule during the run leaves a coordinator rerun pending; only the
+  // final run settles resume admission.
+  if (resumeReconciliationSchedules !== schedulesAtStart) return;
+  resumeAdmissionToken += 1;
+  setResumeAdmissionStatus({ pending: false, token: resumeAdmissionToken });
 }
 
 type RuntimeClient = ReturnType<typeof createRuntimeClient>;
@@ -625,12 +747,408 @@ interface ClientRequest {
   generation: number;
 }
 
+type AgentResource = "state" | "workItems";
+
+interface AgentResourceRequest extends ClientRequest {
+  contextKey: string;
+  incarnation?: number;
+  signal?: AbortSignal;
+  sequence: number;
+  promise: Promise<void>;
+}
+
+function agentResourceContext(state: RuntimeStoreState): string {
+  return JSON.stringify([
+    state.discovery.identity, state.currentUser, state.currentUserLoaded,
+    state.bootstrap.connection.authRequired, state.discovery.freshness === "unauthorized",
+  ]);
+}
+
+function skillCatalogScopeKey(state: RuntimeStoreState, agentId?: string): string {
+  return JSON.stringify([
+    clientGeneration, agentResourceContext(state),
+    agentId ? state.bootstrap.agents.find((agent) => agent.id === agentId)?.incarnation : null,
+  ]);
+}
+
+function skillCatalogContextKey(scopeKey: string | undefined): string | undefined {
+  if (!scopeKey) return undefined;
+  try {
+    const parsed = JSON.parse(scopeKey);
+    return Array.isArray(parsed) && parsed.length >= 2
+      ? JSON.stringify(parsed.slice(0, 2))
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function refreshSkillCatalogResource(
+  set: StoreSet,
+  get: () => RuntimeStoreState,
+  agentId?: string,
+  options: { force?: boolean } = {},
+): Promise<void> {
+  const key = agentId ?? "";
+  const scopeKey = skillCatalogScopeKey(get(), agentId);
+  const cached = agentId ? get().agentSkillCatalogByAgentId[agentId] : get().skillCatalog;
+  if (agentId && cached?.scopeKey !== scopeKey) clearAgentSkillCatalogRetry(agentId);
+  const existing = skillCatalogInFlight.get(key);
+  if (existing && isCurrentClientRequest(existing) && existing.scopeKey === scopeKey) return existing.promise;
+  if (options.force === false && cached?.scopeKey === scopeKey && !cached.stale
+    && cached.lastSuccessAt !== undefined && Date.now() - cached.lastSuccessAt < SKILL_CATALOG_TTL_MS) {
+    return Promise.resolve();
+  }
+  const request = { ...captureClientRequest(), scopeKey, promise: Promise.resolve() };
+  const current = () => skillCatalogInFlight.get(key) === request && isCurrentClientRequest(request)
+    && skillCatalogScopeKey(get(), agentId) === scopeKey;
+  const canRetainCachedData = cached?.scopeKey === scopeKey
+    || skillCatalogContextKey(cached?.scopeKey) === skillCatalogContextKey(scopeKey);
+  const patch = (state: RuntimeStoreState, catalog: SkillCatalogState, loading: boolean): Partial<RuntimeStoreState> =>
+    agentId ? {
+      agentSkillCatalogByAgentId: { ...state.agentSkillCatalogByAgentId, [agentId]: catalog },
+      agentSkillCatalogLoadingByAgentId: { ...state.agentSkillCatalogLoadingByAgentId, [agentId]: loading },
+      agentSkillCatalogErrorByAgentId: { ...state.agentSkillCatalogErrorByAgentId, [agentId]: catalog.error },
+    } : { skillCatalog: catalog, skillCatalogLoading: loading, skillCatalogError: catalog.error };
+  skillCatalogInFlight.set(key, request);
+  set((state) => patch(state, {
+    ...(canRetainCachedData ? cached : emptySkillCatalog),
+    scopeKey,
+    incarnation: agentId ? state.bootstrap.agents.find((agent) => agent.id === agentId)?.incarnation : undefined,
+    error: undefined,
+    stale: canRetainCachedData ? true : undefined,
+  }, true));
+  request.promise = Promise.resolve().then(async () => {
+    try {
+      if (!current()) return;
+      const catalog = await request.client.getSkillCatalog(agentId);
+      if (!current()) return;
+      if (catalog.error) throw new Error(catalog.error);
+      set((state) => patch(state, {
+        ...catalog, scopeKey, stale: false, lastSuccessAt: Date.now(),
+        incarnation: agentId ? state.bootstrap.agents.find((agent) => agent.id === agentId)?.incarnation : undefined,
+      }, false));
+      if (agentId) clearAgentSkillCatalogRetry(agentId);
+    } catch (error) {
+      if (!current()) return;
+      const message = error instanceof Error ? error.message : String(error);
+      set((state) => patch(state, {
+        ...(agentId ? state.agentSkillCatalogByAgentId[agentId] : state.skillCatalog),
+        source: "http", scopeKey, stale: true, error: message,
+      }, false));
+      if (agentId) scheduleAgentSkillCatalogRetry(get, agentId, scopeKey);
+    } finally {
+      if (skillCatalogInFlight.get(key) === request) {
+        const scopeCurrent = current();
+        skillCatalogInFlight.delete(key);
+        if (!scopeCurrent) {
+          set((state) => agentId
+            ? { agentSkillCatalogLoadingByAgentId: { ...state.agentSkillCatalogLoadingByAgentId, [agentId]: false } }
+            : { skillCatalogLoading: false });
+        }
+      }
+    }
+  });
+  return request.promise;
+}
+
+async function refreshAffectedSkillCatalogs(
+  set: StoreSet,
+  get: () => RuntimeStoreState,
+  agentId?: string,
+): Promise<void> {
+  const affectedAgentIds = agentId ? [agentId] : Object.keys(get().agentSkillCatalogByAgentId);
+  skillCatalogInFlight.delete("");
+  for (const id of affectedAgentIds) {
+    skillCatalogInFlight.delete(id);
+    clearAgentSkillCatalogRetry(id);
+  }
+  set((state) => ({
+    skillCatalog: { ...state.skillCatalog, stale: true },
+    skillCatalogLoading: false,
+    agentSkillCatalogLoadingByAgentId: {
+      ...state.agentSkillCatalogLoadingByAgentId,
+      ...Object.fromEntries(affectedAgentIds.map((id) => [id, false])),
+    },
+    agentSkillCatalogByAgentId: {
+      ...state.agentSkillCatalogByAgentId,
+      ...Object.fromEntries(affectedAgentIds.map((id) => [
+        id, { ...(state.agentSkillCatalogByAgentId[id] ?? emptySkillCatalog), stale: true },
+      ])),
+    },
+  }));
+  const visibleAgentId = agentId ?? get().selectedAgentId;
+  await Promise.all([
+    get().refreshSkillCatalog(),
+    visibleAgentId ? get().refreshAgentSkillCatalog(visibleAgentId) : Promise.resolve(),
+  ]);
+}
+
+/**
+ * A resource read completed after its scope was replaced (client generation,
+ * authorization context, or agent incarnation changed mid-flight). The result
+ * must not settle the resource as fresh: callers such as the refresh
+ * scheduler retry instead of coasting on data that was never merged.
+ */
+export class AgentResourceSupersededError extends Error {
+  constructor(agentId: string, resource: string) {
+    super(`Agent ${agentId} ${resource} read superseded by a newer scope.`);
+    this.name = "AgentResourceSupersededError";
+  }
+}
+
+function refreshAgentResource(
+  set: StoreSet,
+  get: () => RuntimeStoreState,
+  agentId: string,
+  resource: AgentResource,
+  options: AgentResourceRefreshOptions & { startNew?: boolean },
+): Promise<void> {
+  const inFlight = resource === "state" ? agentStateRefreshInFlight : workItemRefreshInFlight;
+  const clientRequest = captureClientRequest();
+  const contextKey = agentResourceContext(get());
+  const incarnation = options.incarnation ?? get().bootstrap.agents.find((agent) => agent.id === agentId)?.incarnation;
+  const existing = inFlight.get(agentId);
+  const result = (promise: Promise<void>) => options.throwOnError ? promise : promise.catch(() => undefined);
+  if (!options.startNew && existing && isCurrentClientRequest(existing) && existing.contextKey === contextKey
+    && existing.incarnation === incarnation && !existing.signal?.aborted) return result(existing.promise);
+  const request: AgentResourceRequest = {
+    ...clientRequest, contextKey, incarnation, signal: options.signal,
+    sequence: nextAgentResourceReadId(), promise: Promise.resolve(),
+  };
+  const current = () => {
+    const agent = get().bootstrap.agents.find((entry) => entry.id === agentId);
+    return inFlight.get(agentId) === request && isCurrentClientRequest(request) && !request.signal?.aborted
+      && agentResourceContext(get()) === contextKey
+      && (agent?.incarnation === undefined || incarnation === undefined || agent.incarnation === incarnation);
+  };
+  inFlight.set(agentId, request);
+  set((state) => {
+    const session = state.sessionsByAgentId[agentId];
+    const scopeKey = JSON.stringify([request.generation, contextKey, incarnation]);
+    const replaced = (session?.resourceScopeKey !== undefined && session.resourceScopeKey !== scopeKey)
+      || (incarnation !== undefined && session?.detail?.agent.incarnation !== undefined
+        && session.detail.agent.incarnation !== incarnation);
+    const scopedState = { ...state, sessionsByAgentId: {
+      ...state.sessionsByAgentId,
+      [agentId]: { ...(replaced ? emptyAgentSession() : session ?? emptyAgentSession()), resourceScopeKey: scopeKey },
+    } };
+    return patchAgentResourceStatus(scopedState, agentId, resource, { loading: true, error: undefined });
+  });
+  request.promise = Promise.resolve().then(async () => {
+    try {
+      if (!current()) throw new AgentResourceSupersededError(agentId, resource);
+      const data = resource === "state"
+        ? await request.client.getAgentState(agentId, request.signal)
+        : await request.client.getAgentWorkItems(agentId, { limit: 50, status: "active", signal: request.signal, incarnation });
+      if (!current()) throw new AgentResourceSupersededError(agentId, resource);
+      if (resource === "state" && incarnation !== undefined && (data as AgentSummary).incarnation !== incarnation) {
+        throw new RuntimeHttpError("GET", `/agents/${agentId}/state`, 409,
+          "Agent identity changed.", "agent_incarnation_mismatch");
+      }
+      set((state) => {
+        const merged = resource === "state"
+          ? mergeAgentStateIntoState(state, agentId, data as AgentSummary)
+          : mergeAgentWorkItemsIntoState(state, agentId, data as WorkItemSummary[]);
+        return {
+          ...merged,
+          ...patchAgentResourceStatus({ ...state, ...merged }, agentId, resource, {
+            loading: false, stale: false, error: undefined,
+            lastSuccessAt: Date.now(), dataRequestId: request.sequence,
+          }),
+        };
+      });
+    } catch (error) {
+      if (error instanceof AgentResourceSupersededError) throw error;
+      if (!current()) throw new AgentResourceSupersededError(agentId, resource);
+      set((state) => patchAgentResourceStatus(state, agentId, resource, {
+        loading: false, stale: true, error: error instanceof Error ? error.message : String(error),
+      }));
+      throw error;
+    } finally {
+      if (inFlight.get(agentId) === request) inFlight.delete(agentId);
+    }
+  });
+  return result(request.promise);
+}
+
+function patchAgentResourceStatus(
+  state: RuntimeStoreState,
+  agentId: string,
+  resource: AgentResource,
+  patch: Partial<NonNullable<AgentSessionState["resourceRefresh"]>[AgentResource]>,
+): Partial<RuntimeStoreState> {
+  const session = state.sessionsByAgentId[agentId] ?? emptyAgentSession();
+  return { sessionsByAgentId: {
+    ...state.sessionsByAgentId,
+    [agentId]: { ...session, resourceRefresh: {
+      ...session.resourceRefresh,
+      [resource]: { loading: false, stale: false, ...session.resourceRefresh?.[resource], ...patch },
+    } },
+  } };
+}
+
+type ObjectDetailKind = "workItem" | "task" | "toolExecution";
+type ObjectDetailState = WorkItemDetailState & TaskDetailState & ToolExecutionDetailState;
+
+/** All entry points share one scoped read, including forced reads during loading. */
+async function mutateAgentTimer(
+  set: StoreSet,
+  get: () => RuntimeStoreState,
+  agentId: string,
+  incarnation: number | undefined,
+  mutate: (client: RuntimeClient) => Promise<unknown>,
+): Promise<void> {
+  const request = captureClientRequest();
+  const contextKey = agentResourceContext(get());
+  const identityMatches = () => incarnation === undefined
+    || get().bootstrap.agents.find((agent) => agent.id === agentId)?.incarnation === incarnation;
+  if (!identityMatches()) throw new AgentResourceSupersededError(agentId, "timers");
+  try {
+    await mutate(request.client);
+  } finally {
+    // A conflict or timeout can leave the displayed state outdated too.
+    if (isCurrentClientRequest(request) && agentResourceContext(get()) === contextKey && identityMatches()) {
+      await refreshAgentResource(set, get, agentId, "state", { incarnation, startNew: true });
+    }
+  }
+}
+
+function refreshAgentObjectDetail(
+  set: StoreSet,
+  get: () => RuntimeStoreState,
+  agentId: string,
+  objectId: string,
+  kind: ObjectDetailKind,
+  options: AgentObjectDetailRefreshOptions = {},
+  conversationRevision?: number,
+): Promise<void> {
+  const clientRequest = captureClientRequest();
+  const contextKey = agentResourceContext(get());
+  const incarnation = options.incarnation ?? get().bootstrap.agents.find((agent) => agent.id === agentId)?.incarnation;
+  const scopeKey = JSON.stringify([clientRequest.generation, contextKey, incarnation]);
+  const key = JSON.stringify([agentId, kind, objectId]);
+  const result = (promise: Promise<void>) => options.throwOnError ? promise : promise.catch(() => undefined);
+  const existing = objectDetailInFlight.get(key);
+  if (existing && isCurrentClientRequest(existing) && existing.contextKey === contextKey
+    && existing.incarnation === incarnation && !existing.signal?.aborted) return result(existing.promise);
+  // Stamp the shared scope before parallel core reads can reset this detail.
+  set((state) => {
+    const previous = state.sessionsByAgentId[agentId];
+    if (previous?.resourceScopeKey === scopeKey) return {};
+    const replaced = previous?.resourceScopeKey !== undefined
+      || (incarnation !== undefined && previous?.detail?.agent.incarnation !== undefined
+        && previous.detail.agent.incarnation !== incarnation);
+    return { sessionsByAgentId: {
+      ...state.sessionsByAgentId,
+      [agentId]: { ...(replaced ? emptyAgentSession() : previous ?? emptyAgentSession()), resourceScopeKey: scopeKey },
+    } };
+  });
+  const session = get().sessionsByAgentId[agentId];
+  const cached: ObjectDetailState | undefined = kind === "workItem" ? session?.workItemDetailsById[objectId]
+    : kind === "task" ? session?.taskDetailsById[objectId] : session?.toolExecutionDetailsById[objectId];
+  const sameScope = cached?.scopeKey === scopeKey;
+  const hasData = sameScope && Boolean(cached?.workItem || cached?.output || cached?.status || cached?.toolExecution);
+  const ttl = kind === "workItem" ? 30_000 : 5_000;
+  if (!options.force && hasData && !cached?.stale && Date.now() - (cached?.lastSuccessAt ?? 0) < ttl
+    && (conversationRevision === undefined || (cached?.conversationRevision ?? -1) >= conversationRevision)) return Promise.resolve();
+  const request: AgentResourceRequest = {
+    ...clientRequest, contextKey, incarnation, signal: options.signal,
+    sequence: nextAgentResourceReadId(), promise: Promise.resolve(),
+  };
+  const current = () => objectDetailInFlight.get(key) === request && isCurrentClientRequest(request)
+    && !request.signal?.aborted && agentResourceContext(get()) === contextKey
+    && (incarnation === undefined || get().bootstrap.agents.find((agent) => agent.id === agentId)?.incarnation === incarnation);
+  const patch = (value: ObjectDetailState) => {
+    const scoped = { ...value, scopeKey };
+    if (kind === "workItem") setWorkItemDetailState(set, agentId, objectId, scoped);
+    else if (kind === "task") setTaskDetailState(set, agentId, objectId, scoped);
+    else setToolExecutionDetailState(set, agentId, objectId, scoped);
+  };
+  objectDetailInFlight.set(key, request);
+  patch({
+    ...(!sameScope ? { workItem: undefined, output: undefined, status: undefined, toolExecution: undefined, lastSuccessAt: undefined } : {}),
+    loading: !hasData, refreshing: hasData, stale: sameScope && (cached?.stale ?? false), error: undefined,
+  });
+  request.promise = Promise.resolve().then(async () => {
+    try {
+      if (!current()) throw new AgentResourceSupersededError(agentId, `detail:${kind}:${objectId}`);
+      const readOptions = { incarnation, signal: request.signal };
+      let data: ObjectDetailState;
+      let failure: unknown;
+      if (kind === "workItem") {
+        data = { workItem: await request.client.getAgentWorkItem(agentId, objectId, readOptions) };
+      } else if (kind === "toolExecution") {
+        data = {
+          toolExecution: await request.client.getToolExecution(agentId, objectId, readOptions),
+          ...(conversationRevision !== undefined ? { conversationRevision } : {}),
+        };
+      } else {
+        const [status, output] = await Promise.allSettled([
+          request.client.getTaskStatus(agentId, objectId, readOptions),
+          request.client.getTaskOutput(agentId, objectId, readOptions),
+        ]);
+        data = {
+          ...(status.status === "fulfilled" ? { status: status.value } : {}),
+          ...(output.status === "fulfilled" ? { output: output.value } : {}),
+        };
+        failure = status.status === "rejected" ? status.reason : output.status === "rejected" ? output.reason : undefined;
+      }
+      if (!current()) throw new AgentResourceSupersededError(agentId, `detail:${kind}:${objectId}`);
+      // Partial Task success is useful data, not proof that its output is fresh.
+      patch({ ...data, dataRequestId: request.sequence });
+      if (failure !== undefined) throw failure;
+      patch({ loading: false, refreshing: false, stale: false, error: undefined, lastSuccessAt: Date.now() });
+    } catch (error) {
+      if (!current()) throw new AgentResourceSupersededError(agentId, `detail:${kind}:${objectId}`);
+      patch({
+        loading: false, refreshing: false, stale: true, error: error instanceof Error ? error.message : String(error),
+        // A mounted conversation row retries only when a newer revision arrives.
+        ...(kind === "toolExecution" && conversationRevision !== undefined ? { conversationRevision } : {}),
+      });
+      throw error;
+    } finally {
+      if (objectDetailInFlight.get(key) === request) objectDetailInFlight.delete(key);
+    }
+  });
+  return result(request.promise);
+}
+
+interface AgentCreationRequest extends ClientRequest {
+  creationContext: number;
+}
+
+function captureAgentCreationRequest(get: () => RuntimeStoreState): AgentCreationRequest {
+  return { ...captureClientRequest(), creationContext: get().agentCreationContext };
+}
+
+function isCurrentAgentCreationRequest(get: () => RuntimeStoreState, request: AgentCreationRequest): boolean {
+  return isCurrentClientRequest(request) && get().agentCreationContext === request.creationContext
+    && !presentationAuthRejected(get());
+}
+
 function captureClientRequest(): ClientRequest {
   return { client: runtimeClient, generation: clientGeneration };
 }
 
 function isCurrentClientRequest(request: ClientRequest): boolean {
   return request.client === runtimeClient && isCurrentClientGeneration(request.generation);
+}
+
+async function loadAgentAvatar(...args: Parameters<ClientRequest["client"]["getAgentAvatar"]>) {
+  const request = captureClientRequest();
+  try {
+    return await request.client.getAgentAvatar(...args);
+  } catch (error) {
+    if (isCurrentClientRequest(request) && isAuthRejectionError(error)) {
+      useRuntimeStore.setState((state) => ({
+        bootstrap: {
+          ...state.bootstrap, connection: { ...state.bootstrap.connection, authRequired: true },
+        },
+      }));
+    }
+    throw error;
+  }
 }
 
 async function observeRuntimeConfigReload(
@@ -657,8 +1175,9 @@ async function observeRuntimeConfigReload(
 
 function cancelClientGenerationWork(): void {
   bootstrapRefreshInFlight = undefined;
+  skillCatalogInFlight.clear();
   if (bootstrapRefreshTimer != null) {
-    window.clearTimeout(bootstrapRefreshTimer);
+    globalThis.clearTimeout(bootstrapRefreshTimer);
     bootstrapRefreshTimer = undefined;
   }
   agentStateRefreshInFlight.clear();
@@ -667,34 +1186,28 @@ function cancelClientGenerationWork(): void {
   for (const timer of agentDetailRetryTimers.values()) window.clearTimeout(timer);
   agentDetailRetryTimers.clear();
   agentDetailRetryAttempts.clear();
+  for (const timer of agentSkillCatalogRetryTimers.values()) window.clearTimeout(timer);
+  agentSkillCatalogRetryTimers.clear();
+  agentSkillCatalogRetryAttempts.clear();
+  // Use the ambient timer handles the read-marker path scheduled with; the
+  // store also runs in environments without a `window` (tests, node tooling).
+  for (const timer of readMarkerRetryTimers.values()) clearTimeout(timer);
+  readMarkerRetryTimers.clear();
+  readMarkerRetryAttempts.clear();
+  for (const timer of readMarkerAdvanceTimers.values()) clearTimeout(timer);
+  readMarkerAdvanceTimers.clear();
+  readMarkerAdvanceScheduledSeq.clear();
+  pendingReadMarkerAgentIds.clear();
+  pendingReadMarkerCursorByAgentId.clear();
+  readMarkerScopeKeyByAgentId.clear();
+  readMarkerAdvanceQueued.clear();
+  readMarkerAdvanceInFlight.clear();
   globalSyncCoordinator.cancelClientGenerationWork();
   inspectorDetailInFlight.clear();
   workItemRefreshInFlight.clear();
-  workItemDetailInFlight.clear();
-  taskDetailInFlight.clear();
-  toolExecutionDetailInFlight.clear();
-  agentSessionRepository.cancelClientGenerationWork();
+  objectDetailInFlight.clear();
 }
 
-export function buildResumeRefreshes(
-  agentIds: readonly string[],
-  selectedAgentId: string,
-): Array<{ agentId: string; detail: boolean }> {
-  return agentIds
-    .filter((agentId) => agentId === selectedAgentId)
-    .map((agentId) => ({ agentId, detail: true }));
-}
-
-function closeEventStreamsForResume(set: StoreSet): void {
-  globalSyncCoordinator.closeForResume(set);
-  for (const agentId of Array.from(activeEventStreams.keys())) {
-    stopAgentEventStream(agentId, set);
-  }
-  for (const timer of reconnectTimers.values()) window.clearTimeout(timer);
-  reconnectTimers.clear();
-  for (const timer of staleTimers.values()) window.clearTimeout(timer);
-  staleTimers.clear();
-}
 
 export function resetSessionsForResume(
   sessionsByAgentId: Record<string, AgentSessionState>,
@@ -705,10 +1218,6 @@ export function resetSessionsForResume(
       {
         ...session,
         loading: false,
-        semanticHistoryByDisplayLevel: resetSemanticHistoryLoading(
-          session.semanticHistoryByDisplayLevel,
-        ),
-        targetEventLoading: false,
         sendingPrompt: false,
         abortingRun: false,
         liveStatus: "stale" as const,
@@ -727,16 +1236,6 @@ export function resetSessionsForResume(
   );
 }
 
-function resetSemanticHistoryLoading(
-  histories: AgentSessionState["semanticHistoryByDisplayLevel"],
-): AgentSessionState["semanticHistoryByDisplayLevel"] {
-  return Object.fromEntries(
-    Object.entries(histories).map(([displayLevel, history]) => [
-      displayLevel,
-      history?.loading ? { ...history, loading: false } : history,
-    ]),
-  );
-}
 
 function resetDetailLoading<T extends { loading?: boolean }>(detailsById: Record<string, T>): Record<string, T> {
   return Object.fromEntries(
@@ -750,55 +1249,31 @@ function runtimeClientOptions(config: RuntimeConnectionConfig) {
     : { mode: "local" as const, token: config.token };
 }
 
+// The GUI always talks to the server that serves this page. Old remote
+// selections and their credentials must never be applied to the current site.
+function sameOriginConnection(config: RuntimeConnectionConfig | undefined): RuntimeConnectionConfig {
+  return config?.mode === "local"
+    ? { mode: "local", token: typeof config.token === "string" ? config.token.trim() || undefined : undefined }
+    : { mode: "local" };
+}
+
 export function readStoredRuntimeConnectionConfig(): RuntimeConnectionConfig {
   if (typeof window === "undefined") return { mode: "local" };
-  const activeConfig = coerceRuntimeConnectionConfig(readStoredJson(window.sessionStorage, ACTIVE_RUNTIME_CONNECTION_STORAGE_KEY));
-  if (activeConfig) return remoteConfigAllowed(activeConfig) ? withStoredRemoteProfileToken(activeConfig) : { mode: "local" };
-
-  const legacyConfig = coerceRuntimeConnectionConfig(readStoredJson(window.localStorage, LEGACY_RUNTIME_CONNECTION_STORAGE_KEY));
-  if (legacyConfig?.mode === "remote") {
-    if (!canUseRemoteRuntimeConnections()) return { mode: "local" };
-    writeStoredRuntimeConnectionConfig(legacyConfig);
-    removeStoredItem(window.localStorage, LEGACY_RUNTIME_CONNECTION_STORAGE_KEY);
-    return withStoredRemoteProfileToken(legacyConfig);
-  }
-
-  if (legacyConfig?.mode === "local") {
-    writeActiveRuntimeConnectionConfig(legacyConfig);
-    removeStoredItem(window.localStorage, LEGACY_RUNTIME_CONNECTION_STORAGE_KEY);
-  }
-
-  return { mode: "local" };
+  const active = readStoredJson(window.sessionStorage, ACTIVE_RUNTIME_CONNECTION_STORAGE_KEY) as RuntimeConnectionConfig | undefined;
+  const legacy = readStoredJson(window.localStorage, LEGACY_RUNTIME_CONNECTION_STORAGE_KEY) as RuntimeConnectionConfig | undefined;
+  const config = sameOriginConnection(active ?? legacy);
+  writeStoredRuntimeConnectionConfig(config);
+  return config;
 }
 
 export function writeStoredRuntimeConnectionConfig(config: RuntimeConnectionConfig): void {
+  if (typeof window === "undefined") return;
+  removeStoredItem(window.localStorage, LEGACY_RUNTIME_CONNECTION_STORAGE_KEY);
   try {
-    removeStoredItem(window.localStorage, LEGACY_RUNTIME_CONNECTION_STORAGE_KEY);
-    const allowedConfig = remoteConfigAllowed(config) ? config : { mode: "local" as const };
-    writeActiveRuntimeConnectionConfig(allowedConfig);
-    if (allowedConfig.mode === "remote") writeStoredRemoteProfile(allowedConfig);
+    window.sessionStorage.setItem(ACTIVE_RUNTIME_CONNECTION_STORAGE_KEY, JSON.stringify(sameOriginConnection(config)));
   } catch {
     // Ignore storage failures; the in-memory connection still applies.
   }
-}
-
-function coerceRuntimeConnectionConfig(value: unknown): RuntimeConnectionConfig | undefined {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
-  const parsed = value as Partial<RuntimeConnectionConfig>;
-  if (parsed.mode === "local") {
-    return {
-      mode: "local",
-      token: typeof parsed.token === "string" && parsed.token.trim() ? parsed.token.trim() : undefined,
-    };
-  }
-  if (parsed.mode !== "remote") return undefined;
-  const baseUrl = normalizeConnectionBaseUrl(parsed.baseUrl);
-  if (!baseUrl) return undefined;
-  return {
-    mode: "remote",
-    baseUrl,
-    token: typeof parsed.token === "string" && parsed.token.trim() ? parsed.token.trim() : undefined,
-  };
 }
 
 function readStoredJson(storage: Storage, key: string): unknown {
@@ -818,154 +1293,9 @@ function removeStoredItem(storage: Storage, key: string): void {
   }
 }
 
-function writeActiveRuntimeConnectionConfig(config: RuntimeConnectionConfig): void {
-  if (typeof window === "undefined") return;
-  const activeConfig = coerceRuntimeConnectionConfig(config) ?? { mode: "local" };
-  try {
-    window.sessionStorage.setItem(ACTIVE_RUNTIME_CONNECTION_STORAGE_KEY, JSON.stringify(activeConfig));
-  } catch {
-    // Ignore storage failures; the in-memory connection still applies.
-  }
-}
-
-function readStoredRemoteProfiles(): Record<string, RuntimeConnectionConfig> {
-  if (typeof window === "undefined") return {};
-  const parsed = readStoredJson(window.localStorage, RUNTIME_CONNECTION_PROFILES_STORAGE_KEY);
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
-  const profiles: Record<string, RuntimeConnectionConfig> = {};
-  for (const [key, value] of Object.entries(parsed)) {
-    const profile = coerceRuntimeConnectionConfig(value);
-    const profileBaseUrl = profile?.baseUrl;
-    if (profile?.mode === "remote" && profileBaseUrl && key === remoteProfileKey(profileBaseUrl)) {
-      profiles[key] = profile;
-    }
-  }
-  return profiles;
-}
-
-function writeStoredRemoteProfile(config: RuntimeConnectionConfig): void {
-  if (typeof window === "undefined" || config.mode !== "remote") return;
-  const profile = coerceRuntimeConnectionConfig(config);
-  if (profile?.mode !== "remote") return;
-  const profileBaseUrl = profile.baseUrl;
-  if (!profileBaseUrl) return;
-  const profiles = readStoredRemoteProfiles();
-  const key = remoteProfileKey(profileBaseUrl);
-  const existingProfile = profiles[key];
-  profiles[key] = {
-    ...profile,
-    token: profile.token ?? (existingProfile?.mode === "remote" ? existingProfile.token : undefined),
-  };
-  try {
-    window.localStorage.setItem(RUNTIME_CONNECTION_PROFILES_STORAGE_KEY, JSON.stringify(profiles));
-  } catch {
-    // Ignore storage failures; the in-memory connection still applies.
-  }
-}
-
-/**
- * Drop any stored static control token for the active connection and its
- * remote profile. OIDC runtimes authenticate through the session cookie; a
- * stale static token kept from an earlier local-mode deployment would still
- * be sent as a Bearer header and mask the fresh cookie, looping the login
- * flow between the callback and the login page.
- */
+/** Drop stale bearer credentials when browser session authentication takes over. */
 export function clearStoredRuntimeConnectionToken(): void {
-  if (typeof window === "undefined") return;
-  const activeConfig = coerceRuntimeConnectionConfig(
-    readStoredJson(window.sessionStorage, ACTIVE_RUNTIME_CONNECTION_STORAGE_KEY),
-  );
-  if (activeConfig?.token) {
-    writeActiveRuntimeConnectionConfig({ ...activeConfig, token: undefined });
-  }
-  if (activeConfig?.mode !== "remote" || !activeConfig.baseUrl) return;
-  const profiles = readStoredRemoteProfiles();
-  const key = remoteProfileKey(activeConfig.baseUrl);
-  const profile = profiles[key];
-  if (!profile?.token) return;
-  profiles[key] = { ...profile, token: undefined };
-  try {
-    window.localStorage.setItem(RUNTIME_CONNECTION_PROFILES_STORAGE_KEY, JSON.stringify(profiles));
-  } catch {
-    // Ignore storage failures; the in-memory connection still applies.
-  }
-}
-
-export function readStoredRemoteConnectionProfiles(): RuntimeConnectionProfile[] {
-  if (!canUseRemoteRuntimeConnections()) return [];
-  return Object.values(readStoredRemoteProfiles())
-    .filter((profile): profile is RuntimeConnectionConfig & { mode: "remote"; baseUrl: string } => profile.mode === "remote" && Boolean(profile.baseUrl))
-    .map((profile) => ({
-      baseUrl: profile.baseUrl,
-      hasToken: Boolean(profile.token),
-    }))
-    .sort((left, right) => left.baseUrl.localeCompare(right.baseUrl));
-}
-
-function normalizeConnectionBaseUrl(value: string | undefined): string {
-  return value?.trim().replace(/\/+$/, "") ?? "";
-}
-
-function remoteProfileKey(baseUrl: string): string {
-  return normalizeConnectionBaseUrl(baseUrl);
-}
-
-function withStoredRemoteProfileToken(config: RuntimeConnectionConfig): RuntimeConnectionConfig {
-  if (config.mode !== "remote" || config.token) return config;
-  const baseUrl = config.baseUrl;
-  if (!baseUrl) return config;
-  const profile = readStoredRemoteProfiles()[remoteProfileKey(baseUrl)];
-  if (profile?.mode !== "remote" || !profile.token) return config;
-  return { ...config, token: profile.token };
-}
-
-function remoteConfigAllowed(config: RuntimeConnectionConfig): boolean {
-  return config.mode !== "remote" || canUseRemoteRuntimeConnections();
-}
-
-export function canUseRemoteRuntimeConnections(): boolean {
-  if (typeof window === "undefined") return false;
-  return isLoopbackWebHostname(window.location?.hostname);
-}
-
-export function isLoopbackWebHostname(hostname: string | undefined): boolean {
-  if (!hostname) return false;
-  const normalized = hostname.trim().toLowerCase().replace(/^\[(.*)\]$/, "$1");
-  if (!normalized) return false;
-  if (normalized === "localhost" || normalized.endsWith(".localhost")) return true;
-  if (normalized === "::1") return true;
-  return /^127(?:\.\d{1,3}){3}$/.test(normalized);
-}
-
-function readStoredDisplayLevels(): Record<string, DisplayLevel> {
-  if (typeof window === "undefined") return {};
-  try {
-    const raw = window.localStorage.getItem(DISPLAY_LEVEL_STORAGE_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
-    return Object.fromEntries(
-      Object.entries(parsed).filter((entry): entry is [string, DisplayLevel] => {
-        const [agentId, level] = entry;
-        return typeof agentId === "string" && isDisplayLevel(level);
-      }),
-    );
-  } catch {
-    return {};
-  }
-}
-
-function writeStoredDisplayLevels(displayLevelsByAgentId: Record<string, DisplayLevel>): void {
-  if (typeof window === "undefined") return;
-  try {
-    window.localStorage.setItem(DISPLAY_LEVEL_STORAGE_KEY, JSON.stringify(displayLevelsByAgentId));
-  } catch {
-    // Ignore storage failures; the in-memory selection still applies.
-  }
-}
-
-function isDisplayLevel(value: unknown): value is DisplayLevel {
-  return value === "info" || value === "verbose" || value === "debug";
+  writeStoredRuntimeConnectionConfig({ mode: "local" });
 }
 
 const emptyBootstrap: RuntimeBootstrap = {
@@ -973,7 +1303,7 @@ const emptyBootstrap: RuntimeBootstrap = {
   connection: {
     mode: "local",
     source: "fixture",
-    summary: "Connecting to local runtime…",
+    summary: "Connecting to this Holon server…",
   },
   metrics: [],
   agents: [],
@@ -987,7 +1317,7 @@ function pendingBootstrap(config: RuntimeConnectionConfig): RuntimeBootstrap {
       source: "fixture",
       baseUrl: config.mode === "remote" ? config.baseUrl : undefined,
       hasToken: Boolean(config.token?.trim()),
-      summary: config.mode === "remote" ? "Connecting to remote runtime…" : "Connecting to local runtime…",
+      summary: config.mode === "remote" ? "Connecting to remote runtime…" : "Connecting to this Holon server…",
     },
   };
 }
@@ -1081,6 +1411,90 @@ function filterDismissedDiagnostics(
   };
 }
 
+function activeChildrenByRootMap(agents: readonly AgentSummary[]): Map<string, Set<string>> {
+  const byRoot = new Map<string, Set<string>>();
+  for (const agent of agents) {
+    if (agent.lifecycleAttachment !== "supervision_attached") continue;
+    const rootId = agent.rootSupervisorAgentId ?? agent.directSupervisorAgentId;
+    if (!rootId) continue;
+    let set = byRoot.get(rootId);
+    if (!set) {
+      set = new Set<string>();
+      byRoot.set(rootId, set);
+    }
+    set.add(agent.id);
+  }
+  return byRoot;
+}
+
+function sameStringSet(left: Set<string> | undefined, right: Set<string> | undefined): boolean {
+  const leftSize = left?.size ?? 0;
+  const rightSize = right?.size ?? 0;
+  if (leftSize !== rightSize) return false;
+  if (!left || !right) return true;
+  for (const value of left) {
+    if (!right.has(value)) return false;
+  }
+  return true;
+}
+
+/**
+ * Reconcile cached idle subagent lists against a newly applied authoritative
+ * roster snapshot so active <-> idle transitions never leave a root displaying
+ * a stale subagent list, even if the root was collapsed when the transition happened.
+ */
+export function reconcileFoldedSubagentsOnRosterSnapshot(
+  current: Record<string, FoldedSubagentsState>,
+  previousAgents: readonly AgentSummary[],
+  nextAgents: readonly AgentSummary[],
+  identityReset: boolean,
+): Record<string, FoldedSubagentsState> {
+  if (identityReset) return {};
+  const entries = Object.entries(current);
+  if (entries.length === 0) return current;
+
+  const prevById = new Map(previousAgents.map((agent) => [agent.id, agent]));
+  const nextById = new Map(nextAgents.map((agent) => [agent.id, agent]));
+  const prevActiveByRoot = activeChildrenByRootMap(previousAgents);
+  const nextActiveByRoot = activeChildrenByRootMap(nextAgents);
+
+  let changed = false;
+  const next: Record<string, FoldedSubagentsState> = {};
+
+  for (const [rootId, entry] of entries) {
+    const nextRoot = nextById.get(rootId);
+    const prevRoot = prevById.get(rootId);
+    if (!nextRoot || (prevRoot && prevRoot.incarnation !== nextRoot.incarnation)) {
+      changed = true;
+      continue;
+    }
+    const nextFoldedCount = nextRoot.foldedSubagentCount ?? 0;
+    if (nextFoldedCount === 0 && !entry.loading) {
+      changed = true;
+      continue;
+    }
+    const prevFoldedCount = prevRoot?.foldedSubagentCount;
+    const foldedCountChanged =
+      prevFoldedCount !== undefined && prevFoldedCount !== nextFoldedCount;
+    const activeChildrenChanged = !sameStringSet(
+      prevActiveByRoot.get(rootId),
+      nextActiveByRoot.get(rootId),
+    );
+    if (foldedCountChanged || activeChildrenChanged) {
+      changed = true;
+      next[rootId] = {
+        ...entry,
+        stale: true,
+        revision: (entry.revision ?? 0) + 1,
+      };
+    } else {
+      next[rootId] = entry;
+    }
+  }
+
+  return changed ? next : current;
+}
+
 /**
  * Atomically apply one authoritative roster snapshot (W4 discovery):
  * validate identity against the last applied roster, replace the roster,
@@ -1091,8 +1505,9 @@ function filterDismissedDiagnostics(
 async function applyRosterSnapshotToStore(
   set: StoreSet,
   snapshot: AgentRosterSnapshotDto,
-  context: { previousIdentity?: RosterDiscoveryIdentity },
+  context: { previousIdentity?: RosterDiscoveryIdentity; request: ClientRequest },
 ): Promise<string[]> {
+  if (!isCurrentClientRequest(context.request)) return [];
   const identity: RosterDiscoveryIdentity = {
     runtimeId: snapshot.runtime_id,
     visibilityScopeId: snapshot.visibility_scope_id,
@@ -1108,7 +1523,11 @@ async function applyRosterSnapshotToStore(
     const cachedAgentsById = cachedAgentsByIdFromState(state);
     const rosterAgents = projectRosterAgents(snapshot).map((agent) => {
       const cached = cachedAgentsById[agent.id];
-      return cached ? mergeBootstrapAgentState(agent, cached) : agent;
+      if (!cached || identityReset || cached.incarnation !== agent.incarnation) return agent;
+      return preserveResourceOwnedAgent(
+        mergeBootstrapAgentState(agent, cached), cached,
+        state.sessionsByAgentId[agent.id]?.resourceRefresh,
+      );
     });
     const rosterIds = new Set(rosterAgents.map((agent) => agent.id));
     const previousIds = state.bootstrap.agents.map((agent) => agent.id);
@@ -1127,16 +1546,17 @@ async function applyRosterSnapshotToStore(
     if (rosterActivityByAgentId !== state.rosterActivityByAgentId) {
       writeStoredRosterActivity(currentRemoteKey(runtimeConnectionConfig), rosterActivityByAgentId);
     }
-    const ledgerUnreadByAgentId = dropIds.size
+    const briefReadStateByAgentId = dropIds.size
       ? Object.fromEntries(
-          Object.entries(state.ledgerUnreadByAgentId).filter(([id]) => !dropIds.has(id)),
+          Object.entries(state.briefReadStateByAgentId).filter(([id]) => !dropIds.has(id)),
         )
-      : state.ledgerUnreadByAgentId;
-    const timelineEventsByAgentId = dropIds.size
-      ? Object.fromEntries(
-          Object.entries(state.timelineEventsByAgentId).filter(([id]) => !dropIds.has(id)),
-        )
-      : state.timelineEventsByAgentId;
+      : state.briefReadStateByAgentId;
+    const foldedSubagentsByRootId = reconcileFoldedSubagentsOnRosterSnapshot(
+      state.foldedSubagentsByRootId,
+      state.bootstrap.agents,
+      rosterAgents,
+      identityReset,
+    );
     const attentionCount = countAgentsNeedingAttention(rosterAgents);
     return {
       bootstrap: sortBootstrapAgents(
@@ -1153,55 +1573,36 @@ async function applyRosterSnapshotToStore(
         mode: "authoritative",
         identity,
       },
+      agentRosterSource: "http",
+      ...(identityReset ? {
+        agentCreations: {},
+        agentCreationContext: state.agentCreationContext + 1,
+      } : {}),
+      foldedSubagentsByRootId,
       sessionsByAgentId,
       rosterActivityByAgentId,
-      ledgerUnreadByAgentId,
-      timelineEventsByAgentId,
+      briefReadStateByAgentId,
+      agentSkillCatalogByAgentId: Object.fromEntries(
+        Object.entries(state.agentSkillCatalogByAgentId).filter(([id, catalog]) =>
+          !identityReset && rosterAgents.some((agent) => agent.id === id && agent.incarnation === catalog.incarnation)),
+      ),
     };
   });
-  if (identityReset) {
-    // Old-identity ledger scopes must never join the new scope's data.
-    try {
-      await agentSessionRepository.clearLedgerScopesNotMatching(identity);
-    } catch (error) {
-      console.warn("Failed to clear old ledger scopes.", error);
-    }
-  }
-  for (const agentId of omittedAgentIds) {
-    stopAgentEventStream(agentId, set);
-    void agentSessionRepository
-      .purgeAgentLedger(agentId)
-      .catch((error) => console.warn("Failed to purge omitted agent ledger.", error));
-  }
+  void refreshBriefReadStatesInView(true);
   return omittedAgentIds;
 }
 
 const globalSyncCoordinator = new GlobalSyncCoordinator<RuntimeStoreState>({
-  applyStreamEvents,
   captureClientRequest,
   isCurrentClientRequest,
-  setAgentLiveStatus,
-  setStreamState,
   fetchRosterSnapshot: async (request) => {
     return request.client.getAgentRosterSnapshot();
   },
   applyRosterSnapshot: (set, snapshot, context) =>
-    applyRosterSnapshotToStore(set, snapshot, {
-      previousIdentity: context.previousIdentity,
-    }),
-  registerAgentRecovery: (agentId, hint) => {
-    void agentSessionRepository
-      .syncAgentRecovery(agentId, hint)
-      .catch((error) => console.warn(`Agent ledger recovery failed for ${agentId}.`, error));
-  },
+    applyRosterSnapshotToStore(set, snapshot, context),
 });
 
-let agentSessionRepository!: AgentSessionRepository<RuntimeStoreState>;
-
-/** Read-only observer-sync status used by the e2e diagnostics bridge. */
-export function ledgerStatusForDiagnostics(agentId: string) {
-  return agentSessionRepository.sessionLedgerStatus(agentId);
-}
+let agentSessionRepository!: AgentSessionRepository;
 
 export interface ObserverSyncAgentDiagnostics {
   agentId: string;
@@ -1243,122 +1644,239 @@ export function observerSyncDiagnostics(): ObserverSyncDiagnostics {
       eventLogEpoch: state.discovery.identity?.eventLogEpoch,
     },
     agents: state.bootstrap.agents.map((agent) => {
-      const status = agentSessionRepository.sessionLedgerStatus(agent.id);
       return {
         agentId: agent.id,
-        durability: status?.durability ?? "unavailable",
-        state: status?.state ?? "unavailable",
-        ingestedThroughSeq: status?.ingestedThroughSeq,
-        projectionReadyThroughSeq: status?.projectionReadyThroughSeq,
-        observedEventHeadSeq: status?.observedEventHeadSeq,
-        pendingHydrationJobs: status?.pendingHydrationJobs ?? 0,
-        failedHydrationJobs: status?.failedHydrationJobs ?? 0,
-        resetReason: agentSessionRepository.sessionLedgerResetReason(agent.id),
-        readCertainty: state.ledgerUnreadByAgentId[agent.id]?.mode ?? "unavailable",
+        durability: "unavailable",
+        state: "retired",
+        pendingHydrationJobs: 0,
+        failedHydrationJobs: 0,
+        readCertainty: state.briefReadStateByAgentId[agent.id] ? "exact" : "unavailable",
       };
     }),
   };
 }
 
-/**
- * Cross-tab read-state invalidation (W5). The IndexedDB record is the
- * source of truth; the BroadcastChannel only nudges sibling tabs of the
- * same browser profile to re-read it.
- */
+let briefReadStatesRefreshInFlight: Promise<void> | undefined;
+let briefReadStatesRefreshGeneration: number | undefined;
+// Quiet-window debounce for read-cursor advances (#3851): while the observed
+// head keeps moving, hold the candidate boundary and only take the write path
+// once the head has stayed quiet for the window. Collapses per-event advance
+// POSTs on active agents to at most one per window without changing gate,
+// visibility, or caught-up semantics.
+export const READ_MARKER_ADVANCE_QUIET_WINDOW_MS = 2_000;
+const readMarkerAdvanceTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const readMarkerAdvanceScheduledSeq = new Map<string, number>();
+const pendingReadMarkerAgentIds = new Set<string>();
+const pendingReadMarkerCursorByAgentId = new Map<string, number>();
+const readMarkerScopeKeyByAgentId = new Map<string, string>();
+const readMarkerAdvanceInFlight = new Set<string>();
+const readMarkerAdvanceQueued = new Set<string>();
+const readMarkerRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const readMarkerRetryAttempts = new Map<string, number>();
 let readStateBus: ReadStateBus | null = null;
 
-function publishReadStateInvalidation(agentId: string): void {
+function ensureReadStateBus(): ReadStateBus {
   if (!readStateBus) {
     readStateBus = new ReadStateBus((message) => {
       if (message.remoteKey !== currentRemoteKey(runtimeConnectionConfig)) return;
-      void refreshLedgerUnreadInView(message.agentId);
+      void refreshBriefReadStatesInView().then(() => refreshBriefReadStatesInView());
     });
   }
-  readStateBus.publish({
-    kind: "read_state_changed",
+  return readStateBus;
+}
+
+function publishReadStateRevalidation(agentId: string): void {
+  ensureReadStateBus().publish({
+    kind: "server_revalidation_required",
     remoteKey: currentRemoteKey(runtimeConnectionConfig),
     agentId,
   });
 }
 
-const unreadRefreshInFlight = new Set<string>();
-const unreadRefreshQueued = new Set<string>();
-const pendingReadMarkerAgentIds = new Set<string>();
-const readMarkerAdvanceInFlight = new Set<string>();
-const readMarkerAdvanceQueued = new Set<string>();
-
-/**
- * Recompute one agent's ledger-backed unread view from durable state.
- * Coalesces concurrent refreshes so status bursts produce one read per
- * agent, with one queued re-run when state changed mid-flight.
- */
-async function refreshLedgerUnreadInView(agentId: string): Promise<void> {
-  if (unreadRefreshInFlight.has(agentId)) {
-    unreadRefreshQueued.add(agentId);
-    return;
-  }
-  unreadRefreshInFlight.add(agentId);
-  try {
-    const snapshot = await agentSessionRepository
-      .unreadSnapshot(agentId)
-      .catch(() => null);
-    const state = useRuntimeStore.getState();
-    const existing = state.ledgerUnreadByAgentId[agentId];
-    if (!snapshot) {
-      if (existing) {
-        useRuntimeStore.setState((current) => {
-          const next = { ...current.ledgerUnreadByAgentId };
-          delete next[agentId];
-          return { ledgerUnreadByAgentId: next };
-        });
-      }
-      return;
-    }
-    const status = agentSessionRepository.sessionLedgerStatus(agentId);
-    const session = state.sessionsByAgentId[agentId];
-    const stale =
-      status?.state === "sync_error" ||
-      session?.syncStatus === "stale" ||
-      session?.syncStatus === "error";
-    const view: LedgerUnreadView = {
-      mode: stale
-        ? "stale_sync_error"
-        : snapshot.certainty === "truncated"
-          ? "truncated"
-          : "exact",
-      count: snapshot.count,
-    };
-    if (existing?.mode === view.mode && existing.count === view.count) return;
-    useRuntimeStore.setState((current) => ({
-      ledgerUnreadByAgentId: { ...current.ledgerUnreadByAgentId, [agentId]: view },
-    }));
-  } finally {
-    unreadRefreshInFlight.delete(agentId);
-    if (unreadRefreshQueued.delete(agentId)) {
-      void refreshLedgerUnreadInView(agentId);
-    }
-  }
+function briefReadStateScopeKey(): string {
+  const identity = useRuntimeStore.getState().discovery.identity;
+  return JSON.stringify(identity && [
+    identity.runtimeId, identity.visibilityScopeId, identity.eventLogEpoch,
+  ]);
 }
 
-export function ledgerReadMarkerDecision(agentId: string) {
-  const state = useRuntimeStore.getState();
-  const readiness = agentSessionRepository.sessionLedgerReadiness(agentId);
-  return evaluateLedgerReadMarkerGate(
+export async function refreshBriefReadStatesInView(afterCurrent = false): Promise<void> {
+  // The initial local connection uses the module-level runtime config and
+  // does not pass through setRuntimeConnection. Ensure dashboard-only tabs
+  // subscribe before another tab publishes a read-state revalidation hint.
+  ensureReadStateBus();
+  const generation = clientGeneration;
+  if (briefReadStatesRefreshInFlight && briefReadStatesRefreshGeneration === generation) {
+    const inFlight = briefReadStatesRefreshInFlight;
+    return afterCurrent ? inFlight.then(() => refreshBriefReadStatesInView()) : inFlight;
+  }
+  const scopeKey = briefReadStateScopeKey();
+  const isCurrent = () =>
+    isCurrentClientGeneration(generation) && briefReadStateScopeKey() === scopeKey;
+  let request!: Promise<void>;
+  request = (async () => {
+    useRuntimeStore.setState({ briefReadStatesLoading: true, briefReadStatesError: undefined });
+    try {
+      const states = await runtimeClient.getBriefReadStates();
+      if (!isCurrent()) return;
+      const currentStates = useRuntimeStore.getState().briefReadStateByAgentId;
+      const nextStates = Object.fromEntries(states.map((state) => [state.agent_id, state]));
+      for (const incoming of states) {
+        const current = currentStates[incoming.agent_id];
+        const pendingCursor = pendingReadMarkerCursorByAgentId.get(incoming.agent_id);
+        if (
+          current &&
+          current.event_log_epoch === incoming.event_log_epoch &&
+          current.visibility_scope_id === incoming.visibility_scope_id &&
+          (incoming.read_through_event_seq < current.read_through_event_seq ||
+            (incoming.read_through_event_seq === current.read_through_event_seq &&
+              incoming.revision < current.revision &&
+              incoming.event_head_seq <= current.event_head_seq))
+        ) {
+          nextStates[incoming.agent_id] = current;
+          continue;
+        }
+        if (
+          current &&
+          pendingCursor != null &&
+          incoming.read_through_event_seq < pendingCursor &&
+          current.event_log_epoch === incoming.event_log_epoch &&
+          current.visibility_scope_id === incoming.visibility_scope_id
+        ) {
+          nextStates[incoming.agent_id] = {
+            ...incoming,
+            read_through_event_seq: pendingCursor,
+            unread_count: 0,
+            revision: Math.max(incoming.revision, current.revision),
+          };
+        }
+      }
+      useRuntimeStore.setState({
+        briefReadStateByAgentId: nextStates,
+        briefReadStatesLoading: false,
+        briefReadStatesError: undefined,
+      });
+    } catch (error) {
+      if (!isCurrent()) return;
+      useRuntimeStore.setState({
+        briefReadStatesLoading: false,
+        briefReadStatesError: error instanceof Error ? error.message : String(error),
+      });
+    } finally {
+      if (briefReadStatesRefreshInFlight === request) {
+        briefReadStatesRefreshInFlight = undefined;
+        briefReadStatesRefreshGeneration = undefined;
+      }
+    }
+  })();
+  briefReadStatesRefreshInFlight = request;
+  briefReadStatesRefreshGeneration = generation;
+  return request;
+}
+
+function evaluateReadMarkerGate(
+  agentId: string,
+  state: RuntimeStoreState,
+  scope: ReturnType<typeof conversationScopeSnapshot>,
+) {
+  const covered = state.rightPanelOpen && (
+    state.rightPanelMode === "expanded" ||
+    (typeof window !== "undefined" &&
+      panelLayout(window.innerWidth, true, false, state.navCollapsed, PANEL_DEFAULT).full)
+  );
+  const identity = state.discovery.identity;
+  const viewScope = scope.view?.scope;
+  const readState = state.briefReadStateByAgentId[agentId];
+  return evaluateConversationReadMarkerGate(
     {
       route: state.route,
       selectedAgentId: state.selectedAgentId,
-      documentVisible:
-        typeof document !== "undefined" && document.visibilityState === "visible",
-      session: state.sessionsByAgentId[agentId],
+      documentVisible: typeof document !== "undefined" && document.visibilityState === "visible",
+      conversationReady:
+        scope.status.kind === "ready" &&
+        !scope.navigationActive &&
+        !scope.browsing &&
+        scope.view?.scope != null &&
+        scope.view.reset_reason === null,
+      conversationVisible: !covered,
       discoveryFresh: state.discovery.freshness === "fresh",
-      readiness,
+      scopeCurrent: identity != null && viewScope != null && readState != null &&
+        viewScope.agent_id === agentId &&
+        viewScope.runtime_id === identity.runtimeId &&
+        viewScope.visibility_scope_id === identity.visibilityScopeId &&
+        viewScope.event_log_epoch === identity.eventLogEpoch &&
+        readState.event_log_epoch === viewScope.event_log_epoch &&
+        readState.visibility_scope_id === viewScope.visibility_scope_id,
+      throughSeq: scope.view?.through_seq ?? null,
+      observedHeadSeq: readState?.event_head_seq,
     },
     agentId,
   );
 }
 
-export async function retryPendingReadMarker(agentId: string): Promise<void> {
+function clearReadMarkerAdvanceDebounce(agentId: string): void {
+  const timer = readMarkerAdvanceTimers.get(agentId);
+  if (timer != null) {
+    clearTimeout(timer);
+    readMarkerAdvanceTimers.delete(agentId);
+  }
+  readMarkerAdvanceScheduledSeq.delete(agentId);
+}
+
+let readMarkerPageHideFlushBound = false;
+
+/**
+ * A reload or close inside the quiet window would destroy the debounce timer
+ * and lose the advance entirely, so flush gate-approved candidates during
+ * `pagehide` with a keepalive fetch the browser can still deliver after the
+ * page is gone (#3851). The candidates were already gated when recorded; the
+ * full gate is intentionally not re-evaluated here because the page is already
+ * tearing down (and may already report itself hidden).
+ */
+function flushPendingReadMarkerAdvancesOnPageHide(): void {
+  for (const agentId of [...pendingReadMarkerAgentIds]) {
+    const candidate = Math.max(
+      readMarkerAdvanceScheduledSeq.get(agentId) ?? 0,
+      pendingReadMarkerCursorByAgentId.get(agentId) ?? 0,
+    );
+    if (candidate <= 0) continue;
+    runtimeClient.markBriefReadKeepalive(agentId, candidate);
+  }
+}
+
+function ensureReadMarkerPageHideFlush(): void {
+  if (readMarkerPageHideFlushBound) return;
+  if (typeof window === "undefined" || typeof window.addEventListener !== "function") return;
+  readMarkerPageHideFlushBound = true;
+  window.addEventListener("pagehide", flushPendingReadMarkerAdvancesOnPageHide);
+}
+
+/**
+ * Postpone the advance POST until the observed head stays quiet for the
+ * debounce window. A strictly newer candidate boundary restarts the window
+ * (the head is still moving); an equal-or-older one keeps the deadline, so
+ * repeated refreshes at an unchanged boundary never re-arm the timer.
+ */
+function scheduleReadMarkerAdvance(agentId: string, candidateSeq: number): void {
+  const scheduledSeq = readMarkerAdvanceScheduledSeq.get(agentId);
+  if (scheduledSeq != null && candidateSeq <= scheduledSeq) return;
+  readMarkerAdvanceScheduledSeq.set(agentId, candidateSeq);
+  const existingTimer = readMarkerAdvanceTimers.get(agentId);
+  if (existingTimer != null) clearTimeout(existingTimer);
+  const timer = setTimeout(() => {
+    readMarkerAdvanceTimers.delete(agentId);
+    readMarkerAdvanceScheduledSeq.delete(agentId);
+    void retryPendingReadMarker(agentId, { flush: true });
+  }, READ_MARKER_ADVANCE_QUIET_WINDOW_MS);
+  readMarkerAdvanceTimers.set(agentId, timer);
+}
+
+export async function retryPendingReadMarker(
+  agentId: string,
+  options: { flush?: boolean } = {},
+): Promise<void> {
   if (!pendingReadMarkerAgentIds.has(agentId)) return;
+  ensureReadMarkerPageHideFlush();
   if (readMarkerAdvanceInFlight.has(agentId)) {
     readMarkerAdvanceQueued.add(agentId);
     return;
@@ -1368,53 +1886,86 @@ export async function retryPendingReadMarker(agentId: string): Promise<void> {
     trigger: "conversation.read",
   });
   const span = startRuntimeSpan(trace, "read_marker.advance");
-  const decision = ledgerReadMarkerDecision(agentId);
+  const generation = clientGeneration;
+  const state = useRuntimeStore.getState();
+  const candidateSeq = state.briefReadStateByAgentId[agentId]?.event_head_seq;
+  if (candidateSeq == null) {
+    span.end("skipped", { reason: "candidate_unavailable" });
+    return;
+  }
+  const scopeKey = readMarkerScopeKeyByAgentId.get(agentId) ?? resolveConversationScopeKey(
+    currentRemoteKey(runtimeConnectionConfig),
+    agentId,
+    state.currentUser,
+  );
+  const scope = conversationScopeSnapshot(scopeKey);
+  const decision = evaluateReadMarkerGate(agentId, state, scope);
   if (!decision.mayAdvance || decision.candidateSeq == null) {
     if (decision.reason === "not_selected") {
       pendingReadMarkerAgentIds.delete(agentId);
+      clearReadMarkerAdvanceDebounce(agentId);
     }
     span.end("skipped", { reason: decision.reason ?? "candidate_unavailable" });
     return;
   }
 
+  if (options.flush !== true) {
+    // Active agents move the observed head with every event batch; advancing
+    // immediately would track the event rate. Wait for a quiet window first
+    // (#3851). The gate is re-evaluated when the window deadline fires.
+    scheduleReadMarkerAdvance(agentId, decision.candidateSeq);
+    span.end("skipped", {
+      reason: "quiet_window",
+      candidateSeq: decision.candidateSeq,
+      quietWindowMs: READ_MARKER_ADVANCE_QUIET_WINDOW_MS,
+    });
+    return;
+  }
+
   readMarkerAdvanceInFlight.add(agentId);
   try {
-    const result = await agentSessionRepository.advanceReadMarker(
-      agentId,
-      decision.candidateSeq,
-    );
-    if (!result) {
-      span.end("skipped", {
-        candidateSeq: decision.candidateSeq,
-        reason: "ledger_unavailable",
-      });
-      return;
+    const result = await runtimeClient.markBriefRead(agentId, decision.candidateSeq);
+    if (!isCurrentClientGeneration(generation)) return;
+    if (result.state.read_through_event_seq >= result.state.event_head_seq) {
+      pendingReadMarkerAgentIds.delete(agentId);
     }
-    pendingReadMarkerAgentIds.delete(agentId);
-    if (result.advanced) publishReadStateInvalidation(agentId);
-    // A marker that reached the gated observed head makes every event
-    // above it known from here on, so the truncated generation retires
-    // itself instead of waiting for the manual acknowledgement (RFC
-    // LocalReadState). Acknowledging at the gated candidate keeps the
-    // new boundary at what the marker actually reached.
-    const restored = shouldAutoRestoreExactCertainty(result.record, decision.candidateSeq)
-      ? await agentSessionRepository
-          .acknowledgeReadTruncation(agentId, decision.candidateSeq)
-          .catch(() => null)
-      : null;
-    if (restored) publishReadStateInvalidation(agentId);
-    await refreshLedgerUnreadInView(agentId);
+    pendingReadMarkerCursorByAgentId.delete(agentId);
+    readMarkerRetryAttempts.delete(agentId);
+    const retryTimer = readMarkerRetryTimers.get(agentId);
+    if (retryTimer) {
+      clearTimeout(retryTimer);
+      readMarkerRetryTimers.delete(agentId);
+    }
+    useRuntimeStore.setState((current) => ({
+      briefReadStateByAgentId: {
+        ...current.briefReadStateByAgentId,
+        [agentId]: result.state,
+      },
+      briefReadStatesError: undefined,
+    }));
+    publishReadStateRevalidation(agentId);
     span.end("ok", {
-      advanced: result.advanced,
-      autoRestoreExact: Boolean(restored),
-      candidateSeq: decision.candidateSeq,
+      candidateSeq,
     });
   } catch (error) {
+    if (!isCurrentClientGeneration(generation)) return;
     span.end("error", {
-      candidateSeq: decision.candidateSeq,
+      candidateSeq,
       error: error instanceof Error ? error.message : String(error),
     });
-    console.warn(`Failed to advance read marker for ${agentId}.`, error);
+    useRuntimeStore.setState({
+      briefReadStatesError: error instanceof Error ? error.message : String(error),
+    });
+    const attempt = (readMarkerRetryAttempts.get(agentId) ?? 0) + 1;
+    readMarkerRetryAttempts.set(agentId, attempt);
+    if (!readMarkerRetryTimers.has(agentId)) {
+      const delayMs = Math.min(30_000, 1_000 * 2 ** Math.min(attempt - 1, 5));
+      const retryTimer = setTimeout(() => {
+        readMarkerRetryTimers.delete(agentId);
+        void retryPendingReadMarker(agentId);
+      }, delayMs);
+      readMarkerRetryTimers.set(agentId, retryTimer);
+    }
   } finally {
     readMarkerAdvanceInFlight.delete(agentId);
     if (readMarkerAdvanceQueued.delete(agentId)) {
@@ -1435,183 +1986,12 @@ function collapseRightPanelExpansion(state: {
   };
 }
 
+const panelPreferences = readPanelPreferences();
+
 export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
-  agentSessionRepository = new AgentSessionRepository<RuntimeStoreState>({
-    get,
-    set,
-    getClient: () => runtimeClient,
+  agentSessionRepository = new AgentSessionRepository({
     getConnectionConfig: () => runtimeConnectionConfig,
     getGeneration: () => clientGeneration,
-    isCurrentGeneration: isCurrentClientGeneration,
-    mergeRemoteCache: (state, cached, remoteKey) => {
-      const sessionsByAgentId = { ...state.sessionsByAgentId };
-      const restoredAgentIds: string[] = [];
-      for (const [agentId, partial] of Object.entries(cached.sessionsByAgentId)) {
-        const current = sessionsByAgentId[agentId] ?? emptyAgentSession();
-        const restored = mergeCachedSessionIntoCurrent(current, partial);
-        if (restored === current) continue;
-        sessionsByAgentId[agentId] = restored;
-        restoredAgentIds.push(agentId);
-      }
-      const rosterActivityByAgentId = mergeCachedReadStates(
-        state.rosterActivityByAgentId,
-        cached.readStateByAgentId,
-      );
-      if (rosterActivityByAgentId !== state.rosterActivityByAgentId) {
-        writeStoredRosterActivity(remoteKey, rosterActivityByAgentId);
-      }
-      const withProvisional = rebuildProvisionalDetailsWithAgents(
-        state.bootstrap.agents,
-        sessionsByAgentId,
-      );
-      return {
-        restoredAgentIds,
-        partial: {
-          bootstrap: sortBootstrapAgents(state.bootstrap, rosterActivityByAgentId),
-          rosterActivityByAgentId,
-          sessionsByAgentId: withProvisional ?? sessionsByAgentId,
-        },
-      };
-    },
-    mergeAgentCache: (state, agentId, cached, remoteKey) => {
-      const current = state.sessionsByAgentId[agentId] ?? emptyAgentSession();
-      const restored = cached
-        ? mergeCachedSessionIntoCurrent(current, cached.session)
-        : current;
-      const available = Boolean(restored.detail?.timeline.length || restored.eventSeqs.length);
-      const cachedActivity = mergeCachedReadState(
-        state.rosterActivityByAgentId[agentId],
-        cached?.readState,
-      );
-      const rosterActivityByAgentId =
-        cachedActivity && cachedActivity !== state.rosterActivityByAgentId[agentId]
-          ? { ...state.rosterActivityByAgentId, [agentId]: cachedActivity }
-          : state.rosterActivityByAgentId;
-      if (rosterActivityByAgentId !== state.rosterActivityByAgentId) {
-        writeStoredRosterActivity(remoteKey, rosterActivityByAgentId);
-      }
-      return {
-        bootstrap: sortBootstrapAgents(state.bootstrap, rosterActivityByAgentId),
-        rosterActivityByAgentId,
-        sessionsByAgentId: {
-          ...state.sessionsByAgentId,
-          [agentId]: {
-            ...restored,
-            cacheStatus: cached ? "hit" : "miss",
-            contentStatus: available ? "available" : "unknown",
-            syncStatus: cached ? "stale" : "refreshing",
-            loading: !restored.detail,
-          },
-        },
-      };
-    },
-    markCacheUnavailable: (state) => ({
-      sessionsByAgentId: Object.fromEntries(
-        Object.entries(state.sessionsByAgentId).map(([agentId, session]) => [
-          agentId,
-          session.cacheStatus === "unchecked"
-            ? { ...session, cacheStatus: "unavailable" as const }
-            : session,
-        ]),
-      ),
-    }),
-    mergeEventPage: mergeEventPageIntoSession,
-    mergeMessages: mergeHydratedMessagesIntoSession,
-    mergeTranscripts: mergeHydratedTranscriptEntriesIntoSession,
-    mergeBriefs: mergeHydratedBriefRecordsIntoSession,
-    markBriefHydrationStarted: (state, agentId, briefIds, displayLevel) =>
-      updateBriefHydrationState(state, agentId, {
-        type: "briefs_hydration_started",
-        briefIds,
-      }, displayLevel),
-    markBriefHydrationFailed: (state, agentId, briefIds, errorKind, displayLevel) =>
-      updateBriefHydrationState(state, agentId, {
-        type: "briefs_hydration_failed",
-        briefIds,
-        errorKind,
-      }, displayLevel),
-    markHydrationError: (state, agentId, error) => ({
-      sessionsByAgentId: {
-        ...state.sessionsByAgentId,
-        [agentId]: {
-          ...(state.sessionsByAgentId[agentId] ?? emptyAgentSession()),
-          error,
-        },
-      },
-    }),
-    updateTargetEventState: (state, agentId, update) => ({
-      sessionsByAgentId: {
-        ...state.sessionsByAgentId,
-        [agentId]: {
-          ...emptyAgentSession(),
-          ...state.sessionsByAgentId[agentId],
-          targetEventLoading: update.loading,
-          targetEventError: update.error,
-        },
-      },
-    }),
-    missingMessageIds: missingMessageIdsForHydration,
-    missingTranscriptIds: missingTranscriptEntryIdsForHydration,
-    missingBriefIds: missingBriefIdsForHydration,
-    cachedReadState: (state, agentId) =>
-      cachedReadState(state.rosterActivityByAgentId[agentId]),
-    rebaseRecovery: (agentId, session) =>
-      globalSyncCoordinator.rebaseRecoveryFromSession(agentId, session),
-    isWorkItemInvalidationEvent: isWorkItemCacheInvalidationEvent,
-    isAgentStateInvalidationEvent: isAgentStateCacheInvalidationEvent,
-    catchUpErrorKind: agentDetailErrorKind,
-    ledgerIngestion: {
-      // Stable runtime identity (runtime id + visibility scope) is learned
-      // from the per-Agent projection snapshot during W3 recovery; the
-      // repository also seeds it from the durable restart scan. The
-      // registry stays empty for remotes without the snapshot capability,
-      // so the in-memory path is unchanged until the W4/W6 cutover.
-      resolveScope: (agentId) => agentSessionRepository.knownLedgerScope(agentId),
-      snapshotRepair: snapshotRepairFromClient((agentId) =>
-        runtimeClient.getAgentProjectionSnapshot(agentId),
-      ),
-      fetchers: {
-        fetchCanonicalRecords: async (agentId, recordKind, recordIds) => {
-          if (recordKind === "message") {
-            const response = await runtimeClient.getAgentMessagesBatch(agentId, recordIds);
-            const recordsById: Record<string, { record: unknown }> = {};
-            for (const message of response.messages ?? []) {
-              if (message?.id) recordsById[message.id] = { record: message };
-            }
-            return { recordsById, missingIds: response.missing_message_ids ?? [] };
-          }
-          if (recordKind === "transcript_entry") {
-            const response = await runtimeClient.getAgentTranscriptEntriesBatch(
-              agentId,
-              recordIds,
-            );
-            const recordsById: Record<string, { record: unknown }> = {};
-            for (const entry of response.entries ?? []) {
-              if (entry?.id) recordsById[entry.id] = { record: entry };
-            }
-            return { recordsById, missingIds: response.missing_entry_ids ?? [] };
-          }
-          const response = await runtimeClient.getAgentBriefsById(agentId, recordIds);
-          const recordsById: Record<string, { record: unknown }> = {};
-          for (const [briefId, record] of Object.entries(response.recordsById ?? {})) {
-            recordsById[briefId] = { record };
-          }
-          return { recordsById, missingIds: response.notFoundIds ?? [] };
-        },
-      },
-      onStatus: (status) => {
-        // W5: unread counts refresh from durable readiness transitions.
-        set((state) => ({
-          ledgerReadinessRevisionByAgentId: {
-            ...state.ledgerReadinessRevisionByAgentId,
-            [status.scope.agentId]:
-              (state.ledgerReadinessRevisionByAgentId[status.scope.agentId] ?? 0) + 1,
-          },
-        }));
-        void refreshLedgerUnreadInView(status.scope.agentId);
-        void retryPendingReadMarker(status.scope.agentId);
-      },
-    },
   });
 
   return ({
@@ -1620,19 +2000,17 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
   selectedSkillId: "",
   selectedSkillAgentId: "",
   selectedTemplateId: "",
-  displayLevel: "info",
-  displayLevelsByAgentId: readStoredDisplayLevels(),
-  rightPanelOpen: true,
-  rightPanelMode: "normal",
-  rightPanelView: undefined,
+  rightPanelOpen: panelPreferences.open,
+  rightPanelMode: panelPreferences.mode,
+  rightPanelView: panelPreferences.view,
   rightPanelViewStack: [],
-  timelineEventsByAgentId: {},
   navCollapsed: false,
 
   bootstrap: pendingBootstrap(runtimeConnectionConfig),
   bootstrapLoading: true,
+  agentRosterSource: undefined,
   currentUser: undefined,
-  globalStreamStatus: "idle",
+  currentUserLoaded: false,
   discovery: {
     mode: "pending",
     freshness: "fresh",
@@ -1651,6 +2029,8 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
   templateCatalog: emptyTemplateCatalog,
   templateCatalogLoading: false,
   templateCatalogError: undefined,
+  agentCreations: {},
+  agentCreationContext: 0,
   dismissedTemplateDiagnostics: [],
   templateSyncInProgress: false,
   templateSyncMessage: undefined,
@@ -1670,8 +2050,10 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
   credentialStoreError: undefined,
   codexDeviceLogin: { status: "idle" as const },
   rosterActivityByAgentId: readStoredRosterActivity(currentRemoteKey(runtimeConnectionConfig)),
-  ledgerUnreadByAgentId: {},
-  ledgerReadinessRevisionByAgentId: {},
+  briefReadStateByAgentId: {},
+  briefReadStatesLoading: false,
+  briefReadStatesError: undefined,
+  foldedSubagentsByRootId: {},
   sessionsByAgentId: {},
   skillInstallJobs: loadSkillInstallJobs(),
   resumeRevision: 0,
@@ -1684,98 +2066,54 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
       selectedSkillAgentId: agentId ?? "",
     }),
   openTemplate: (catalogId) => set({ route: "templateDetail", selectedTemplateId: catalogId }),
-  openAgent: (agentId, targetEventSeq) =>
-    set((state) => {
-      const currentSession = state.sessionsByAgentId[agentId];
-      return {
-        selectedAgentId: agentId,
-        route: "agent",
-        displayLevel: state.displayLevelsByAgentId[agentId] ?? "info",
-        sessionsByAgentId:
-          targetEventSeq == null
-            ? state.sessionsByAgentId
-            : {
-                ...state.sessionsByAgentId,
-                [agentId]: {
-                  ...emptyAgentSession(),
-                  ...currentSession,
-                  targetEventSeq,
-                  targetEventError: undefined,
-                },
-              },
-      };
-    }),
-  markAgentConversationRead: (agentId) => {
+  openAgent: (agentId) =>
+    set((state) => ({
+      selectedAgentId: agentId,
+      route: "agent",
+    })),
+  markAgentConversationRead: (agentId, conversationScopeKey) => {
+    if (conversationScopeKey === undefined) readMarkerScopeKeyByAgentId.delete(agentId);
+    else readMarkerScopeKeyByAgentId.set(agentId, conversationScopeKey);
+    const current = get().briefReadStateByAgentId[agentId];
+    const state = get();
+    const scopeKey = conversationScopeKey ?? resolveConversationScopeKey(
+      currentRemoteKey(runtimeConnectionConfig),
+      agentId,
+      state.currentUser,
+    );
+    const decision = evaluateReadMarkerGate(
+      agentId,
+      state,
+      conversationScopeSnapshot(scopeKey),
+    );
+    // Callers use the result to decide whether to retry: a reload can land
+    // before the message list has laid out, so "conversation ready" alone
+    // must not be treated as a successful advance.
+    let accepted = false;
+    if (current && decision.mayAdvance && decision.candidateSeq != null) {
+      accepted = true;
+      pendingReadMarkerCursorByAgentId.set(
+        agentId,
+        Math.max(pendingReadMarkerCursorByAgentId.get(agentId) ?? 0, decision.candidateSeq),
+      );
+      set((state) => ({
+        briefReadStateByAgentId: {
+          ...state.briefReadStateByAgentId,
+          [agentId]: {
+            ...current,
+            read_through_event_seq: Math.max(current.read_through_event_seq, decision.candidateSeq!),
+            unread_count: 0,
+          },
+        },
+      }));
+    }
     pendingReadMarkerAgentIds.add(agentId);
     void retryPendingReadMarker(agentId);
+    return accepted;
   },
-  refreshLedgerUnread: async (agentId) => {
-    await refreshLedgerUnreadInView(agentId);
+  refreshBriefReadStates: async () => {
+    await refreshBriefReadStatesInView();
   },
-  /**
-   * Explicitly acknowledge that truncated history is unknown (W5). Allowed
-   * only after the conversation is open and catch-up reached the observed
-   * head; opens a new exact generation without rewriting history facts.
-   */
-  acknowledgeAgentTruncation: async (agentId) => {
-    const state = get();
-    const session = state.sessionsByAgentId[agentId];
-    if (!session) return;
-    const status = agentSessionRepository.sessionLedgerStatus(agentId);
-    const readiness = agentSessionRepository.sessionLedgerReadiness(agentId);
-    const head = status?.observedEventHeadSeq;
-    if (
-      !readiness ||
-      head == null ||
-      readiness.ingestedThroughSeq < head ||
-      readiness.readyThroughSeq < head
-    ) {
-      return;
-    }
-    const record = await agentSessionRepository
-      .acknowledgeReadTruncation(agentId)
-      .catch(() => null);
-    if (!record) return;
-    publishReadStateInvalidation(agentId);
-    await refreshLedgerUnreadInView(agentId);
-  },
-  setDisplayLevel: (displayLevel, agentId) =>
-    set((state) => {
-      const targetAgentId = agentId ?? state.selectedAgentId;
-      if (!targetAgentId) return { displayLevel };
-      const displayLevelsByAgentId = {
-        ...state.displayLevelsByAgentId,
-        [targetAgentId]: displayLevel,
-      };
-      writeStoredDisplayLevels(displayLevelsByAgentId);
-      return { displayLevel, displayLevelsByAgentId };
-    }),
-  disableDeveloperDiagnosticsUi: (agentId) =>
-    set((state) => {
-      const targetAgentId = agentId ?? state.selectedAgentId;
-      const resetStoredDisplayLevel =
-        Boolean(targetAgentId) && state.displayLevelsByAgentId[targetAgentId] === "debug";
-      const resetCurrentDisplayLevel =
-        (!targetAgentId || targetAgentId === state.selectedAgentId) && state.displayLevel === "debug";
-      const displayLevelsByAgentId = resetStoredDisplayLevel && targetAgentId
-        ? { ...state.displayLevelsByAgentId, [targetAgentId]: "info" as const }
-        : state.displayLevelsByAgentId;
-      if (displayLevelsByAgentId !== state.displayLevelsByAgentId) {
-        writeStoredDisplayLevels(displayLevelsByAgentId);
-      }
-
-      const timelineEventsView =
-        state.rightPanelView?.kind === "timeline_events" ? state.rightPanelView : undefined;
-      return {
-        displayLevel: resetCurrentDisplayLevel ? "info" : state.displayLevel,
-        displayLevelsByAgentId,
-        rightPanelOpen: timelineEventsView ? false : state.rightPanelOpen,
-        rightPanelView: timelineEventsView
-          ? { kind: "agent_overview", agentId: timelineEventsView.agentId }
-          : state.rightPanelView,
-        rightPanelViewStack: state.rightPanelViewStack.filter((view) => view.kind !== "timeline_events"),
-      };
-    }),
   setRightPanelOpen: (open) =>
     set((state) => {
       if (!open && state.rightPanelMode === "expanded") {
@@ -1804,126 +2142,6 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
       rightPanelView: { kind: "agent_overview", agentId: agentId ?? state.selectedAgentId },
       };
     }),
-  showTimelineEvents: (agentId) => {
-    set((state) => {
-      if (state.rightPanelView?.kind === "timeline_events" && state.rightPanelView.agentId === agentId) {
-        return { rightPanelOpen: true };
-      }
-      const stack = state.rightPanelView ? [...state.rightPanelViewStack, state.rightPanelView] : state.rightPanelViewStack;
-      return {
-        rightPanelViewStack: stack,
-        rightPanelOpen: true,
-        rightPanelView: { kind: "timeline_events", agentId },
-      };
-    });
-    const timelineEvents = get().timelineEventsByAgentId[agentId];
-    if (!timelineEvents || (!timelineEvents.loading && timelineEvents.eventSeqs.length === 0)) {
-      void get().refreshTimelineEvents(agentId);
-    }
-  },
-  refreshTimelineEvents: async (agentId) => {
-    const request = captureClientRequest();
-    set((state) => ({
-      timelineEventsByAgentId: {
-        ...state.timelineEventsByAgentId,
-        [agentId]: {
-          ...emptyTimelineEventsState(),
-          ...state.timelineEventsByAgentId[agentId],
-          loading: true,
-          error: undefined,
-        },
-      },
-    }));
-    try {
-      const page = await request.client.getAgentEvents(agentId, {
-        limit: 80,
-        order: "desc",
-        displayLevel: "debug",
-      });
-      if (!isCurrentClientRequest(request)) return;
-      set((state) => {
-        const latest = state.timelineEventsByAgentId[agentId] ?? emptyTimelineEventsState();
-        const preserveLoadedEvents = latest.eventSeqs.length > 0;
-        return {
-          timelineEventsByAgentId: {
-            ...state.timelineEventsByAgentId,
-            [agentId]: mergeTimelineEventPage(
-              latest,
-              page.events ?? [],
-              page.event_log_epoch,
-              preserveLoadedEvents ? latest.hasOlder && page.has_older : page.has_older,
-              preserveLoadedEvents,
-            ),
-          },
-        };
-      });
-    } catch (error) {
-      if (!isCurrentClientRequest(request)) return;
-      set((state) => ({
-        timelineEventsByAgentId: {
-          ...state.timelineEventsByAgentId,
-          [agentId]: {
-            ...emptyTimelineEventsState(),
-            ...state.timelineEventsByAgentId[agentId],
-            loading: false,
-            error: error instanceof Error ? error.message : String(error),
-          },
-        },
-      }));
-    }
-  },
-  loadOlderTimelineEvents: async (agentId) => {
-    const current = get().timelineEventsByAgentId[agentId];
-    if (!current || current.loadingOlder || !current.hasOlder || current.oldestSeq == null) return;
-    const request = captureClientRequest();
-    set((state) => ({
-      timelineEventsByAgentId: {
-        ...state.timelineEventsByAgentId,
-        [agentId]: {
-          ...(state.timelineEventsByAgentId[agentId] ?? current),
-          loadingOlder: true,
-          error: undefined,
-        },
-      },
-    }));
-    try {
-      const page = await request.client.getAgentEvents(agentId, {
-        beforeSeq: current.oldestSeq,
-        limit: 80,
-        order: "desc",
-        displayLevel: "debug",
-      });
-      if (!isCurrentClientRequest(request)) return;
-      set((state) => {
-        const latest = state.timelineEventsByAgentId[agentId] ?? emptyTimelineEventsState();
-        return {
-          timelineEventsByAgentId: {
-            ...state.timelineEventsByAgentId,
-            [agentId]: mergeTimelineEventPage(
-              latest,
-              page.events ?? [],
-              page.event_log_epoch,
-              page.has_older,
-              true,
-            ),
-          },
-        };
-      });
-    } catch (error) {
-      if (!isCurrentClientRequest(request)) return;
-      set((state) => ({
-        timelineEventsByAgentId: {
-          ...state.timelineEventsByAgentId,
-          [agentId]: {
-            ...emptyTimelineEventsState(),
-            ...state.timelineEventsByAgentId[agentId],
-            loadingOlder: false,
-            error: error instanceof Error ? error.message : String(error),
-          },
-        },
-      }));
-    }
-  },
   showWorkItemDetail: (agentId, workItem) =>
     set((state) => {
       const stack = state.rightPanelView ? [...state.rightPanelViewStack, state.rightPanelView] : state.rightPanelViewStack;
@@ -1942,33 +2160,52 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
       rightPanelView: { kind: "task_detail", agentId, task },
       };
     }),
-  showToolExecutionDetail: (agentId, toolExecutionId, toolName, relatedStateObjectRef) =>
+  showToolExecutionDetail: (agentId, toolExecutionId, toolName, relatedStateObjectRef, fallbackActivity) =>
     set((state) => {
       const stack = state.rightPanelView ? [...state.rightPanelViewStack, state.rightPanelView] : state.rightPanelViewStack;
       return {
       rightPanelViewStack: stack,
       rightPanelOpen: true,
-      rightPanelView: { kind: "tool_execution_detail", agentId, toolExecutionId, toolName, relatedStateObjectRef },
+      rightPanelView: { kind: "tool_execution_detail", agentId, toolExecutionId, toolName, relatedStateObjectRef, fallbackActivity },
       };
     }),
-  showFileBrowser: (agentId, workspaceId, initialPath, executionRootId, initialFilePath) =>
+  showFileBrowser: (agentId, location) =>
     set((state) => {
       const stack = state.rightPanelView ? [...state.rightPanelViewStack, state.rightPanelView] : state.rightPanelViewStack;
       return {
       rightPanelViewStack: stack,
       rightPanelOpen: true,
-      rightPanelView: { kind: "file_browser", agentId, workspaceId, initialPath, executionRootId, initialFilePath },
+      rightPanelView: {
+        kind: "file_browser",
+        agentId,
+        workspaceId: location.workspaceId,
+        initialPath: location.path,
+        executionRootId: location.executionRootId,
+        initialFilePath: location.initialFilePath,
+        fragment: location.fragment,
+      },
       };
     }),
-  browseWorkspaceDir: (workspaceId, path, executionRootId) => runtimeClient.browseWorkspaceDir(workspaceId, path, executionRootId),
-  readWorkspaceFile: (workspaceId, path, executionRootId) => runtimeClient.readWorkspaceFile(workspaceId, path, executionRootId),
-  fetchWorkspacePath: (workspaceId, path, executionRootId) => runtimeClient.fetchWorkspacePath(workspaceId, path, executionRootId),
+  openResolvedFile: (agentId, location) =>
+    get().showFileBrowser(agentId, {
+      workspaceId: location.workspaceId,
+      executionRootId: location.executionRootId,
+      path: location.kind === "directory"
+        ? location.path
+        : location.path.includes("/")
+          ? location.path.slice(0, location.path.lastIndexOf("/"))
+          : "",
+      initialFilePath: location.kind === "file" ? location.path : undefined,
+      fragment: location.fragment,
+    }),
+  resolveFileReferences: (references) => runtimeClient.resolveFileReferences(references),
+  browseWorkspaceDir: (location) => runtimeClient.browseWorkspaceDir(location),
+  readWorkspaceFile: (location) => runtimeClient.readWorkspaceFile(location),
+  fetchWorkspacePath: (location) => runtimeClient.fetchWorkspacePath(location),
   readToolExecutionArtifact: (agentId, toolExecutionId, artifactIndex) =>
     runtimeClient.readToolExecutionArtifact(agentId, toolExecutionId, artifactIndex),
-  fetchWorkspaceFileBlob: (workspaceId, path, executionRootId, options) =>
-    runtimeClient.fetchWorkspaceFileBlob(workspaceId, path, executionRootId, options),
-  workspaceFileUrl: (workspaceId, path, executionRootId, options) =>
-    runtimeClient.workspaceFileUrl(workspaceId, path, executionRootId, options),
+  fetchWorkspaceFileBlob: (location, options) => runtimeClient.fetchWorkspaceFileBlob(location, options),
+  workspaceFileUrl: (location, options) => runtimeClient.workspaceFileUrl(location, options),
   inspectActivity: (agentId, activity) => {
     // Use relatedStateObjectRef as fallback for task/work_item navigation,
     // since their child activities (status_updated, result_received, etc.)
@@ -1981,7 +2218,6 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
         state: ref.state ?? "unknown",
       };
       get().showWorkItemDetail(agentId, workItem);
-      void get().loadAgentWorkItemDetail(agentId, ref.id);
       return;
     }
 
@@ -1994,13 +2230,11 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
         summary: ref.summary ?? activity.body,
       };
       get().showTaskDetail(agentId, task);
-      void get().loadAgentTaskDetail(agentId, taskId);
       return;
     }
 
     if (activity.stateObjectRef?.kind === "tool_execution") {
-      get().showToolExecutionDetail(agentId, activity.stateObjectRef.id, activity.stateObjectRef.toolName, activity.relatedStateObjectRef);
-      void get().loadAgentToolExecutionDetail(agentId, activity.stateObjectRef.id, activity);
+      get().showToolExecutionDetail(agentId, activity.stateObjectRef.id, activity.stateObjectRef.toolName, activity.relatedStateObjectRef, activity);
       return;
     }
 
@@ -2016,6 +2250,20 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
     });
     hydrateInspectorActivityDetail(get, set, agentId, activity);
   },
+  fetchAgentMessageText: async (agentId, messageId) => {
+    const request = captureClientRequest();
+    const response = await request.client.getAgentMessagesBatch(agentId, [messageId]);
+    if (!isCurrentClientRequest(request)) return null;
+    const message = response.messages?.find((item) => item.id === messageId);
+    if (!message) return null;
+    const text = inputPresentation(message.body).text;
+    return text.length > 0 ? text : null;
+  },
+  restoreRightPanelView: (view) => set((state) => ({
+    rightPanelOpen: true,
+    rightPanelView: view,
+    rightPanelViewStack: state.rightPanelView ? [...state.rightPanelViewStack.slice(-31), state.rightPanelView] : state.rightPanelViewStack,
+  })),
   navigateBack: () =>
     set((state) => {
       if (state.rightPanelViewStack.length === 0) {
@@ -2036,41 +2284,31 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
 
   setRuntimeConnection: async (config) => {
     nextClientGeneration();
+    set((state) => ({
+      currentUserLoaded: false,
+      agentCreations: {},
+      agentCreationContext: state.agentCreationContext + 1,
+    }));
     const generation = clientGeneration;
     cancelClientGenerationWork();
-    const normalizedBaseUrl = config.mode === "remote" ? normalizeConnectionBaseUrl(config.baseUrl) : "";
-    const retainedToken =
-      config.mode === "remote" &&
-      config.token === undefined &&
-      runtimeConnectionConfig.mode === "remote" &&
-      normalizeConnectionBaseUrl(runtimeConnectionConfig.baseUrl) === normalizedBaseUrl
-        ? runtimeConnectionConfig.token
-        : undefined;
-    const normalizedConfig: RuntimeConnectionConfig =
-      config.mode === "remote"
-        ? canUseRemoteRuntimeConnections()
-          ? withStoredRemoteProfileToken({
-              mode: "remote",
-              baseUrl: normalizedBaseUrl,
-              token: config.token?.trim() || retainedToken,
-            })
-          : { mode: "local", token: config.token?.trim() || undefined }
-        : { mode: "local", token: config.token?.trim() || undefined };
+    await clearConversationCaches();
+    if (!isCurrentClientGeneration(generation)) return;
+    const normalizedConfig = sameOriginConnection(config);
     runtimeConnectionConfig = normalizedConfig;
     runtimeClient = createRuntimeClient(runtimeClientOptions(normalizedConfig));
+    ensureReadStateBus();
     writeStoredRuntimeConnectionConfig(normalizedConfig);
     bootstrapRefreshInFlight = undefined;
+    briefReadStatesRefreshInFlight = undefined;
+    briefReadStatesRefreshGeneration = undefined;
     resumeReconciliationInFlight = undefined;
-    for (const subscription of activeEventStreams.values()) subscription.close();
-    activeEventStreams.clear();
     globalSyncCoordinator.resetForClientChange();
     agentSessionRepository.switchRemote();
     inspectorDetailInFlight.clear();
-    for (const timer of reconnectTimers.values()) window.clearTimeout(timer);
-    for (const timer of staleTimers.values()) window.clearTimeout(timer);
-    reconnectTimers.clear();
-    staleTimers.clear();
     set({
+      currentUser: undefined,
+      currentUserLoaded: false,
+      agentRosterSource: undefined,
       bootstrap: pendingBootstrap(normalizedConfig),
       bootstrapLoading: true,
       bootstrapError: undefined,
@@ -2095,6 +2333,7 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
       templateCatalog: emptyTemplateCatalog,
       templateCatalogLoading: false,
       templateCatalogError: undefined,
+      agentCreations: {},
       dismissedTemplateDiagnostics: [],
       templateSyncInProgress: false,
       templateSyncMessage: undefined,
@@ -2115,8 +2354,11 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
       searchResultContentLoadingBySourceRef: {},
       searchResultContentErrorBySourceRef: {},
       sessionsByAgentId: {},
+      foldedSubagentsByRootId: {},
       rosterActivityByAgentId: readStoredRosterActivity(currentRemoteKey(normalizedConfig)),
-      ledgerUnreadByAgentId: {},
+      briefReadStateByAgentId: {},
+      briefReadStatesLoading: false,
+      briefReadStatesError: undefined,
       selectedAgentId: "",
       selectedSkillId: "",
       selectedSkillAgentId: "",
@@ -2132,7 +2374,12 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
 
   refreshBootstrap: async (options = {}) => {
     if (bootstrapRefreshInFlight) return bootstrapRefreshInFlight;
-    const generation = clientGeneration;
+    if (bootstrapRefreshTimer != null) {
+      globalThis.clearTimeout(bootstrapRefreshTimer);
+      bootstrapRefreshTimer = undefined;
+    }
+    let generation = clientGeneration;
+    confirmedPresentationSubjectKey = undefined;
     const trace =
       options.trace ??
       createRuntimeTrace("bootstrap.refresh", { trigger: options.trigger ?? "bootstrap" });
@@ -2146,19 +2393,94 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
     }
 
     const request = (async () => {
-      try {
-        const bootstrap = await runtimeClient.getBootstrap();
-        if (!isCurrentClientGeneration(generation)) return;
-        // Current-user identity is advisory: resolve it in the background so
-        // pending prompts can be attributed without blocking the bootstrap.
-        void runtimeClient.getCurrentUser().then((currentUser) => {
-          if (!isCurrentClientGeneration(generation)) return;
-          set({ currentUser: currentUser ?? undefined });
-        });
-        set((state) => {
-          if (bootstrap.connection.source === "fixture" && state.bootstrap.connection.source === "http") {
+      // Confirm the subject independently of a potentially slow roster/state
+      // projection. Private caches remain hidden until this request succeeds.
+      const subjectRequest = runtimeClient.getCurrentUser({ strict: true }).then((currentUser) => {
+        if (!isCurrentClientGeneration(generation) || presentationAuthRejected(get())) return;
+        const key = agentPresentationCacheKey(currentRemoteKey(runtimeConnectionConfig), currentUser ?? undefined);
+        const previous = get();
+        const previousKey = agentPresentationCacheKey(currentRemoteKey(runtimeConnectionConfig), previous.currentUser);
+        const subjectChanged = previous.currentUserLoaded && previousKey !== key;
+        if (subjectChanged) {
+          // Fence all old-subject requests and streams before publishing the
+          // new subject. Its roster must be requested only after this point.
+          generation = nextClientGeneration();
+          cancelClientGenerationWork();
+          bootstrapRefreshInFlight = request;
+          globalSyncCoordinator.resetForClientChange();
+          clearAgentAccessRecords();
+          disposeAllConversationScopes(false);
+        }
+        confirmedPresentationSubjectKey = key;
+        set((state) => ({
+          currentUser: currentUser ?? undefined, currentUserLoaded: true,
+          ...(subjectChanged ? {
+            agentCreations: {},
+            agentCreationContext: state.agentCreationContext + 1,
+            agentRosterSource: undefined,
+            discovery: { mode: "pending", freshness: "fresh", retryAttempt: 0 },
+            sessionsByAgentId: {},
+            bootstrap: { ...state.bootstrap, agents: [], attentionCount: 0, metrics: [] },
+          } : {}),
+        }));
+        if (!key || get().agentRosterSource === "http") return true;
+        void readCachedAgents(key).then((agents) => {
+          if (!agents?.length || !isCurrentClientGeneration(generation)) return;
+          set((state) => {
+            if (presentationAuthRejected(state) || state.agentRosterSource === "http"
+              || agentPresentationCacheKey(currentRemoteKey(runtimeConnectionConfig), state.currentUser) !== key) return {};
             return {
-              bootstrap: state.bootstrap,
+              agentRosterSource: "cache",
+              bootstrap: sortBootstrapAgents({
+                ...state.bootstrap, agents,
+                attentionCount: countAgentsNeedingAttention(agents), metrics: buildBootstrapMetrics(agents),
+              }, state.rosterActivityByAgentId),
+            };
+          });
+        }).catch(() => { /* best-effort presentation */ });
+        return true;
+      }).catch((error: unknown) => {
+        if (!isCurrentClientGeneration(generation) || presentationAuthRejected(get())) return;
+        if (error instanceof RuntimeHttpError && [401, 403].includes(error.status)) {
+          set((state) => ({ bootstrap: {
+            ...state.bootstrap, connection: { ...state.bootstrap.connection, authRequired: true },
+          } }));
+        } else {
+          // A transient subject lookup failure is not a logout and cannot
+          // authorize a new private cache read. Make the failed initialization
+          // visible and retry confirmation instead of leaving an empty shell.
+          const message = error instanceof Error ? error.message : String(error);
+          set((state) => ({
+            currentUserLoaded: true,
+            bootstrapError: message,
+            bootstrap: { ...state.bootstrap, connection: { ...state.bootstrap.connection, error: message } },
+          }));
+          scheduleBootstrapRefresh(get, 5_000, { syncEvents: options.syncEvents, trigger: "subject.retry" });
+        }
+      });
+      try {
+        // Never label a roster started under an earlier session with the
+        // newly confirmed subject. Cached presentation does not wait for it.
+        const subjectConfirmed = await subjectRequest;
+        if (!isCurrentClientGeneration(generation)) return;
+        if (!subjectConfirmed || presentationAuthRejected(get())) {
+          set({ bootstrapLoading: false });
+          return;
+        }
+        const bootstrap = await runtimeClient.getBootstrap();
+        if (!isCurrentClientGeneration(generation) || presentationAuthRejected(get())) return;
+        if (bootstrap.connection.source === "http" && !bootstrap.connection.authRequired) {
+          agentAvatarResources.configure(loadAgentAvatar, bootstrap.capabilities ?? []);
+        }
+        set((state) => {
+          if (bootstrap.connection.source === "fixture"
+            && (state.bootstrap.connection.source === "http" || state.agentRosterSource === "cache")) {
+            return {
+              bootstrap: {
+                ...state.bootstrap,
+                connection: bootstrap.connection.authRequired ? bootstrap.connection
+                  : { ...state.bootstrap.connection, error: bootstrap.connection.error },
+              },
               bootstrapLoading: false,
               bootstrapError: bootstrap.connection.error,
             };
@@ -2193,6 +2515,7 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
             ),
             bootstrapLoading: false,
             bootstrapError: bootstrap.connection.error,
+            agentRosterSource: bootstrap.connection.source === "http" ? "http" : state.agentRosterSource,
           };
         });
         // After bootstrap agents are available, build provisional details
@@ -2204,12 +2527,12 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
           );
           return updated ? { sessionsByAgentId: updated } : {};
         });
-        if (options.syncEvents !== false) {
-          if (get().discovery.mode === "authoritative") {
-            globalSyncCoordinator.refreshRoster(get, set);
-          } else {
-            globalSyncCoordinator.syncRoster(get, set);
-          }
+        void refreshBriefReadStatesInView();
+        // A bootstrap that settled with a connection error (for example a
+        // daemon missing the observer-sync contract) must not start the
+        // authoritative roster cycle; discovery waits for a healthy connect.
+        if (options.syncEvents !== false && bootstrap.connection.error == null) {
+          globalSyncCoordinator.refreshRoster(get, set);
         }
         span.end("ok", { agentCount: bootstrap.agents.length });
       } catch (error) {
@@ -2239,9 +2562,14 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
   reconcileAfterResume: async () => {
     if (resumeReconciliationInFlight) return resumeReconciliationInFlight;
 
+    if (!useResumeAdmission.getState().status.pending) {
+      resumeAdmissionToken += 1;
+      setResumeAdmissionStatus({ pending: true, token: resumeAdmissionToken });
+    }
+    const resumeSchedulesAtStart = resumeReconciliationSchedules;
     const generation = nextClientGeneration();
     cancelClientGenerationWork();
-    closeEventStreamsForResume(set);
+    globalSyncCoordinator.closeForResume();
     // First invalidate transient layout/loading state before fresh projections arrive.
     set((state) => ({
       ...resetTransientRuntimeStateForResume(state),
@@ -2260,24 +2588,18 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
         });
         if (!isCurrentClientGeneration(generation)) return;
         const selectedAgentId = get().selectedAgentId;
-        const refreshes = buildResumeRefreshes(
-          get().bootstrap.agents.map((agent) => agent.id),
-          selectedAgentId,
-        );
         await runWithConcurrencyLimit(
-          refreshes,
+          get()
+            .bootstrap.agents.map((agent) => agent.id)
+            .filter((agentId) => agentId === selectedAgentId),
           4,
-          async ({ agentId, detail }) => {
-            if (detail) {
-              await get().ensureAgentSession(agentId, get().displayLevel);
-            } else {
-              await get().refreshAgentState(agentId);
-            }
+          async (agentId) => {
+            await get().refreshAgentState(agentId);
           },
           () => isCurrentClientGeneration(generation),
         );
         if (!isCurrentClientGeneration(generation)) return;
-        globalSyncCoordinator.syncRoster(get, set);
+        globalSyncCoordinator.refreshRoster(get, set);
       } finally {
         if (isCurrentClientGeneration(generation)) {
           // Then remeasure once more after the reconciled projections and hydration are scheduled.
@@ -2289,6 +2611,7 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
     const clearRequest = () => {
       if (resumeReconciliationInFlight === request) {
         resumeReconciliationInFlight = undefined;
+        settleResumeReconciliationAdmission(resumeSchedulesAtStart);
       }
     };
     void request.then(clearRequest, clearRequest);
@@ -2296,11 +2619,13 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
     return request;
   },
 
-  refreshModelCatalog: async () => {
+  refreshModelCatalog: async (options) => {
     const request = captureClientRequest();
     set({ modelCatalogLoading: true, modelCatalogError: undefined });
     try {
-      const modelCatalog = freshModelCatalog(await request.client.refreshModels());
+      const modelCatalog = freshModelCatalog(await (options?.refresh === false
+        ? request.client.getModels()
+        : request.client.refreshModels()));
       if (!isCurrentClientRequest(request)) return;
       set({ modelCatalog, modelCatalogLoading: false, modelCatalogError: modelCatalog.error });
       persistModelCatalog(runtimeConnectionConfig, modelCatalog);
@@ -2316,14 +2641,16 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
   },
 
   refreshRuntimeConfig: async () => {
+    if (get().runtimeConfigSaving) return;
     const request = captureClientRequest();
+    const sequence = ++runtimeConfigRequestSequence;
     set({ runtimeConfigLoading: true, runtimeConfigError: undefined });
     try {
       const runtimeConfig = await request.client.getRuntimeConfig();
-      if (!isCurrentClientRequest(request)) return;
+      if (!isCurrentClientRequest(request) || sequence !== runtimeConfigRequestSequence) return;
       set({ runtimeConfig, runtimeConfigLoading: false, runtimeConfigError: runtimeConfig.error });
     } catch (error) {
-      if (!isCurrentClientRequest(request)) return;
+      if (!isCurrentClientRequest(request) || sequence !== runtimeConfigRequestSequence) return;
       const message = error instanceof Error ? error.message : String(error);
       set((state) => ({
         runtimeConfig: { ...state.runtimeConfig, error: message },
@@ -2334,11 +2661,25 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
   },
 
   updateRuntimeConfig: async (updates) => {
+    if (get().runtimeConfigSaving) return undefined;
     const request = captureClientRequest();
-    set({ runtimeConfigSaving: true, runtimeConfigError: undefined });
+    const sequence = ++runtimeConfigRequestSequence;
+    const saveSequence = ++runtimeConfigSaveSequence;
+    set({ runtimeConfigSaving: true, runtimeConfigLoading: false, runtimeConfigError: undefined });
     try {
-      const runtimeConfig = await request.client.updateRuntimeConfig(updates);
+      const response = await request.client.updateRuntimeConfig(updates);
       if (!isCurrentClientRequest(request)) return undefined;
+      if (sequence !== runtimeConfigRequestSequence) return undefined;
+      set({ runtimeConfig: response, runtimeConfigLoading: false });
+      const runtimeConfig = response.changed && response.reload
+        ? {
+            ...response,
+            ...(await observeRuntimeConfigReload(request, response.reload.requestedGeneration)),
+            changed: response.changed,
+            results: response.results,
+          }
+        : response;
+      if (!isCurrentClientRequest(request) || sequence !== runtimeConfigRequestSequence) return undefined;
       set({ runtimeConfig, runtimeConfigSaving: false, runtimeConfigError: runtimeConfig.error });
       if (runtimeConfig.changed && !runtimeConfig.error) {
         set({ modelCatalogLoading: true, modelCatalogError: undefined });
@@ -2359,7 +2700,7 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
       }
       return runtimeConfig;
     } catch (error) {
-      if (!isCurrentClientRequest(request)) return undefined;
+      if (!isCurrentClientRequest(request) || sequence !== runtimeConfigRequestSequence) return undefined;
       const message = error instanceof Error ? error.message : String(error);
       set((state) => ({
         runtimeConfig: { ...state.runtimeConfig, error: message },
@@ -2367,26 +2708,25 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
         runtimeConfigError: message,
       }));
       return undefined;
+    } finally {
+      // Credential requests can supersede the response, but do not own this save.
+      if (isCurrentClientRequest(request) && saveSequence === runtimeConfigSaveSequence) {
+        set({ runtimeConfigSaving: false });
+      }
     }
   },
 
-  refreshSkillCatalog: async () => {
+  downloadLocalOnnxPreset: async (preset) => {
     const request = captureClientRequest();
-    set({ skillCatalogLoading: true, skillCatalogError: undefined });
-    try {
-      const skillCatalog = await request.client.getSkillCatalog();
-      if (!isCurrentClientRequest(request)) return;
-      set({ skillCatalog, skillCatalogLoading: false, skillCatalogError: skillCatalog.error });
-    } catch (error) {
-      if (!isCurrentClientRequest(request)) return;
-      const message = error instanceof Error ? error.message : String(error);
-      set((state) => ({
-        skillCatalog: { ...state.skillCatalog, source: "http", error: message },
-        skillCatalogLoading: false,
-        skillCatalogError: message,
-      }));
-    }
+    return request.client.downloadLocalOnnxPreset(preset);
   },
+
+  cancelLocalOnnxPreset: async (preset) => {
+    const request = captureClientRequest();
+    return request.client.cancelLocalOnnxPreset(preset);
+  },
+
+  refreshSkillCatalog: (options) => refreshSkillCatalogResource(set, get, undefined, options),
 
   refreshSkillDetail: async (skillId, agentId) => {
     if (!skillId) return;
@@ -2542,26 +2882,69 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
     }
   },
 
-  createAgentFromTemplate: async (agentId, template) => {
-    const request = captureClientRequest();
-    set({ templateCatalogError: undefined });
+  createAgentFromTemplate: async (agentId, template, name, initialResponseLanguage, driver) => {
+    const request = captureAgentCreationRequest(get);
+    let created;
     try {
-      await request.client.createAgentFromTemplate(agentId, template);
-      if (!isCurrentClientRequest(request)) return false;
-      if (get().discovery.mode === "authoritative") {
-        // The authoritative roster owns membership; refresh the snapshot
-        // so the new agent appears through the same atomic apply.
-        globalSyncCoordinator.refreshRoster(get, set);
-        return true;
-      }
-      await get().refreshBootstrap({ background: true });
-      return true;
+      created = await request.client.createAgentFromTemplate(agentId, template, name, initialResponseLanguage, driver);
     } catch (error) {
-      if (!isCurrentClientRequest(request)) return false;
-      const message = error instanceof Error ? error.message : String(error);
-      set({ templateCatalogError: message });
-      return false;
+      if (!isCurrentAgentCreationRequest(get, request)) return { kind: "stale" };
+      if (!(error instanceof RuntimeHttpError)) return { kind: "uncertain" };
+      // Raw HTTP errors can contain private paths, SQL, or credentials.
+      const problem = error.code === "deletion_incomplete" ? "deletion_incomplete"
+        : error.code === "already_exists" ? "conflict"
+        : error.code === "agent_name_invalid" || error.status === 400 || error.status === 422 ? "invalid"
+        : error.status === 401 ? "unauthorized"
+        : error.status === 403 ? "forbidden"
+        : error.status === 404 ? "not_found"
+        : error.status === 429 || error.status === 503 ? "busy"
+        : error.status >= 500 ? "server" : "unexpected";
+      return { kind: "rejected", problem, status: error.status };
     }
+    if (!isCurrentAgentCreationRequest(get, request)) return { kind: "stale" };
+    if (!validCreationResponse(created, agentId)) return { kind: "uncertain" };
+    const progress: AgentCreationProgress = {
+      creation: created,
+      status: created.receipt.stage === "provisioning" ? "initializing"
+        : created.receipt.stage === "degraded" ? "degraded" : "ready",
+      bootstrap: created.receipt.bootstrap,
+      observationRevision: 0,
+    };
+    set((state) => ({ agentCreations: { ...state.agentCreations, [agentId]: progress } }));
+    // POST acceptance is final; observation cannot delay navigation or turn
+    // an accepted create into a rejected one.
+    void observeAgentCreation(set, get, request, agentId, progress);
+    return { kind: "accepted", creation: created };
+  },
+
+  lookupCreatedAgent: async (agentId) => {
+    const request = captureAgentCreationRequest(get);
+    try {
+      const detail = await request.client.getAgentIdentity(agentId);
+      if (!isCurrentAgentCreationRequest(get, request)) return { kind: "stale" };
+      return validCreationIdentity(detail.identity, agentId)
+        ? { kind: "found", identity: detail.identity } : { kind: "missing" };
+    } catch (error) {
+      if (!isCurrentAgentCreationRequest(get, request)) return { kind: "stale" };
+      return { kind: error instanceof RuntimeHttpError && error.status === 404 ? "missing" : "unavailable" };
+    }
+  },
+
+  refreshAgentCreation: async (agentId) => {
+    const progress = get().agentCreations[agentId];
+    if (progress) await reconcileAgentCreation(set, get, captureAgentCreationRequest(get), agentId, progress);
+  },
+
+  // The banner states that the agent was created, not that its first turn
+  // succeeded. Once the conversation proves a settled successful turn, the
+  // banner is redundant and retires; a failed first turn keeps it visible.
+  dismissAgentCreation: (agentId) => {
+    set((state) => {
+      if (!state.agentCreations[agentId]) return {};
+      const agentCreations = { ...state.agentCreations };
+      delete agentCreations[agentId];
+      return { agentCreations };
+    });
   },
 
   dismissTemplateDiagnostics: () => {
@@ -2609,9 +2992,8 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
     set({ skillCatalogLoading: true, skillCatalogError: undefined });
     try {
       await request.client.removeSkillFromCatalog(name);
-      const skillCatalog = await request.client.getSkillCatalog();
       if (!isCurrentClientRequest(request)) return false;
-      set({ skillCatalog, skillCatalogLoading: false, skillCatalogError: skillCatalog.error });
+      await refreshAffectedSkillCatalogs(set, get);
       return true;
     } catch (error) {
       if (!isCurrentClientRequest(request)) return false;
@@ -2662,9 +3044,8 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
     set({ skillCatalogLoading: true, skillCatalogError: undefined });
     try {
       await request.client.checkSkillCatalog(name);
-      const skillCatalog = await request.client.getSkillCatalog();
       if (!isCurrentClientRequest(request)) return false;
-      set({ skillCatalog, skillCatalogLoading: false, skillCatalogError: skillCatalog.error });
+      await refreshAffectedSkillCatalogs(set, get);
       return true;
     } catch (error) {
       if (!isCurrentClientRequest(request)) return false;
@@ -2678,51 +3059,15 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
     }
   },
 
-  refreshAgentSkillCatalog: async (agentId) => {
-    if (!agentId) return;
-    const request = captureClientRequest();
-    set((state) => ({
-      agentSkillCatalogLoadingByAgentId: {
-        ...state.agentSkillCatalogLoadingByAgentId,
-        [agentId]: true,
-      },
-      agentSkillCatalogErrorByAgentId: {
-        ...state.agentSkillCatalogErrorByAgentId,
-        [agentId]: undefined,
-      },
-    }));
-    try {
-      const catalog = await request.client.getSkillCatalog(agentId);
-      if (!isCurrentClientRequest(request)) return;
-      set((state) => ({
-        agentSkillCatalogByAgentId: {
-          ...state.agentSkillCatalogByAgentId,
-          [agentId]: catalog,
-        },
-        agentSkillCatalogLoadingByAgentId: {
-          ...state.agentSkillCatalogLoadingByAgentId,
-          [agentId]: false,
-        },
-      }));
-    } catch (error) {
-      if (!isCurrentClientRequest(request)) return;
-      const message = error instanceof Error ? error.message : String(error);
-      set((state) => ({
-        agentSkillCatalogLoadingByAgentId: {
-          ...state.agentSkillCatalogLoadingByAgentId,
-          [agentId]: false,
-        },
-        agentSkillCatalogErrorByAgentId: {
-          ...state.agentSkillCatalogErrorByAgentId,
-          [agentId]: message,
-        },
-      }));
-    }
-  },
+  refreshAgentSkillCatalog: (agentId, options) => agentId
+    ? refreshSkillCatalogResource(set, get, agentId, options)
+    : Promise.resolve(),
 
-  enableAgentSkill: async (agentId, name) => {
-    if (!agentId) return false;
+  enableAgentSkill: async (target, name) => {
+    if (!isCurrentManagementTarget(get(), target)) return false;
+    const { agentId } = target;
     const request = captureClientRequest();
+    const scopeKey = skillCatalogScopeKey(get(), agentId);
     set((state) => ({
       agentSkillCatalogLoadingByAgentId: {
         ...state.agentSkillCatalogLoadingByAgentId,
@@ -2735,21 +3080,11 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
     }));
     try {
       await request.client.enableAgentSkill(agentId, name);
-      const catalog = await request.client.getSkillCatalog(agentId);
-      if (!isCurrentClientRequest(request)) return false;
-      set((state) => ({
-        agentSkillCatalogByAgentId: {
-          ...state.agentSkillCatalogByAgentId,
-          [agentId]: catalog,
-        },
-        agentSkillCatalogLoadingByAgentId: {
-          ...state.agentSkillCatalogLoadingByAgentId,
-          [agentId]: false,
-        },
-      }));
+      if (!isCurrentClientRequest(request) || skillCatalogScopeKey(get(), agentId) !== scopeKey) return false;
+      await refreshAffectedSkillCatalogs(set, get, agentId);
       return true;
     } catch (error) {
-      if (!isCurrentClientRequest(request)) return false;
+      if (!isCurrentClientRequest(request) || skillCatalogScopeKey(get(), agentId) !== scopeKey) return false;
       const message = error instanceof Error ? error.message : String(error);
       set((state) => ({
         agentSkillCatalogLoadingByAgentId: {
@@ -2765,9 +3100,11 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
     }
   },
 
-  disableAgentSkill: async (agentId, name) => {
-    if (!agentId) return false;
+  disableAgentSkill: async (target, name) => {
+    if (!isCurrentManagementTarget(get(), target)) return false;
+    const { agentId } = target;
     const request = captureClientRequest();
+    const scopeKey = skillCatalogScopeKey(get(), agentId);
     set((state) => ({
       agentSkillCatalogLoadingByAgentId: {
         ...state.agentSkillCatalogLoadingByAgentId,
@@ -2780,21 +3117,11 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
     }));
     try {
       await request.client.disableAgentSkill(agentId, name);
-      const catalog = await request.client.getSkillCatalog(agentId);
-      if (!isCurrentClientRequest(request)) return false;
-      set((state) => ({
-        agentSkillCatalogByAgentId: {
-          ...state.agentSkillCatalogByAgentId,
-          [agentId]: catalog,
-        },
-        agentSkillCatalogLoadingByAgentId: {
-          ...state.agentSkillCatalogLoadingByAgentId,
-          [agentId]: false,
-        },
-      }));
+      if (!isCurrentClientRequest(request) || skillCatalogScopeKey(get(), agentId) !== scopeKey) return false;
+      await refreshAffectedSkillCatalogs(set, get, agentId);
       return true;
     } catch (error) {
-      if (!isCurrentClientRequest(request)) return false;
+      if (!isCurrentClientRequest(request) || skillCatalogScopeKey(get(), agentId) !== scopeKey) return false;
       const message = error instanceof Error ? error.message : String(error);
       set((state) => ({
         agentSkillCatalogLoadingByAgentId: {
@@ -2825,10 +3152,11 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
     }
   },
 
-  setCredential: async (profile, kind, material) => {
+  setCredential: async (profile, kind, material, options) => {
     const request = captureClientRequest();
+    const configSequence = ++runtimeConfigRequestSequence;
     try {
-      const result = await request.client.setCredential(profile, kind, material);
+      const result = await request.client.setCredential(profile, kind, material, options);
       if (!isCurrentClientRequest(request)) return undefined;
       if (result.profile) {
         set((state) => ({
@@ -2857,6 +3185,7 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
               : String(credentialResult.reason),
           });
         }
+        if (configSequence !== runtimeConfigRequestSequence) return;
         if (runtimeConfigResult.status === "fulfilled") {
           const runtimeConfig = runtimeConfigResult.value;
           set({ runtimeConfig, runtimeConfigError: runtimeConfig.error });
@@ -2891,6 +3220,7 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
 
   deleteCredential: async (profile) => {
     const request = captureClientRequest();
+    const configSequence = ++runtimeConfigRequestSequence;
     try {
       const result = await request.client.deleteCredential(profile);
       if (!isCurrentClientRequest(request)) return;
@@ -2916,6 +3246,7 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
               : String(credentialResult.reason),
           });
         }
+        if (configSequence !== runtimeConfigRequestSequence) return;
         if (runtimeConfigResult.status === "fulfilled") {
           const runtimeConfig = runtimeConfigResult.value;
           set({ runtimeConfig, runtimeConfigError: runtimeConfig.error });
@@ -2977,23 +3308,57 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
           const job = await request.client.getJob(jobId);
           if (!isCurrentClientRequest(request)) return;
           if (job.status === "completed") {
-            const [credentialStore, runtimeConfig, fetchedModelCatalog] = await Promise.all([
+            const reloadGeneration = job.result?.reload_generation ?? 0;
+            const [credentialResult, configResult] = await Promise.allSettled([
               request.client.listCredentials(),
-              request.client.getRuntimeConfig(),
-              request.client.refreshModels(),
+              observeRuntimeConfigReload(request, reloadGeneration),
             ]);
             if (!isCurrentClientRequest(request)) return;
-            const modelCatalog = freshModelCatalog(fetchedModelCatalog);
+            const current = get().codexDeviceLogin;
+            if (current.status !== "waiting" || current.jobId !== jobId) return;
+            set({ codexDeviceLogin: { status: "completed" } });
+            if (credentialResult.status === "fulfilled") {
+              set({
+                credentialStore: credentialResult.value,
+                credentialStoreError: credentialResult.value.error,
+              });
+            } else {
+              set({
+                credentialStoreError: credentialResult.reason instanceof Error
+                  ? credentialResult.reason.message
+                  : String(credentialResult.reason),
+              });
+            }
+            if (configResult.status === "rejected") {
+              set({
+                runtimeConfigError: configResult.reason instanceof Error
+                  ? configResult.reason.message
+                  : String(configResult.reason),
+              });
+              return;
+            }
+            const runtimeConfig = configResult.value;
+            const reload = runtimeConfig.reload;
+            const reloadError = runtimeConfig.error ?? (
+              reload && (reload.state === "failed" || reload.completedGeneration < reloadGeneration)
+                ? reload.lastError ?? "OAuth credentials were saved, but the configuration reload has not completed."
+                : undefined
+            );
             set({
-              codexDeviceLogin: { status: "completed" },
-              credentialStore,
-              credentialStoreError: undefined,
               runtimeConfig,
-              runtimeConfigError: runtimeConfig.error,
-              modelCatalog,
-              modelCatalogError: modelCatalog.error,
+              runtimeConfigError: reloadError,
             });
-            persistModelCatalog(runtimeConnectionConfig, modelCatalog);
+            if (reloadError) return;
+            try {
+              const modelCatalog = freshModelCatalog(await request.client.refreshModels());
+              if (!isCurrentClientRequest(request)) return;
+              set({ modelCatalog, modelCatalogError: modelCatalog.error });
+              persistModelCatalog(runtimeConnectionConfig, modelCatalog);
+            } catch (error) {
+              if (isCurrentClientRequest(request)) {
+                set({ modelCatalogError: error instanceof Error ? error.message : String(error) });
+              }
+            }
             return;
           }
           if (job.status === "failed") {
@@ -3085,100 +3450,7 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
     }
   },
 
-  ensureAgentSession: async (agentId, displayLevel) => {
-    if (!agentId) return;
-    return agentSessionRepository.runEnsureOnce(agentId, async () => {
-      try {
-        const trace = createRuntimeTrace("agent.open", { agentId, trigger: "agent.open" });
-        let session = get().sessionsByAgentId[agentId] ?? emptyAgentSession();
-        if (session.cacheStatus === "unchecked") {
-          const cacheSpan = startRuntimeSpan(trace, "cache.read");
-          set((state) => ({
-            sessionsByAgentId: {
-              ...state.sessionsByAgentId,
-              [agentId]: {
-                ...emptyAgentSession(),
-                ...state.sessionsByAgentId[agentId],
-                cacheStatus: "loading",
-                loading: !state.sessionsByAgentId[agentId]?.detail,
-              },
-            },
-          }));
-          const cached = await agentSessionRepository.restoreAgentCache(agentId);
-          startRuntimeSpan(trace, "ui.session_state_transition", {
-            state: cached ? "cache_hit/stale" : "cache_miss/refreshing",
-          }).end("ok");
-          cacheSpan.end("ok", { cacheHit: Boolean(cached) });
-        }
-
-        session = get().sessionsByAgentId[agentId] ?? emptyAgentSession();
-        const hasCachedContent = Boolean(session.detail && session.eventSeqs.length);
-        const freshOf = (ts?: number) => ts != null && Date.now() - ts < AGENT_VALIDATION_TTL_MS;
-        const eventsFresh = freshOf(session.eventsValidatedAt ?? session.lastValidatedAt);
-        const detailFresh = freshOf(session.detailValidatedAt ?? session.lastValidatedAt);
-        const fresh = eventsFresh && detailFresh;
-        if (hasCachedContent && fresh && get().globalStreamStatus === "streaming") {
-          if (session && missingBriefIdsForHydration(session).length > 0) {
-            agentSessionRepository.hydrateSession(agentId, displayLevel);
-          }
-          startRuntimeSpan(trace, "agent.validate", { reason: "fresh_stream" }).end("skipped");
-          return;
-        }
-        if (hasCachedContent) {
-          set((state) => ({
-            sessionsByAgentId: {
-              ...state.sessionsByAgentId,
-              [agentId]: {
-                ...state.sessionsByAgentId[agentId],
-                loading: true,
-                syncStatus: "refreshing",
-              },
-            },
-          }));
-          try {
-            await agentSessionRepository.catchUpEvents(agentId, displayLevel, trace);
-            if (!fresh) void get().refreshAgentState(agentId);
-            set((state) => ({
-              sessionsByAgentId: {
-                ...state.sessionsByAgentId,
-                [agentId]: {
-                  ...state.sessionsByAgentId[agentId],
-                  loading: false,
-                  syncStatus: get().globalStreamStatus === "streaming" ? "streaming" : "idle",
-                  contentStatus: "available",
-                  eventsValidatedAt: Date.now(),
-                  detailValidatedAt: Date.now(),
-                },
-              },
-            }));
-            startRuntimeSpan(trace, "ui.session_state_transition", {
-              state: `${get().sessionsByAgentId[agentId]?.contentStatus ?? "unknown"}/${
-                get().sessionsByAgentId[agentId]?.syncStatus ?? "idle"
-              }`,
-            }).end("ok");
-          } catch (error) {
-            set((state) => ({
-              sessionsByAgentId: {
-                ...state.sessionsByAgentId,
-                [agentId]: {
-                  ...state.sessionsByAgentId[agentId],
-                  loading: false,
-                  syncStatus: "error",
-                  error: error instanceof Error ? error.message : String(error),
-                },
-              },
-            }));
-          }
-          return;
-        }
-        await get().refreshAgentDetail(agentId, displayLevel, { trace, trigger: "agent.open" });
-      } finally {
-        agentSessionRepository.hydrateSelected(agentId, displayLevel);
-      }
-    });
-  },
-
-  refreshAgentDetail: async (agentId, displayLevel, options = {}) => {
+  refreshAgentDetail: async (agentId, options = {}) => {
     if (!agentId) {
       return;
     }
@@ -3190,15 +3462,25 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
         agentId,
         trigger: options.trigger ?? "manual.refresh",
       });
-    const span = startRuntimeSpan(trace, "agent.detail", { force: Boolean(options.force) });
-    const key = `${agentId}:${displayLevel}`;
+    const span = startRuntimeSpan(trace, "agent.detail", { retry: Boolean(options.retry) });
+    const key = agentId;
+    const resourceContextKey = agentResourceContext(get());
+    const expectedIncarnation = options.incarnation ?? get().bootstrap.agents.find((agent) => agent.id === agentId)?.incarnation;
     const existing = agentDetailRefreshInFlight.get(key);
-    if (existing?.generation === request.generation) {
+    if (existing?.generation === request.generation && existing.contextKey === resourceContextKey
+      && existing.incarnation === expectedIncarnation) {
       span.end("deduped");
       return existing.promise;
     }
     const sequence = (agentDetailRequestSequence.get(agentId) ?? 0) + 1;
     agentDetailRequestSequence.set(agentId, sequence);
+    const resourceSequence = nextAgentResourceReadId();
+    const isCurrentDetailRequest = () => {
+      const agent = get().bootstrap.agents.find((entry) => entry.id === agentId);
+      return isCurrentClientRequest(request) && agentDetailRequestSequence.get(agentId) === sequence
+        && agentResourceContext(get()) === resourceContextKey
+        && (expectedIncarnation === undefined || agent?.incarnation === undefined || agent.incarnation === expectedIncarnation);
+    };
     set((state) => ({
       sessionsByAgentId: {
         ...state.sessionsByAgentId,
@@ -3215,33 +3497,30 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
     let promise!: Promise<void>;
     promise = (async () => {
       try {
-        const detail = await request.client.getAgentDetail(agentId, displayLevel);
-        if (
-          !isCurrentClientRequest(request) ||
-          agentDetailRequestSequence.get(agentId) !== sequence
-        ) return;
-        set((state) => mergeAgentDetailIntoSession(state, agentId, detail, displayLevel));
+        const detail = await request.client.getAgentDetail(agentId);
+        if (!isCurrentDetailRequest()) return;
+        if (!detail.error && expectedIncarnation !== undefined && detail.agent.incarnation !== expectedIncarnation) {
+          throw new RuntimeHttpError("GET", `/agents/${agentId}/state`, 409,
+            "Agent identity changed.", "agent_incarnation_mismatch");
+        }
+        set((state) => mergeAgentDetailIntoSession(state, agentId, detail, resourceSequence));
         startRuntimeSpan(trace, "ui.session_state_transition", {
           state: `${get().sessionsByAgentId[agentId]?.contentStatus ?? "unknown"}/${
             get().sessionsByAgentId[agentId]?.syncStatus ?? "idle"
           }`,
         }).end(detail.error ? "error" : "ok");
-        await agentSessionRepository.loadTargetEventWindow(agentId, displayLevel);
-        if (
-          !isCurrentClientRequest(request) ||
-          agentDetailRequestSequence.get(agentId) !== sequence
-        ) return;
-        agentSessionRepository.hydrateSession(agentId, displayLevel);
-        agentSessionRepository.scheduleCacheWrite(agentId);
+        if (get().sessionsByAgentId[agentId]?.syncStatus === "reconnecting") {
+          // The detail fetch failed but the merge preserved the last-known-good
+          // detail: retry with bounded backoff instead of hydrating placeholder
+          // data, so the session recovers automatically once the API responds.
+          scheduleAgentDetailRetry(get, agentId);
+          span.end("error", { recovery: "last-known-good" });
+          return;
+        }
         clearAgentDetailRetry(agentId);
-        span.end(detail.error ? "error" : "ok", {
-          eventCount: detail.events?.length ?? 0,
-        });
+        span.end(detail.error ? "error" : "ok");
       } catch (error) {
-        if (
-          !isCurrentClientRequest(request) ||
-          agentDetailRequestSequence.get(agentId) !== sequence
-        ) return;
+        if (!isCurrentDetailRequest()) return;
         if (isProjectionBusyError(error)) {
           set((state) => ({
             sessionsByAgentId: {
@@ -3258,9 +3537,7 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
           return;
         }
         const currentSession = get().sessionsByAgentId[agentId];
-        const canRecover =
-          get().globalStreamStatus === "streaming" &&
-          Boolean(currentSession?.eventSeqs.length);
+        const canRecover = Boolean(currentSession?.eventSeqs.length);
         if (canRecover) {
           set((state) => ({
             sessionsByAgentId: {
@@ -3278,7 +3555,7 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
             },
           }));
           span.end("error", { recovery: true });
-          scheduleAgentDetailRetry(get, agentId, displayLevel);
+          scheduleAgentDetailRetry(get, agentId);
           return;
         }
         set((state) => ({
@@ -3302,155 +3579,79 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
         }
       }
     })();
-    agentDetailRefreshInFlight.set(key, { generation: request.generation, promise });
+    agentDetailRefreshInFlight.set(key, {
+      generation: request.generation, contextKey: resourceContextKey, incarnation: expectedIncarnation, promise,
+    });
     return promise;
   },
 
-  refreshAgentWorkItems: async (agentId) => {
-    if (!agentId || workItemRefreshInFlight.has(agentId)) return;
+  refreshAgentWorkItems: async (agentId, options = {}) => {
+    if (!agentId) return;
+    await refreshAgentResource(set, get, agentId, "workItems", options);
+  },
+
+  queryAgentRecentTasks: async (agentId, options = {}) => {
     const request = captureClientRequest();
-    workItemRefreshInFlight.add(agentId);
-    try {
-      const workItems = await request.client.getAgentWorkItems(agentId, { limit: 50 });
-      if (!isCurrentClientRequest(request)) return;
-      set((state) => mergeAgentWorkItemsIntoState(state, agentId, workItems));
-    } catch (error) {
-      if (!isCurrentClientRequest(request)) return;
-      set((state) => ({
-        sessionsByAgentId: {
-          ...state.sessionsByAgentId,
-          [agentId]: {
-            ...emptyAgentSession(),
-            ...state.sessionsByAgentId[agentId],
-            error: error instanceof Error ? error.message : String(error),
-          },
-        },
-      }));
-    } finally {
-      if (isCurrentClientRequest(request)) {
-        workItemRefreshInFlight.delete(agentId);
-      }
+    const tasks = await request.client.getAgentRecentTasks(agentId, options);
+    if (!isCurrentClientRequest(request) || options.signal?.aborted
+      || (options.incarnation !== undefined && get().bootstrap.agents.find((agent) => agent.id === agentId)?.incarnation !== options.incarnation)) {
+      throw new AgentResourceSupersededError(agentId, "recentTasks");
     }
+    return tasks;
   },
-
-  refreshAgentState: async (agentId) => {
-    if (!agentId || agentStateRefreshInFlight.has(agentId)) return;
+  queryAgentCompletedWorkItems: async (agentId, options = {}) => {
     const request = captureClientRequest();
-    agentStateRefreshInFlight.set(agentId, request.generation);
-    try {
-      const freshAgent = await request.client.getAgentState(agentId);
-      if (!isCurrentClientRequest(request)) return;
-      set((state) => mergeAgentStateIntoState(state, agentId, freshAgent));
-    } catch {
-      // Swallow — state refresh is best-effort; the next full detail refresh will recover.
-    } finally {
-      if (
-        isCurrentClientRequest(request) &&
-        agentStateRefreshInFlight.get(agentId) === request.generation
-      ) {
-        agentStateRefreshInFlight.delete(agentId);
-      }
+    const workItems = await request.client.getAgentWorkItems(agentId, { ...options, status: "terminal", limit: 50 });
+    const incarnation = get().bootstrap.agents.find((agent) => agent.id === agentId)?.incarnation
+      ?? get().sessionsByAgentId[agentId]?.detail?.agent.incarnation;
+    if (!isCurrentClientRequest(request) || options.signal?.aborted
+      || (options.incarnation !== undefined && incarnation !== undefined && incarnation !== options.incarnation)) {
+      throw new AgentResourceSupersededError(agentId, "completedWorkItems");
     }
+    return workItems;
+  },
+  queryAgentTimers: async (agentId, options = {}) => {
+    const request = captureClientRequest();
+    const timers = await request.client.getAgentTimers(agentId, options);
+    if (!isCurrentClientRequest(request) || options.signal?.aborted
+      || (options.incarnation !== undefined && get().bootstrap.agents.find((agent) => agent.id === agentId)?.incarnation !== options.incarnation)) {
+      throw new AgentResourceSupersededError(agentId, "timers");
+    }
+    return timers;
+  },
+  controlAgentTimer: (agentId, timerId, action, incarnation) =>
+    mutateAgentTimer(set, get, agentId, incarnation, (client) => client.controlAgentTimer(agentId, timerId, action)),
+  editAgentTimerContent: (agentId, timerId, patch, incarnation) =>
+    mutateAgentTimer(set, get, agentId, incarnation, (client) => client.editAgentTimerContent(agentId, timerId, patch)),
+
+  refreshAgentState: async (agentId, options = {}) => {
+    if (!agentId) return;
+    await refreshAgentResource(set, get, agentId, "state", options);
   },
 
-  retryBriefHydration: (agentId, briefId) => {
-    const displayLevel = get().displayLevelsByAgentId[agentId] ?? get().displayLevel;
-    const trace = createRuntimeTrace("object.hydration", {
-      agentId,
-      trigger: "brief.hydration.manual_retry",
-    });
-    startRuntimeSpan(trace, "object.hydration", {
-      resource: "brief",
-      retry: "manual",
-      idCount: 1,
-    }).end("ok");
-    agentSessionRepository.retryBriefHydration(agentId, briefId, displayLevel, trace);
-  },
-
-  loadAgentWorkItemDetail: async (agentId, workItemId) => {
+  loadAgentWorkItemDetail: async (agentId, workItemId, options = {}) => {
     if (!agentId || !workItemId) return;
-    const request = captureClientRequest();
-    const key = `${agentId}:${workItemId}`;
-    const cached = get().sessionsByAgentId[agentId]?.workItemDetailsById[workItemId];
-    if (cached?.workItem || cached?.loading || workItemDetailInFlight.has(key)) return;
-    workItemDetailInFlight.add(key);
-    setWorkItemDetailState(set, agentId, workItemId, { loading: true, error: undefined });
-    try {
-      const workItem = await request.client.getAgentWorkItem(agentId, workItemId);
-      if (!isCurrentClientRequest(request)) return;
-      setWorkItemDetailState(set, agentId, workItemId, { loading: false, workItem });
-    } catch (error) {
-      if (!isCurrentClientRequest(request)) return;
-      setWorkItemDetailState(set, agentId, workItemId, {
-        loading: false,
-        error: error instanceof Error ? error.message : String(error),
-      });
-    } finally {
-      if (isCurrentClientRequest(request)) {
-        workItemDetailInFlight.delete(key);
-      }
-    }
+    await refreshAgentObjectDetail(set, get, agentId, workItemId, "workItem", options);
   },
 
-  loadAgentTaskDetail: async (agentId, taskId, force) => {
+  loadAgentTaskDetail: async (agentId, taskId, force, options = {}) => {
     if (!agentId || !taskId) return;
-    const request = captureClientRequest();
-    const key = `${agentId}:${taskId}`;
-    const cached = get().sessionsByAgentId[agentId]?.taskDetailsById[taskId];
-    if (!force && (cached?.output || cached?.loading || taskDetailInFlight.has(key))) return;
-    taskDetailInFlight.add(key);
-    setTaskDetailState(set, agentId, taskId, { loading: !cached?.output, error: undefined });
-    try {
-      const [statusResult, outputResult] = await Promise.allSettled([
-        request.client.getTaskStatus(agentId, taskId),
-        request.client.getTaskOutput(agentId, taskId),
-      ]);
-      if (!isCurrentClientRequest(request)) return;
-      const status = statusResult.status === "fulfilled" ? statusResult.value : undefined;
-      const output = outputResult.status === "fulfilled" ? outputResult.value : undefined;
-      const error = statusResult.status === "rejected" && outputResult.status === "rejected"
-        ? (statusResult.reason instanceof Error ? statusResult.reason.message : String(statusResult.reason))
-        : undefined;
-      setTaskDetailState(set, agentId, taskId, { loading: false, status, output, error });
-    } catch (error) {
-      if (!isCurrentClientRequest(request)) return;
-      setTaskDetailState(set, agentId, taskId, {
-        loading: false,
-        error: error instanceof Error ? error.message : String(error),
-      });
-    } finally {
-      if (!isCurrentClientRequest(request)) {
-        return;
-      }
-      taskDetailInFlight.delete(key);
-      const selection = get().rightPanelView;
-      if (selection?.kind === "task_detail" && selection.agentId === agentId && selection.task.id === taskId) {
-        const detail = get().sessionsByAgentId[agentId]?.taskDetailsById[taskId];
-        if (detail) {
-          set({ rightPanelView: { ...selection, detailState: detail } });
-        }
-      }
-    }
+    await refreshAgentObjectDetail(set, get, agentId, taskId, "task", { ...options, force: force ?? options.force });
   },
 
-  loadAgentToolExecutionDetail: async (agentId, toolExecutionId, fallbackActivity) => {
+  loadAgentToolExecutionDetail: async (agentId, toolExecutionId, fallbackActivity, conversationRevision, options = {}) => {
     if (!agentId || !toolExecutionId) return;
-    const request = captureClientRequest();
-    const key = `${agentId}:${toolExecutionId}`;
-    const cached = get().sessionsByAgentId[agentId]?.toolExecutionDetailsById[toolExecutionId];
-    if (cached?.toolExecution || cached?.loading || toolExecutionDetailInFlight.has(key)) return;
-    toolExecutionDetailInFlight.add(key);
-    setToolExecutionDetailState(set, agentId, toolExecutionId, { loading: true, error: undefined });
     try {
-      const toolExecution = await request.client.getToolExecution(agentId, toolExecutionId);
-      if (!isCurrentClientRequest(request)) return;
-      setToolExecutionDetailState(set, agentId, toolExecutionId, { loading: false, toolExecution });
+      await refreshAgentObjectDetail(set, get, agentId, toolExecutionId, "toolExecution",
+        { ...options, throwOnError: true }, conversationRevision);
     } catch (error) {
-      if (!isCurrentClientRequest(request)) return;
       // If the tool execution record doesn't exist (e.g. historical events
       // without tool_execution_id), fall back to the activity inspector
       // which renders structured detail from the raw event payload.
-      if (fallbackActivity) {
+      if (fallbackActivity && error instanceof RuntimeHttpError && error.status === 404) {
+        const selection = get().rightPanelView;
+        if (selection?.kind !== "tool_execution_detail" || selection.agentId !== agentId
+          || selection.toolExecutionId !== toolExecutionId) return;
         set((state) => {
           const stack = state.rightPanelView ? [...state.rightPanelViewStack, state.rightPanelView] : state.rightPanelViewStack;
           return {
@@ -3461,118 +3662,24 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
         void hydrateInspectorActivityDetail(get, set, agentId, fallbackActivity);
         return;
       }
-      setToolExecutionDetailState(set, agentId, toolExecutionId, {
-        loading: false,
-        error: error instanceof Error ? error.message : String(error),
-      });
-    } finally {
-      if (!isCurrentClientRequest(request)) {
-        return;
-      }
-      toolExecutionDetailInFlight.delete(key);
-      const selection = get().rightPanelView;
-      if (selection?.kind === "tool_execution_detail" && selection.agentId === agentId && selection.toolExecutionId === toolExecutionId) {
-        const detail = get().sessionsByAgentId[agentId]?.toolExecutionDetailsById[toolExecutionId];
-        if (detail) {
-          set({ rightPanelView: { ...selection, detailState: detail } });
-        }
-      }
+      if (options.throwOnError) throw error;
     }
   },
 
-  loadOlderAgentEvents: async (agentId, displayLevel) => {
-    if (!agentId) return;
-    const session = get().sessionsByAgentId[agentId] ?? emptyAgentSession();
-    const history = semanticHistoryState(session, displayLevel);
-    if (history.loading || !history.hasOlder || history.cursorSeq == null) return;
-
-    const request = captureClientRequest();
-    set((state) => updateSemanticHistoryState(state, agentId, displayLevel, {
-      ...semanticHistoryState(state.sessionsByAgentId[agentId], displayLevel),
-      loading: true,
-      error: undefined,
-    }));
-
-    try {
-      const initialTimelineItemIds = semanticTimelineItemIds(session, displayLevel);
-      let cursorSeq = history.cursorSeq;
-      for (let pageCount = 0; pageCount < MAX_SEMANTIC_HISTORY_PAGES_PER_LOAD; pageCount += 1) {
-        const page = await request.client.getAgentEvents(agentId, {
-          beforeSeq: cursorSeq,
-          limit: 80,
-          order: "desc",
-        });
-        if (!isCurrentClientRequest(request)) return;
-
-        const nextCursorSeq = page.oldest_seq ?? undefined;
-        if (page.has_older && (nextCursorSeq == null || nextCursorSeq >= cursorSeq)) {
-          throw new Error("Agent semantic history page did not advance its cursor.");
-        }
-        set((state) =>
-          mergeEventPageIntoSession(
-            state,
-            agentId,
-            page.events ?? [],
-            page.oldest_seq ?? undefined,
-            page.has_older,
-            displayLevel,
-            {
-              eventLogEpoch: page.event_log_epoch,
-              historyDisplayLevel: displayLevel,
-              historyLoading: true,
-            },
-          ),
-        );
-        const current = get().sessionsByAgentId[agentId];
-        if (
-          semanticTimelineHasNewItem(current, displayLevel, initialTimelineItemIds) ||
-          !page.has_older ||
-          nextCursorSeq == null
-        ) {
-          break;
-        }
-        cursorSeq = nextCursorSeq;
-      }
-      if (!isCurrentClientRequest(request)) return;
-      set((state) => updateSemanticHistoryState(state, agentId, displayLevel, {
-        ...semanticHistoryState(state.sessionsByAgentId[agentId], displayLevel),
-        loading: false,
-        error: undefined,
-      }));
-      agentSessionRepository.hydrateSession(agentId, displayLevel);
-      agentSessionRepository.scheduleCacheWrite(agentId);
-    } catch (error) {
-      if (!isCurrentClientRequest(request)) return;
-      set((state) => ({
-        sessionsByAgentId: {
-          ...state.sessionsByAgentId,
-          [agentId]: {
-            ...emptyAgentSession(),
-            ...state.sessionsByAgentId[agentId],
-            semanticHistoryByDisplayLevel: {
-              ...state.sessionsByAgentId[agentId]?.semanticHistoryByDisplayLevel,
-              [displayLevel]: {
-                ...semanticHistoryState(state.sessionsByAgentId[agentId], displayLevel),
-                loading: false,
-                error: error instanceof Error ? error.message : String(error),
-              },
-            },
-          },
-        },
-      }));
-      throw error;
-    }
-  },
-
-  sendOperatorPrompt: async (agentId, text, displayLevel, attachments = []) => {
+  sendOperatorPrompt: async (agentId, text, attachments = [], expectedIncarnation) => {
     const prompt = text.trim();
     if (!agentId || (!prompt && attachments.length === 0)) {
       return;
     }
 
     const request = captureClientRequest();
+    // Tracked outside try so a failed enqueue can drop the local echo; left
+    // undefined when even the client id could not be generated.
+    let echoClientId: string | undefined;
+    const createdAt = new Date().toISOString();
     try {
       const clientId = generateUuid();
+      echoClientId = clientId;
       set((state) => {
         const rosterActivityByAgentId = touchRosterActivity(state.rosterActivityByAgentId, agentId, "operator", new Date().toISOString());
         if (rosterActivityByAgentId !== state.rosterActivityByAgentId) {
@@ -3588,19 +3695,24 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
               ...state.sessionsByAgentId[agentId],
               sendingPrompt: true,
               promptError: undefined,
-              detail: appendOptimisticOperatorPrompt(
-                state.sessionsByAgentId[agentId]?.detail ?? null,
-                state.bootstrap.agents.find((agent) => agent.id === agentId),
-                prompt,
-                clientId,
-                get().currentUser?.displayName,
-              ),
+              // Local echo: keep the sent prompt visible until the server
+              // conversation view carries it (pending input or turn input).
+              pendingOperatorPrompts: [
+                ...(state.sessionsByAgentId[agentId]?.pendingOperatorPrompts ?? []),
+                {
+                  clientId,
+                  text: prompt,
+                  senderName: get().currentUser?.displayName,
+                  createdAt,
+                  ...(attachments.length > 0 ? { attachmentCount: attachments.length } : {}),
+                },
+              ],
             },
           },
         };
       });
 
-      const { messageId } = await request.client.sendOperatorPrompt(agentId, prompt, attachments);
+      const { messageId } = await request.client.sendOperatorPrompt(agentId, prompt, attachments, expectedIncarnation);
       if (!isCurrentClientRequest(request)) return;
       scheduleBootstrapRefresh(get, 250);
       set((state) => ({
@@ -3611,17 +3723,14 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
             ...state.sessionsByAgentId[agentId],
             sendingPrompt: false,
             promptError: undefined,
-            detail: confirmOptimisticOperatorPrompt(
-              state.sessionsByAgentId[agentId]?.detail ?? null,
+            pendingOperatorPrompts: markPendingOperatorPromptConfirmed(
+              state.sessionsByAgentId[agentId]?.pendingOperatorPrompts ?? [],
               clientId,
               messageId,
             ),
           },
         },
       }));
-      if (!isAgentEventStreamActive(agentId, get().sessionsByAgentId[agentId]?.liveStatus)) {
-        void agentSessionRepository.catchUpEvents(agentId, displayLevel);
-      }
     } catch (error) {
       if (!isCurrentClientRequest(request)) return;
       const message = error instanceof Error ? error.message : String(error);
@@ -3633,11 +3742,37 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
             ...state.sessionsByAgentId[agentId],
             sendingPrompt: false,
             promptError: message,
+            // The composer keeps its draft on failure; the local echo
+            // must not duplicate a prompt that never reached the server.
+            pendingOperatorPrompts: (state.sessionsByAgentId[agentId]?.pendingOperatorPrompts ?? [])
+              .filter((entry) => entry.clientId !== echoClientId),
           },
         },
       }));
       throw error;
     }
+  },
+
+  pruneOperatorPrompts: (agentId, confirmedMessageIds) => {
+    if (!agentId) return;
+    const confirmed = new Set(confirmedMessageIds);
+    set((state) => {
+      const session = state.sessionsByAgentId[agentId];
+      const prompts = session?.pendingOperatorPrompts;
+      if (!prompts || prompts.length === 0) return {};
+      const retained = retainPendingOperatorPrompts(prompts, confirmed, Date.now());
+      if (retained === null) return {};
+      return {
+        sessionsByAgentId: {
+          ...state.sessionsByAgentId,
+          [agentId]: {
+            ...emptyAgentSession(),
+            ...session,
+            pendingOperatorPrompts: retained,
+          },
+        },
+      };
+    });
   },
 
   abortCurrentRun: async (agentId, runId) => {
@@ -3697,22 +3832,50 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
     }
   },
 
-  setAgentModel: async (agentId, model, displayLevel, reasoningEffort) => {
+  setAgentAcpModel: async (agentId, modelId) => {
+    const request = captureClientRequest();
+    await request.client.setAgentAcpModel(agentId, modelId);
+    if (isCurrentClientRequest(request)) {
+      if (!refreshSelectedAgentResources(agentId)) await get().refreshAgentState(agentId);
+    }
+  },
+
+  setAgentAcpThinkingLevel: async (agentId, thinkingLevel) => {
+    const request = captureClientRequest();
+    await request.client.setAgentAcpThinkingLevel(agentId, thinkingLevel);
+    if (isCurrentClientRequest(request)) {
+      if (!refreshSelectedAgentResources(agentId)) await get().refreshAgentState(agentId);
+    }
+  },
+
+  refreshAgentAcpModels: async (agentId) => {
+    const request = captureClientRequest();
+    await request.client.refreshAgentAcpModels(agentId);
+    if (isCurrentClientRequest(request)) {
+      if (!refreshSelectedAgentResources(agentId)) await get().refreshAgentState(agentId);
+    }
+  },
+
+  setAgentModel: async (agentId, model, reasoningEffort, serviceTier) => {
     if (!agentId || !model) return;
     const request = captureClientRequest();
     const previousAgent = get().sessionsByAgentId[agentId]?.detail?.agent;
     setSessionModelError(set, agentId, undefined);
     try {
-      const modelState = await request.client.setAgentModel(agentId, model, reasoningEffort);
+      const modelState = await request.client.setAgentModel(agentId, model, reasoningEffort, serviceTier);
       if (!isCurrentClientRequest(request)) return;
       set((state) =>
         updateAgentModelInState(state, agentId, {
           model: modelState?.active_model ?? modelState?.effective_model ?? model,
+          modelSelection: modelState?.effective_model,
+          runtimeDefaultModel: modelState?.runtime_default_model,
           modelSource: modelState?.source ?? "agent_override",
           modelReasoningEffort: modelState?.override_reasoning_effort ?? undefined,
+          modelServiceTier: modelState?.effective_service_tier ?? undefined,
+          modelServiceTierOverride: modelState?.override_service_tier ?? undefined,
         }),
       );
-      await get().refreshAgentDetail(agentId, displayLevel);
+      if (!refreshSelectedAgentResources(agentId)) await get().refreshAgentState(agentId);
     } catch (error) {
       if (!isCurrentClientRequest(request)) return;
       const message = error instanceof Error ? error.message : String(error);
@@ -3724,7 +3887,7 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
     }
   },
 
-  clearAgentModel: async (agentId, displayLevel) => {
+  clearAgentModel: async (agentId) => {
     if (!agentId) return;
     const request = captureClientRequest();
     const previousAgent = get().sessionsByAgentId[agentId]?.detail?.agent;
@@ -3735,11 +3898,15 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
       set((state) =>
         updateAgentModelInState(state, agentId, {
           model: modelState?.active_model ?? modelState?.effective_model ?? "runtime default",
+          modelSelection: modelState?.effective_model,
+          runtimeDefaultModel: modelState?.runtime_default_model,
           modelSource: modelState?.source ?? "runtime_default",
           modelReasoningEffort: modelState?.override_reasoning_effort ?? undefined,
+          modelServiceTier: modelState?.effective_service_tier ?? undefined,
+          modelServiceTierOverride: modelState?.override_service_tier ?? undefined,
         }),
       );
-      await get().refreshAgentDetail(agentId, displayLevel);
+      if (!refreshSelectedAgentResources(agentId)) await get().refreshAgentState(agentId);
     } catch (error) {
       if (!isCurrentClientRequest(request)) return;
       const message = error instanceof Error ? error.message : String(error);
@@ -3751,25 +3918,80 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
     }
   },
 
-  controlAgent: async (agentId, action) => {
-    if (!agentId) return;
+  controlAgent: async (target, action) => {
+    if (!isCurrentManagementTarget(get(), target)) return;
+    const { agentId } = target;
     const request = captureClientRequest();
+    const current = () => isCurrentClientRequest(request) && isCurrentManagementTarget(get(), target);
     try {
       await request.client.controlAgent(agentId, action);
-      if (!isCurrentClientRequest(request)) return;
+      if (!current()) return;
+      refreshSelectedAgentResources(agentId);
       await get().refreshBootstrap({ background: true });
     } catch (error) {
-      if (!isCurrentClientRequest(request)) return;
+      if (!current()) return;
       throw error;
     }
   },
-  renameAgent: async (agentId, name) => {
-    if (!agentId) return;
+  renameAgent: async (target, name) => {
+    if (!isCurrentManagementTarget(get(), target)) return;
+    const { agentId } = target;
     const request = captureClientRequest();
+    const current = () => isCurrentClientRequest(request) && isCurrentManagementTarget(get(), target);
     try {
-      await request.client.renameAgent(agentId, name);
-      if (!isCurrentClientRequest(request)) return;
-      await get().refreshAgentDetail(agentId, get().displayLevel, { force: true });
+      const detail = await request.client.renameAgent(agentId, name);
+      if (!current()) return;
+      if (detail?.identity?.incarnation !== undefined && detail.identity.incarnation !== target.incarnation) return;
+      const nextName = detail?.identity?.name === null ? undefined : (detail?.identity?.name ?? name.trim());
+      const nextCanRename = detail?.identity?.can_rename;
+      patchAgentAccessIdentity(agentId, {
+        name: nextName ?? null,
+        canRename: nextCanRename,
+        incarnation: detail?.identity?.incarnation,
+      });
+      set((state) => {
+        const patchSummary = (agent: AgentSummary): AgentSummary =>
+          agent.id === agentId
+            ? { ...agent, name: nextName, ...(nextCanRename !== undefined ? { canRename: nextCanRename } : {}) }
+            : agent;
+        const agents = state.bootstrap.agents.map(patchSummary);
+        const existingSession = state.sessionsByAgentId[agentId];
+        const sessionsByAgentId = existingSession?.detail
+          ? {
+              ...state.sessionsByAgentId,
+              [agentId]: {
+                ...existingSession,
+                detail: {
+                  ...existingSession.detail,
+                  agent: patchSummary(existingSession.detail.agent),
+                },
+              },
+            }
+          : state.sessionsByAgentId;
+        let foldedChanged = false;
+        const foldedEntries = Object.entries(state.foldedSubagentsByRootId).map(([rootId, entry]) => {
+          if (!entry.items.some((item) => item.agentId === agentId)) return [rootId, entry] as const;
+          foldedChanged = true;
+          return [
+            rootId,
+            {
+              ...entry,
+              items: entry.items.map((item) =>
+                item.agentId === agentId
+                  ? { ...item, name: nextName, ...(nextCanRename !== undefined ? { canRename: nextCanRename } : {}) }
+                  : item,
+              ),
+            },
+          ] as const;
+        });
+        return {
+          bootstrap: { ...state.bootstrap, agents },
+          sessionsByAgentId,
+          ...(foldedChanged ? { foldedSubagentsByRootId: Object.fromEntries(foldedEntries) } : {}),
+        };
+      });
+      if (!refreshSelectedAgentResources(agentId)) await get().refreshAgentState(agentId);
+      if (!current()) return;
       if (get().discovery.mode === "authoritative") {
         // The authoritative roster owns the displayed identity; one snapshot
         // refresh applies the new name (and any concurrent roster change).
@@ -3778,19 +4000,109 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
         await get().refreshBootstrap({ background: true });
       }
     } catch (error) {
-      if (!isCurrentClientRequest(request)) return;
+      if (!current()) return;
       throw error;
     }
   },
-  deleteAgent: async (agentId, cascadePrivateChildren = false) => {
-    if (!agentId) return;
+  loadFoldedSubagents: async (rootAgentId, options = {}) => {
+    if (!rootAgentId) return;
+    const existing = get().foldedSubagentsByRootId[rootAgentId];
+    if (existing?.loading) return;
+    const append = options.append === true;
+    const cursor = append ? (existing?.nextCursor ?? undefined) : undefined;
+    if (append && !cursor) return;
+    if (!append && !options.refresh && existing?.loaded && !existing.stale && !existing.error) return;
+    const requestRevision = existing?.revision ?? 0;
     const request = captureClientRequest();
+    set((state) => {
+      const current = state.foldedSubagentsByRootId[rootAgentId];
+      return {
+        foldedSubagentsByRootId: {
+          ...state.foldedSubagentsByRootId,
+          [rootAgentId]: {
+            items: current?.items ?? [],
+            nextCursor: current?.nextCursor ?? null,
+            loaded: current?.loaded ?? false,
+            stale: current?.stale ?? false,
+            revision: current?.revision ?? requestRevision,
+            loading: true,
+            error: undefined,
+          },
+        },
+      };
+    });
     try {
-      await request.client.deleteAgent(agentId, cascadePrivateChildren);
+      const page = await request.client.listAgentSubagents(rootAgentId, {
+        filter: "folded",
+        limit: options.limit ?? 20,
+        cursor,
+      });
       if (!isCurrentClientRequest(request)) return;
+      set((state) => {
+        const current = state.foldedSubagentsByRootId[rootAgentId];
+        const currentRevision = current?.revision ?? 0;
+        const invalidatedDuringFlight = currentRevision !== requestRevision;
+        const baseItems = append ? (current?.items ?? []) : [];
+        const seen = new Set(baseItems.map((item) => item.agentId));
+        const mergedItems = [
+          ...baseItems,
+          ...page.subagents.filter((item) => !seen.has(item.agentId)),
+        ];
+        return {
+          foldedSubagentsByRootId: {
+            ...state.foldedSubagentsByRootId,
+            [rootAgentId]: {
+              items: mergedItems,
+              nextCursor: page.nextCursor,
+              loading: false,
+              loaded: true,
+              stale: invalidatedDuringFlight,
+              revision: currentRevision,
+              error: undefined,
+            },
+          },
+        };
+      });
+    } catch (error) {
+      if (!isCurrentClientRequest(request)) return;
+      const message = error instanceof Error ? error.message : String(error);
+      set((state) => {
+        const current = state.foldedSubagentsByRootId[rootAgentId];
+        return {
+          foldedSubagentsByRootId: {
+            ...state.foldedSubagentsByRootId,
+            [rootAgentId]: {
+              items: current?.items ?? [],
+              nextCursor: current?.nextCursor ?? null,
+              loading: false,
+              loaded: current?.loaded ?? false,
+              stale: current?.stale ?? false,
+              revision: current?.revision ?? requestRevision,
+              error: message,
+            },
+          },
+        };
+      });
+    }
+  },
+  clearFoldedSubagentsForRoot: (rootAgentId) => {
+    set((state) => {
+      if (!(rootAgentId in state.foldedSubagentsByRootId)) return state;
+      const next = { ...state.foldedSubagentsByRootId };
+      delete next[rootAgentId];
+      return { foldedSubagentsByRootId: next };
+    });
+  },
+  deleteAgent: async (target, cascadeSupervisedChildren = true) => {
+    if (!isCurrentManagementTarget(get(), target)) return false;
+    const { agentId } = target;
+    const request = captureClientRequest();
+    const current = () => isCurrentClientRequest(request) && isCurrentManagementTarget(get(), target);
+    try {
+      await request.client.deleteAgent(agentId, cascadeSupervisedChildren);
+      if (!current()) return false;
       await agentSessionRepository.deleteCachedSession(agentId);
-      globalSyncCoordinator.unregister(agentId);
-      stopAgentEventStream(agentId, set);
+      if (!current()) return false;
       set((state) => {
         const sessionsByAgentId = { ...state.sessionsByAgentId };
         const rosterActivityByAgentId = { ...state.rosterActivityByAgentId };
@@ -3800,9 +4112,34 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
           currentRemoteKey(runtimeConnectionConfig),
           rosterActivityByAgentId,
         );
+        let foldedChanged = false;
+        const nextFolded: Record<string, FoldedSubagentsState> = {};
+        for (const [rootId, entry] of Object.entries(state.foldedSubagentsByRootId)) {
+          if (rootId === agentId) {
+            foldedChanged = true;
+            continue;
+          }
+          const filteredItems = entry.items.filter((item) => item.agentId !== agentId);
+          if (filteredItems.length !== entry.items.length) {
+            foldedChanged = true;
+            nextFolded[rootId] = {
+              ...entry,
+              items: filteredItems,
+              stale: true,
+              revision: (entry.revision ?? 0) + 1,
+            };
+          } else {
+            nextFolded[rootId] = entry;
+          }
+        }
         return {
+          selectedAgentId: "",
+          route: "dashboard",
+          rightPanelView: undefined,
+          rightPanelViewStack: [],
           sessionsByAgentId,
           rosterActivityByAgentId,
+          ...(foldedChanged ? { foldedSubagentsByRootId: nextFolded } : {}),
         };
       });
       if (get().discovery.mode === "authoritative") {
@@ -3810,99 +4147,19 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
         // applies the deletion (and any concurrent roster change) atomically.
         globalSyncCoordinator.refreshRoster(get, set);
       } else {
-        await get().refreshBootstrap({ background: true });
+        void get().refreshBootstrap({ background: true });
       }
-      // If we deleted the currently selected agent, clean up and reset to dashboard
-      // so the UI doesn't stay on a stale agent page that errors on refresh.
-      if (get().selectedAgentId === agentId) {
-        set({
-          selectedAgentId: "",
-          route: "dashboard",
-          rightPanelView: undefined,
-          rightPanelViewStack: [],
-        });
-      }
+      return true;
     } catch (error) {
-      if (!isCurrentClientRequest(request)) return;
+      if (!current()) return false;
       throw error;
     }
   },
 
-  // Agent-scoped SSE is intentionally retained only for Debug inspector compatibility.
-  startAgentEventStream: (agentId, displayLevel) => {
-    if (!agentId) return;
-    stopAgentEventStream(agentId, set);
-    const request = captureClientRequest();
-    const session = get().sessionsByAgentId[agentId] ?? emptyAgentSession();
-    if (session.detail?.error) return;
-
-    const reconnectAttempt = session.reconnectAttempt ?? 0;
-    setStreamState(set, agentId, reconnectAttempt > 0 ? "reconnecting" : "connecting", {
-      reconnectAttempt,
-      error: undefined,
-    });
-    const subscription = request.client.streamAgentEvents(agentId, {
-      afterSeq: highestSeq(session.eventSeqs) ?? session.newestSeq ?? 0,
-      limit: 100,
-      onOpen: () => {
-        if (!isCurrentClientRequest(request)) return;
-        markStreamActivity(set, agentId);
-        setStreamState(set, agentId, reconnectAttempt > 0 ? "recovering" : "streaming", {
-          reconnectAttempt: 0,
-          error: undefined,
-        });
-        scheduleStaleWatchdog(get, set, agentId, displayLevel);
-        if (reconnectAttempt > 0) {
-          setAgentLiveStatus(set, agentId, "streaming");
-        }
-      },
-      onActivity: () => {
-        if (!isCurrentClientRequest(request)) return;
-        markStreamActivity(set, agentId);
-        scheduleStaleWatchdog(get, set, agentId, displayLevel);
-      },
-      onEvent: (event) => {
-        if (!isCurrentClientRequest(request)) return;
-        markStreamActivity(set, agentId);
-        globalSyncCoordinator.enqueueStreamEvent(set, agentId, event);
-      },
-      onClose: () => {
-        if (isCurrentClientRequest(request)) {
-          scheduleStreamReconnect(get, set, agentId, displayLevel, "event stream closed");
-        }
-      },
-      onError: (error) => {
-        if (isCurrentClientRequest(request)) {
-          scheduleStreamReconnect(get, set, agentId, displayLevel, error.message);
-        }
-      },
-    });
-    if (!subscription) {
-      setAgentLiveStatus(set, agentId, "idle");
-      return;
-    }
-    activeEventStreams.set(agentId, subscription);
-  },
-
-  stopAgentEventStream: (agentId) => {
-    if (!agentId) return;
-    stopAgentEventStream(agentId, set);
-  },
-  startGlobalEventStream: () => {
-    globalSyncCoordinator.start(get, set);
-  },
-  stopGlobalEventStream: () => {
-    globalSyncCoordinator.stop(set);
-  },
-  registerAgentForEvents: (agentId) => {
-    globalSyncCoordinator.register(get, set, agentId);
-  },
-  unregisterAgentForEvents: (agentId) => {
-    globalSyncCoordinator.unregister(agentId);
-  },
   retryAgentSync: (agentId) => {
     if (!agentId) return;
     globalSyncCoordinator.retryAgentSync(get, set, agentId);
+    void get().refreshAgentState(agentId);
   },
   });
 });
@@ -3944,69 +4201,22 @@ function installResumeReconciliationListeners(): ResumeReconciliationCoordinator
       hiddenAt != null &&
       Date.now() - hiddenAt >= RESUME_RECONCILIATION_THRESHOLD_MS
     ) {
-      coordinator.schedule();
+      scheduleReconciliation();
     }
     hiddenAt = undefined;
   };
   const schedulePageShow = (event: PageTransitionEvent) => {
-    if (event.persisted) coordinator.schedule();
+    if (event.persisted) scheduleReconciliation();
   };
-  const scheduleOnline = () => coordinator.schedule();
+  const scheduleReconciliation = () => {
+    markResumeReconciliationScheduled();
+    coordinator.schedule();
+  };
+  const scheduleOnline = () => scheduleReconciliation();
   document.addEventListener("visibilitychange", scheduleIfVisible);
   window.addEventListener("pageshow", schedulePageShow);
   window.addEventListener("online", scheduleOnline);
   return coordinator;
-}
-
-function emptyTimelineEventsState(): TimelineEventsState {
-  return {
-    eventsBySeq: {},
-    eventSeqs: [],
-    hasOlder: false,
-    loading: false,
-    loadingOlder: false,
-  };
-}
-
-export function mergeTimelineEventPage(
-  current: TimelineEventsState,
-  incomingEvents: StreamEventEnvelopeDto[],
-  eventLogEpoch: string | undefined,
-  hasOlder: boolean,
-  append: boolean,
-): TimelineEventsState {
-  const epochChanged = Boolean(
-    eventLogEpoch
-    && current.eventLogEpoch
-    && eventLogEpoch !== current.eventLogEpoch,
-  );
-  const base = !append || epochChanged ? emptyTimelineEventsState() : current;
-  const eventsBySeq = { ...base.eventsBySeq };
-  for (const event of incomingEvents) {
-    if (event.event_seq == null) continue;
-    if (eventLogEpoch && event.event_log_epoch && event.event_log_epoch !== eventLogEpoch) continue;
-    const existing = eventsBySeq[event.event_seq];
-    if (existing && timelineEventIdentity(existing) !== timelineEventIdentity(event)) {
-      return mergeTimelineEventPage(emptyTimelineEventsState(), incomingEvents, eventLogEpoch, hasOlder, false);
-    }
-    eventsBySeq[event.event_seq] = event;
-  }
-  const eventSeqs = Object.keys(eventsBySeq).map(Number).sort((left, right) => left - right);
-  return {
-    eventLogEpoch: eventLogEpoch || base.eventLogEpoch,
-    eventsBySeq,
-    eventSeqs,
-    oldestSeq: eventSeqs[0],
-    newestSeq: eventSeqs.at(-1),
-    hasOlder,
-    loading: false,
-    loadingOlder: false,
-    error: undefined,
-  };
-}
-
-function timelineEventIdentity(event: { id?: string; type?: string; event_seq?: number }): string {
-  return `${event.event_seq ?? ""}:${event.id ?? ""}:${event.type ?? ""}`;
 }
 
 type StoreSet = (
@@ -4020,7 +4230,6 @@ type StoreSet = (
 function scheduleAgentDetailRetry(
   get: () => RuntimeStoreState,
   agentId: string,
-  displayLevel: DisplayLevel,
 ): void {
   if (agentDetailRetryTimers.has(agentId)) return;
   const attempt = agentDetailRetryAttempts.get(agentId) ?? 0;
@@ -4029,7 +4238,7 @@ function scheduleAgentDetailRetry(
   agentDetailRetryAttempts.set(agentId, attempt + 1);
   const timer = window.setTimeout(() => {
     agentDetailRetryTimers.delete(agentId);
-    void get().refreshAgentDetail(agentId, displayLevel, { force: true });
+    void get().refreshAgentDetail(agentId, { retry: true });
   }, delay);
   agentDetailRetryTimers.set(agentId, timer);
 }
@@ -4041,29 +4250,77 @@ function clearAgentDetailRetry(agentId: string): void {
   agentDetailRetryAttempts.delete(agentId);
 }
 
-
-function stopAgentEventStream(agentId: string, set?: StoreSet): void {
-  if (set) globalSyncCoordinator.stopBatchingAgent(set, agentId);
-  activeEventStreams.get(agentId)?.close();
-  activeEventStreams.delete(agentId);
-  const timer = reconnectTimers.get(agentId);
-  if (timer != null) {
-    window.clearTimeout(timer);
-    reconnectTimers.delete(agentId);
-  }
-  const staleTimer = staleTimers.get(agentId);
-  if (staleTimer != null) {
-    window.clearTimeout(staleTimer);
-    staleTimers.delete(agentId);
-  }
+function scheduleAgentSkillCatalogRetry(get: () => RuntimeStoreState, agentId: string, scopeKey: string): void {
+  if (agentSkillCatalogRetryTimers.has(agentId)) return;
+  const attempt = agentSkillCatalogRetryAttempts.get(agentId) ?? 0;
+  if (attempt >= AGENT_SKILL_CATALOG_RETRY_DELAYS_MS.length) return;
+  agentSkillCatalogRetryAttempts.set(agentId, attempt + 1);
+  armAgentSkillCatalogRetry(
+    get,
+    agentId,
+    AGENT_SKILL_CATALOG_RETRY_DELAYS_MS[attempt] + retryJitterMs(),
+    scopeKey,
+  );
 }
 
+function armAgentSkillCatalogRetry(get: () => RuntimeStoreState, agentId: string, delayMs: number, scopeKey: string): void {
+  const timer = window.setTimeout(() => {
+    agentSkillCatalogRetryTimers.delete(agentId);
+    if (skillCatalogScopeKey(get(), agentId) !== scopeKey) {
+      clearAgentSkillCatalogRetry(agentId);
+      return;
+    }
+    const discovery = get().discovery;
+    if (discovery.mode === "authoritative" && discovery.freshness !== "fresh") {
+      // Discovery down: pause without fetching or consuming another attempt
+      // so the retry resumes once a fresh roster snapshot settles.
+      armAgentSkillCatalogRetry(
+        get,
+        agentId,
+        AGENT_SKILL_CATALOG_RETRY_DELAYS_MS[AGENT_SKILL_CATALOG_RETRY_DELAYS_MS.length - 1] + retryJitterMs(),
+        scopeKey,
+      );
+      return;
+    }
+    void get().refreshAgentSkillCatalog(agentId);
+  }, delayMs);
+  agentSkillCatalogRetryTimers.set(agentId, timer);
+}
+
+function clearAgentSkillCatalogRetry(agentId: string): void {
+  const timer = agentSkillCatalogRetryTimers.get(agentId);
+  if (timer != null) window.clearTimeout(timer);
+  agentSkillCatalogRetryTimers.delete(agentId);
+  agentSkillCatalogRetryAttempts.delete(agentId);
+}
+
+function retryJitterMs(): number {
+  return Math.floor(Math.random() * 500);
+}
 function hydrateInspectorActivityDetail(
   get: () => RuntimeStoreState,
   set: StoreSet,
   agentId: string,
   activity: AgentTimelineActivity,
 ): void {
+  if (activity.messageId) {
+    const request = captureClientRequest();
+    setInspectorActivityDetailState(set, agentId, activity.id, { loading: true, error: undefined });
+    void request.client.getAgentMessagesBatch(agentId, [activity.messageId]).then((response) => {
+      if (!isCurrentClientRequest(request)) return;
+      const message = response.messages?.find((item) => item.id === activity.messageId);
+      if (!message) throw new Error(i18next.t("agentPage.eventUnavailable"));
+      set((state) => {
+        const selected = state.rightPanelView;
+        if (selected?.kind !== "activity_inspector" || selected.agentId !== agentId || selected.activity.id !== activity.id) return {};
+        return { rightPanelView: { ...selected, activity: hydrateInputActivity(activity, message), detailState: { loading: false } } };
+      });
+    }).catch((error) => {
+      if (!isCurrentClientRequest(request)) return;
+      setInspectorActivityDetailState(set, agentId, activity.id, { loading: false, error: error instanceof Error ? error.message : String(error) });
+    });
+    return;
+  }
   const refs = inspectorDetailRefs(activity);
   if (!refs.toolExecutionId && !refs.taskId) return;
 
@@ -4232,98 +4489,6 @@ function firstStringField(record: Record<string, unknown> | undefined, keys: str
   }
   return undefined;
 }
-
-function setAgentLiveStatus(set: StoreSet, agentId: string, liveStatus: AgentLiveStatus): void {
-  setStreamState(set, agentId, liveStatus);
-}
-
-function setStreamState(
-  set: StoreSet,
-  agentId: string,
-  liveStatus: AgentLiveStatus,
-  updates: Partial<AgentSessionState> = {},
-): void {
-  set((state) => ({
-    sessionsByAgentId: {
-      ...state.sessionsByAgentId,
-      [agentId]: {
-        ...emptyAgentSession(),
-        ...state.sessionsByAgentId[agentId],
-        liveStatus,
-        ...updates,
-      },
-    },
-  }));
-}
-
-function markStreamActivity(set: StoreSet, agentId: string): void {
-  set((state) => ({
-    sessionsByAgentId: {
-      ...state.sessionsByAgentId,
-      [agentId]: {
-        ...emptyAgentSession(),
-        ...state.sessionsByAgentId[agentId],
-        lastStreamActivityAt: new Date().toISOString(),
-      },
-    },
-  }));
-}
-
-function scheduleStaleWatchdog(
-  get: () => RuntimeStoreState,
-  set: StoreSet,
-  agentId: string,
-  displayLevel: DisplayLevel,
-): void {
-  const existing = staleTimers.get(agentId);
-  if (existing != null) window.clearTimeout(existing);
-  const timer = window.setTimeout(() => {
-    if (!activeEventStreams.has(agentId)) return;
-    globalSyncCoordinator.flushStreamEvents(set, agentId);
-    setStreamState(set, agentId, "stale", { error: "event stream is stale; reconnecting" });
-    activeEventStreams.get(agentId)?.close();
-    activeEventStreams.delete(agentId);
-    scheduleStreamReconnect(get, set, agentId, displayLevel, "event stream idle timeout");
-  }, STREAM_STALE_TIMEOUT_MS);
-  staleTimers.set(agentId, timer);
-}
-
-function scheduleStreamReconnect(
-  get: () => RuntimeStoreState,
-  set: StoreSet,
-  agentId: string,
-  displayLevel: DisplayLevel,
-  reason: string,
-): void {
-  globalSyncCoordinator.flushStreamEvents(set, agentId);
-  activeEventStreams.get(agentId)?.close();
-  activeEventStreams.delete(agentId);
-  const staleTimer = staleTimers.get(agentId);
-  if (staleTimer != null) {
-    window.clearTimeout(staleTimer);
-    staleTimers.delete(agentId);
-  }
-  if (reconnectTimers.has(agentId)) return;
-
-  const attempt = (get().sessionsByAgentId[agentId]?.reconnectAttempt ?? 0) + 1;
-  const delay = reconnectDelayMs(attempt);
-  setStreamState(set, agentId, "reconnecting", {
-    reconnectAttempt: attempt,
-    error: reason,
-  });
-  const timer = window.setTimeout(() => {
-    reconnectTimers.delete(agentId);
-    get().startAgentEventStream(agentId, displayLevel);
-  }, delay);
-  reconnectTimers.set(agentId, timer);
-}
-
-function reconnectDelayMs(attempt: number): number {
-  const exponential = Math.min(STREAM_RECONNECT_MAX_MS, STREAM_RECONNECT_BASE_MS * 2 ** Math.max(0, attempt - 1));
-  const jitter = Math.floor(Math.random() * 500);
-  return exponential + jitter;
-}
-
 function setSessionModelError(set: StoreSet, agentId: string, error: string | undefined): void {
   set((state) => ({
     sessionsByAgentId: {
@@ -4337,11 +4502,11 @@ function setSessionModelError(set: StoreSet, agentId: string, error: string | un
   }));
 }
 
-function scheduleBootstrapRefresh(get: () => RuntimeStoreState, delayMs = 1_000): void {
+function scheduleBootstrapRefresh(get: () => RuntimeStoreState, delayMs = 1_000, options: BootstrapRefreshOptions = {}): void {
   if (bootstrapRefreshTimer != null) return;
-  bootstrapRefreshTimer = window.setTimeout(() => {
+  bootstrapRefreshTimer = globalThis.setTimeout(() => {
     bootstrapRefreshTimer = undefined;
-    void get().refreshBootstrap({ background: true });
+    void get().refreshBootstrap({ ...options, background: true });
   }, delayMs);
 }
 
@@ -4376,7 +4541,7 @@ async function pollSkillInstallJob(
       if (!isCurrentClientRequest(request)) return;
       if (job.status === "completed") {
         updateSkillInstallJob(set, jobId, "completed", undefined, job.summary);
-        await get().refreshSkillCatalog();
+        await refreshAffectedSkillCatalogs(set, get);
         return;
       }
       if (job.status === "failed") {
@@ -4427,6 +4592,109 @@ async function pollTemplateSyncJob(
   throw new Error("Timed out waiting for template remote source sync.");
 }
 
+const AGENT_BOOTSTRAP_POLL_INTERVAL_MS = 1_000;
+const AGENT_BOOTSTRAP_POLL_TIMEOUT_MS = 120_000;
+
+function isCurrentAgentCreation(
+  get: () => RuntimeStoreState,
+  request: AgentCreationRequest,
+  agentId: string,
+  progress: AgentCreationProgress,
+): boolean {
+  return isCurrentAgentCreationRequest(get, request) && get().agentCreations[agentId]?.creation === progress.creation;
+}
+
+async function reconcileAgentCreation(
+  set: StoreSet,
+  get: () => RuntimeStoreState,
+  request: AgentCreationRequest,
+  agentId: string,
+  progress: AgentCreationProgress,
+  observationEnded = false,
+): Promise<void> {
+  if (!isCurrentAgentCreation(get, request, agentId, progress)) return;
+  const observationRevision = get().agentCreations[agentId].observationRevision + 1;
+  set((state) => ({ agentCreations: {
+    ...state.agentCreations,
+    [agentId]: { ...state.agentCreations[agentId], observationRevision },
+  } }));
+  const current = () => isCurrentAgentCreation(get, request, agentId, progress)
+    && get().agentCreations[agentId]?.observationRevision === observationRevision;
+  try {
+    const detail = await request.client.getAgentIdentity(agentId);
+    if (!current()) return;
+    if (!validCreationIdentity(detail.identity, agentId)
+      || detail.identity.incarnation !== progress.creation.identity.incarnation) {
+      set((state) => {
+        const agentCreations = { ...state.agentCreations };
+        delete agentCreations[agentId];
+        return { agentCreations };
+      });
+      return;
+    }
+    const bootstrap = detail.bootstrap ?? undefined;
+    const status = bootstrapProgress(bootstrap);
+    set((state) => ({
+      agentCreations: {
+        ...state.agentCreations,
+        [agentId]: {
+          creation: progress.creation,
+          observationRevision,
+          bootstrap,
+          status: observationEnded && status === "initializing" ? "uncertain" : status,
+        },
+      },
+    }));
+  } catch {
+    if (!current()) return;
+    set((state) => ({
+      agentCreations: {
+        ...state.agentCreations,
+        [agentId]: { ...state.agentCreations[agentId], status: "uncertain" },
+      },
+    }));
+  }
+}
+
+async function observeAgentCreation(
+  set: StoreSet,
+  get: () => RuntimeStoreState,
+  request: AgentCreationRequest,
+  agentId: string,
+  progress: AgentCreationProgress,
+): Promise<void> {
+  const refreshRoster = async () => {
+    if (!isCurrentAgentCreation(get, request, agentId, progress)) return;
+    if (get().discovery.mode === "authoritative") globalSyncCoordinator.refreshRoster(get, set);
+    else await get().refreshBootstrap({ background: true });
+  };
+  // Roster availability and initialization observation are independent.
+  void refreshRoster().catch(() => undefined);
+  const jobId = progress.creation.receipt.job_id;
+  if (progress.creation.receipt.stage !== "provisioning" || !jobId) {
+    if (progress.creation.receipt.stage === "provisioning") {
+      await reconcileAgentCreation(set, get, request, agentId, progress, true);
+    }
+    return;
+  }
+  const deadline = Date.now() + AGENT_BOOTSTRAP_POLL_TIMEOUT_MS;
+  while (Date.now() < deadline) {
+    if (!isCurrentAgentCreation(get, request, agentId, progress)) return;
+    await new Promise((resolve) => globalThis.setTimeout(resolve, AGENT_BOOTSTRAP_POLL_INTERVAL_MS));
+    if (!isCurrentAgentCreation(get, request, agentId, progress)) return;
+    try {
+      const job = await request.client.getJob(jobId);
+      if (!isCurrentAgentCreation(get, request, agentId, progress)) return;
+      if (job.status === "completed" || job.status === "failed") break;
+    } catch {
+      // Jobs are volatile; detail's durable bootstrap is authoritative.
+      break;
+    }
+  }
+  await reconcileAgentCreation(set, get, request, agentId, progress, true);
+  void refreshRoster().catch(() => undefined);
+}
+
 function updateSkillInstallJob(
   set: StoreSet,
   jobId: string,
@@ -4470,13 +4738,18 @@ function mergeAgentIntoBootstrap(bootstrap: RuntimeBootstrap, updatedAgent: Agen
 
 function mergeAgentWorkItemsIntoState(state: RuntimeStoreState, agentId: string, workItems: WorkItemSummary[]): Partial<RuntimeStoreState> {
   const session = state.sessionsByAgentId[agentId] ?? emptyAgentSession();
+  const stateOwnsFocus = session.resourceRefresh?.state?.dataRequestId !== undefined;
+  // Compatibility list reads cannot replace an authoritative active snapshot.
+  if (stateOwnsFocus) return {};
   const detail = session.detail
     ? {
         ...session.detail,
-        agent: patchAgentWorkItems(session.detail.agent, workItems),
+        agent: patchAgentWorkItems(session.detail.agent, workItems, stateOwnsFocus),
       }
     : session.detail;
-  const agents = state.bootstrap.agents.map((agent) => (agent.id === agentId ? patchAgentWorkItems(agent, workItems) : agent));
+  const agents = state.bootstrap.agents.map((agent) => (
+    agent.id === agentId ? patchAgentWorkItems(agent, workItems, stateOwnsFocus) : agent
+  ));
 
   return {
     bootstrap: sortBootstrapAgents(
@@ -4493,38 +4766,82 @@ function mergeAgentWorkItemsIntoState(state: RuntimeStoreState, agentId: string,
         ...emptyAgentSession(),
         ...session,
         detail,
+        workItemsSnapshot: workItems,
       },
     },
   };
 }
 
-function patchAgentWorkItems(agent: AgentSummary, workItems: WorkItemSummary[]): AgentSummary {
-  const currentWork = workItems.find((item) => item.current);
+function patchAgentWorkItems(agent: AgentSummary, workItems: WorkItemSummary[], stateOwnsFocus = false): AgentSummary {
+  const focusId = agent.currentWorkItemId === null ? undefined : agent.currentWorkItemId ?? agent.currentWork?.id;
+  const currentWork = stateOwnsFocus
+    ? workItems.find((item) => item.id === focusId)
+      ?? (agent.currentWork?.id === focusId ? agent.currentWork : undefined)
+    : workItems.find((item) => item.current);
   return {
     ...agent,
     currentWork,
-    workItems,
+    workItems: workItems.map((item) => ({ ...item, current: item.id === currentWork?.id })),
   };
+}
+
+function preserveResourceOwnedAgent(
+  incoming: AgentSummary,
+  cached: AgentSummary,
+  resources: AgentSessionState["resourceRefresh"],
+  afterSequence = 0,
+): AgentSummary {
+  let agent = (resources?.state?.dataRequestId ?? 0) > afterSequence
+    ? {
+        ...cached,
+        name: incoming.name,
+        canRename: incoming.canRename,
+        lastBrief: incoming.lastBrief || cached.lastBrief,
+        ...(incoming.latestBriefAt !== undefined ? { latestBriefAt: incoming.latestBriefAt } : cached.latestBriefAt !== undefined ? { latestBriefAt: cached.latestBriefAt } : {}),
+        ...(incoming.lifecycleAttachment !== undefined ? { lifecycleAttachment: incoming.lifecycleAttachment } : {}),
+        ...(incoming.directSupervisorAgentId !== undefined ? { directSupervisorAgentId: incoming.directSupervisorAgentId } : {}),
+        ...(incoming.rootSupervisorAgentId !== undefined ? { rootSupervisorAgentId: incoming.rootSupervisorAgentId } : {}),
+        ...(incoming.operatorAttention !== undefined ? { operatorAttention: incoming.operatorAttention } : {}),
+        ...(incoming.foldedSubagentCount !== undefined ? { foldedSubagentCount: incoming.foldedSubagentCount } : {}),
+      }
+    : incoming;
+  if ((resources?.workItems?.dataRequestId ?? 0) > afterSequence) {
+    agent = patchAgentWorkItems(agent, cached.workItems ?? [], true);
+  }
+  return agent;
 }
 
 function mergeAgentStateIntoState(state: RuntimeStoreState, agentId: string, freshAgent: AgentSummary): Partial<RuntimeStoreState> {
   const session = state.sessionsByAgentId[agentId] ?? emptyAgentSession();
-  // Preserve cached work items from existing detail — those are managed by
-  // refreshAgentWorkItems. Tasks come from the state endpoint and are always trusted.
   const cachedDetail = session.detail;
-  const mergedAgent: AgentSummary = cachedDetail
-    ? {
-        ...freshAgent,
-        // Tasks come from the live state endpoint, so always trust fresh data
-        // to ensure cancelled/completed tasks are removed promptly.
-        tasks: freshAgent.tasks,
-        // Work items are managed by a separate endpoint, preserve cached data.
-        workItems: cachedDetail.agent.workItems?.length ? cachedDetail.agent.workItems : freshAgent.workItems,
-        currentWork: cachedDetail.agent.currentWork ?? freshAgent.currentWork,
-        lastBrief: cachedDetail.agent.lastBrief || freshAgent.lastBrief,
-      }
-    : freshAgent;
-  const detail = cachedDetail ? { ...cachedDetail, agent: mergedAgent } : cachedDetail;
+  const rosterAgent = state.bootstrap.agents.find((agent) => agent.id === agentId);
+  const cachedAgent = cachedDetail?.agent ?? rosterAgent;
+  const rosterOwner = rosterAgent ?? cachedAgent;
+  // State owns the active snapshot, including authoritative empty membership.
+  // A previous list response must not resurrect newly terminal active items.
+  const mergedAgent = patchAgentWorkItems({
+    ...freshAgent,
+    lastBrief: cachedAgent?.lastBrief || freshAgent.lastBrief,
+    latestBriefAt: freshAgent.latestBriefAt ?? cachedAgent?.latestBriefAt ?? rosterOwner?.latestBriefAt,
+    lifecycleAttachment: freshAgent.lifecycleAttachment ?? rosterOwner?.lifecycleAttachment,
+    directSupervisorAgentId:
+      freshAgent.directSupervisorAgentId !== undefined
+        ? freshAgent.directSupervisorAgentId
+        : rosterOwner?.directSupervisorAgentId,
+    rootSupervisorAgentId:
+      freshAgent.rootSupervisorAgentId !== undefined
+        ? freshAgent.rootSupervisorAgentId
+        : rosterOwner?.rootSupervisorAgentId,
+    operatorAttention:
+      freshAgent.operatorAttention !== undefined
+        ? freshAgent.operatorAttention
+        : rosterOwner?.operatorAttention,
+    foldedSubagentCount:
+      freshAgent.foldedSubagentCount !== undefined
+        ? freshAgent.foldedSubagentCount
+        : rosterOwner?.foldedSubagentCount,
+  }, freshAgent.workItems ?? [], true);
+  const detail = cachedDetail ? { ...cachedDetail, agent: mergedAgent } : createLiveAgentDetail(mergedAgent);
   const agents = state.bootstrap.agents.map((agent) => (agent.id === agentId ? mergedAgent : agent));
 
   return {
@@ -4563,10 +4880,17 @@ function sortAgentsByRosterActivity(
     if (lifecycle !== 0) return lifecycle;
     const leftActivity = rosterActivityByAgentId[left.id];
     const rightActivity = rosterActivityByAgentId[right.id];
-    const operator = compareIsoDesc(leftActivity?.operatorAt, rightActivity?.operatorAt);
-    if (operator !== 0) return operator;
-    const brief = compareIsoDesc(leftActivity?.briefAt, rightActivity?.briefAt);
-    if (brief !== 0) return brief;
+    const leftLatest = Math.max(
+      sortableTime(leftActivity?.operatorAt ?? ""),
+      sortableTime(leftActivity?.briefAt ?? ""),
+      sortableTime(left.latestBriefAt ?? ""),
+    );
+    const rightLatest = Math.max(
+      sortableTime(rightActivity?.operatorAt ?? ""),
+      sortableTime(rightActivity?.briefAt ?? ""),
+      sortableTime(right.latestBriefAt ?? ""),
+    );
+    if (leftLatest !== rightLatest) return rightLatest - leftLatest;
     return left.id.localeCompare(right.id);
   });
 }
@@ -4580,12 +4904,6 @@ function compareStoppedLast(left: AgentSummary, right: AgentSummary): number {
 
 function isStoppedAgent(agent: AgentSummary): boolean {
   return agent.lifecycle.toLowerCase() === "stopped";
-}
-
-function compareIsoDesc(left: string | undefined, right: string | undefined): number {
-  const leftTime = sortableTime(left ?? "");
-  const rightTime = sortableTime(right ?? "");
-  return rightTime - leftTime;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -4617,7 +4935,7 @@ function buildBootstrapMetrics(agents: AgentSummary[]): RuntimeBootstrap["metric
 function updateAgentModelInState(
   state: RuntimeStoreState,
   agentId: string,
-  modelPatch: Pick<AgentSummary, "model"> & Partial<Pick<AgentSummary, "modelSource" | "modelReasoningEffort">>,
+  modelPatch: Pick<AgentSummary, "model"> & Partial<Pick<AgentSummary, "modelSource" | "modelReasoningEffort" | "modelServiceTier" | "modelServiceTierOverride" | "modelSelection" | "runtimeDefaultModel">>,
 ): Partial<RuntimeStoreState> {
   const session = state.sessionsByAgentId[agentId];
   const detail = session?.detail
@@ -4646,48 +4964,64 @@ function updateAgentModelInState(
   };
 }
 
-function mergeAgentDetailIntoSession(
+export function mergeAgentDetailIntoSession(
   state: RuntimeStoreState,
   agentId: string,
   detail: AgentDetail,
-  displayLevel: DisplayLevel,
+  resourceSequence = Number.POSITIVE_INFINITY,
 ): Partial<RuntimeStoreState> {
-  const epochSession = sessionForEventLogEpoch(
+  const conversation = detail.conversation;
+  const current = sessionForEventLogEpoch(
     state.sessionsByAgentId[agentId] ?? emptyAgentSession(),
-    detail.eventLogEpoch,
+    conversation?.event_log_epoch,
   );
-  const pageEvents = detail.events ?? [];
-  const current = hasEventIdentityConflict(epochSession, pageEvents)
-    ? resetSessionForEventConflict(epochSession, detail.eventLogEpoch)
-    : epochSession;
-  const liveDetailIsNewer = (current.newestSeq ?? 0) > Math.max(detail.eventCursorSeq ?? 0, detail.newestEventSeq ?? 0);
-  const agent = liveDetailIsNewer && current.detail ? mergeNewerLiveAgentState(detail.agent, current.detail.agent) : detail.agent;
+  if (detail.error && current.detail) {
+    // The client returns a disconnected placeholder (error set) when the
+    // detail fetch fails. With a last-known-good detail on hand, keep
+    // rendering it and mark the session reconnecting instead of letting the
+    // placeholder overwrite real data (model "unavailable", "!" badge).
+    return {
+      sessionsByAgentId: {
+        ...state.sessionsByAgentId,
+        [agentId]: {
+          ...current,
+          loading: false,
+          syncStatus: "reconnecting",
+          error: detail.error,
+        },
+      },
+    };
+  }
+  const liveDetailIsNewer = (current.newestSeq ?? 0) > (conversation?.event_head_seq ?? 0);
+  const freshAgent = liveDetailIsNewer && current.detail ? mergeNewerLiveAgentState(detail.agent, current.detail.agent) : detail.agent;
+  // Discovery owns the brief preview; detail no longer hydrates raw brief events.
+  const rosterAgent = state.bootstrap.agents.find((entry) => entry.id === agentId);
+  const resourceAgent = current.detail && current.detail.agent.incarnation === freshAgent.incarnation
+    ? preserveResourceOwnedAgent(freshAgent, current.detail.agent, current.resourceRefresh, resourceSequence)
+    : freshAgent;
+  const agent = {
+    ...resourceAgent,
+    lastBrief: rosterAgent?.lastBrief ?? current.detail?.agent.lastBrief ?? freshAgent.lastBrief,
+  };
   const detailBase: AgentDetail = {
     ...detail,
     agent,
     timeline: current.detail?.timeline ?? detail.timeline,
     hasOlderEvents: undefined,
   };
-  let projected = applyProjectionAction(current, {
-    type: "events_received",
-    events: pageEvents,
-    eventLogEpoch: detail.eventLogEpoch,
-  }, "debug", detailBase);
-  if (detail.transcriptEntriesById) {
-    projected = applyProjectionAction(projected, {
-      type: "transcripts_hydrated",
-      entries: Object.values(detail.transcriptEntriesById),
-      missingIds: [],
-    }, "debug", projected.detail);
-  }
-  if (detail.briefRecordsById) {
-    projected = applyProjectionAction(projected, {
-      type: "briefs_hydrated",
-      recordsById: detail.briefRecordsById,
-      missingIds: [],
-    }, "debug", projected.detail);
-  }
-  const newestSeq = Math.max(detail.newestEventSeq ?? 0, projected.newestSeq ?? 0);
+  const newestSeq = Math.max(conversation?.event_head_seq ?? 0, current.newestSeq ?? 0);
+  const hasContent = conversation && (
+    conversation.turns.length > 0 ||
+    conversation.active_turns.length > 0 ||
+    conversation.pending_inputs.length > 0 ||
+    (conversation.coverage?.has_older ?? conversation.has_more) ||
+    conversation.coverage?.has_newer
+  );
+  const confirmedMessages = new Set([
+    ...(conversation?.pending_inputs.map((input) => input.message_id) ?? []),
+    ...(conversation ? [...conversation.turns, ...conversation.active_turns]
+      .flatMap((turn) => turn.inputs.map((input) => input.message_id)) : []),
+  ]);
 
   return {
     bootstrap:
@@ -4697,214 +5031,26 @@ function mergeAgentDetailIntoSession(
     sessionsByAgentId: {
       ...state.sessionsByAgentId,
       [agentId]: {
-        ...projected,
+        ...current,
+        detail: detailBase,
         loading: false,
         liveStatus: detail.error ? "error" : current.liveStatus,
-        cacheStatus: current.cacheStatus === "unchecked" ? "miss" : current.cacheStatus,
-        contentStatus: detail.error
-          ? projected.eventSeqs.length
-            ? "available"
-            : "unknown"
-          : projected.eventSeqs.length
-            ? "available"
-            : "confirmed-empty",
+        contentStatus: conversation
+          ? hasContent ? "available" : "confirmed-empty"
+          : current.contentStatus,
         syncStatus: detail.error ? "error" : "idle",
         lastValidatedAt: detail.error ? current.lastValidatedAt : Date.now(),
         detailValidatedAt: detail.error ? current.detailValidatedAt : Date.now(),
         newestSeq: newestSeq || undefined,
-        oldestSeq: detail.oldestEventSeq ?? projected.oldestSeq,
-        semanticHistoryByDisplayLevel: {
-          ...projected.semanticHistoryByDisplayLevel,
-          [displayLevel]: {
-            eventLogEpoch: detail.eventLogEpoch,
-            cursorSeq: detail.oldestEventSeq,
-            hasOlder: detail.hasOlderEvents ?? false,
-            loading: false,
-          },
-        },
+        oldestSeq: conversation?.oldest_retained_seq ?? current.oldestSeq,
+        pendingOperatorPrompts: conversation
+          ? retainPendingOperatorPrompts(current.pendingOperatorPrompts, confirmedMessages, Date.now()) ?? current.pendingOperatorPrompts
+          : current.pendingOperatorPrompts,
         error: detail.error,
       },
     },
   };
 }
-
-export function applyStreamEvents(set: StoreSet, agentId: string, events: StreamEventEnvelopeDto[]): void {
-  const incomingEpoch = eventLogEpochFromEvents(events);
-  const incomingEvents = events.filter(
-    (event) =>
-      event.event_seq != null &&
-      (!incomingEpoch || !event.event_log_epoch || event.event_log_epoch === incomingEpoch),
-  );
-  if (!incomingEvents.length) return;
-  const currentSnapshot = useRuntimeStore.getState().sessionsByAgentId[agentId];
-  if (currentSnapshot && hasEventIdentityConflict(currentSnapshot, incomingEvents)) {
-    globalSyncCoordinator.discardPendingEvents(agentId);
-    globalSyncCoordinator.unregisterRecovery(agentId);
-    set((state) => ({
-      sessionsByAgentId: {
-        ...state.sessionsByAgentId,
-        [agentId]: resetSessionForEventConflict(
-          state.sessionsByAgentId[agentId] ?? emptyAgentSession(),
-          incomingEpoch,
-        ),
-      },
-    }));
-    void useRuntimeStore.getState().refreshAgentDetail(agentId, useRuntimeStore.getState().displayLevel);
-    return;
-  }
-  const liveStatus = globalSyncCoordinator.isRecovering(agentId) ? "recovering" : "streaming";
-
-  const currentSession = sessionForEventLogEpoch(
-    currentSnapshot ?? emptyAgentSession(),
-    incomingEpoch,
-  );
-  const uniqueEvents = incomingEvents.filter(
-    (event) => !currentSession.eventsBySeq[event.event_seq as number],
-  );
-  const offerToLedger = (): void => {
-    void agentSessionRepository
-      .ingestSessionEvents(agentId, incomingEvents)
-      .catch((error) => console.warn(`Agent ledger ingestion failed for ${agentId}.`, error));
-  };
-  // Duplicate stream events are common while gap recovery overlaps the live
-  // stream; they must not commit a new session object on every flush. The
-  // ledger is still offered every envelope so its exactness guarantees hold.
-  if (!uniqueEvents.length) {
-    if (currentSession.liveStatus !== liveStatus || currentSession.error !== undefined) {
-      set((state) => ({
-        sessionsByAgentId: {
-          ...state.sessionsByAgentId,
-          [agentId]: {
-            ...sessionForEventLogEpoch(
-              state.sessionsByAgentId[agentId] ?? emptyAgentSession(),
-              incomingEpoch,
-            ),
-            liveStatus,
-            error: undefined,
-          },
-        },
-      }));
-    }
-    offerToLedger();
-    return;
-  }
-  const unresolvedBriefIdsBefore = new Set(briefIdsForProjectionHydration(currentSession));
-  let introducedNewBriefRefs = false;
-
-  set((state) => {
-    const current = sessionForEventLogEpoch(
-      state.sessionsByAgentId[agentId] ?? emptyAgentSession(),
-      incomingEpoch,
-    );
-    const projectionEvents = uniqueEvents.filter(canApplySessionEvent);
-    const rosterActivityByAgentId = projectionEvents.reduce(
-      (activityByAgentId, event) =>
-        touchRosterActivityFromEvent(activityByAgentId, agentId, event, state.route === "agent" ? state.selectedAgentId : ""),
-      state.rosterActivityByAgentId,
-    );
-    if (rosterActivityByAgentId !== state.rosterActivityByAgentId) {
-      writeStoredRosterActivity(currentRemoteKey(runtimeConnectionConfig), rosterActivityByAgentId);
-    }
-    const baseDetail = current.detail ?? createLiveAgentDetail(state.bootstrap.agents.find((agent) => agent.id === agentId));
-    const runPatch = agentRunPatchFromEvents(projectionEvents);
-    const briefPatch = agentBriefPatchFromEvents(projectionEvents, current.briefRecordsById);
-    const patchedBaseDetail = patchAgentDetail(baseDetail, runPatch, briefPatch);
-    const projected = applyProjectionAction(current, {
-      type: "events_received",
-      events: uniqueEvents,
-      eventLogEpoch: incomingEpoch,
-    }, "debug", patchedBaseDetail);
-    introducedNewBriefRefs = briefIdsForProjectionHydration(projected).some(
-      (briefId) => !unresolvedBriefIdsBefore.has(briefId),
-    );
-    const timelineEvents = state.timelineEventsByAgentId[agentId];
-
-    return {
-      bootstrap: sortBootstrapAgents(
-        patchBootstrapAgent(state.bootstrap, agentId, runPatch, briefPatch),
-        rosterActivityByAgentId,
-      ),
-      rosterActivityByAgentId,
-      timelineEventsByAgentId: timelineEvents
-        ? {
-            ...state.timelineEventsByAgentId,
-            [agentId]: mergeTimelineEventPage(
-              timelineEvents,
-              incomingEvents,
-              incomingEpoch,
-              timelineEvents.hasOlder,
-              true,
-            ),
-          }
-        : state.timelineEventsByAgentId,
-      sessionsByAgentId: {
-        ...state.sessionsByAgentId,
-        [agentId]: {
-          ...projected,
-          liveStatus,
-          error: undefined,
-        },
-      },
-    };
-  });
-  offerToLedger();
-  const displayLevel = useRuntimeStore.getState().displayLevel;
-  agentSessionRepository.hydrateSelectedContent(agentId, displayLevel);
-  // Hydrate briefs only when this flush introduced references the store has
-  // not already seen unresolved; otherwise unrelated poll responses would
-  // issue briefs:batchGet on every tick.
-  if (introducedNewBriefRefs) {
-    agentSessionRepository.hydrateBriefs(agentId, displayLevel);
-  }
-  agentSessionRepository.scheduleCacheWrite(agentId);
-  if (events.some((event) => canApplySessionEvent(event) && isWorkItemCacheInvalidationEvent(event))) {
-    void useRuntimeStore.getState().refreshAgentWorkItems(agentId);
-  }
-  if (events.some((event) => canApplySessionEvent(event) && isAgentStateCacheInvalidationEvent(event))) {
-    void useRuntimeStore.getState().refreshAgentState(agentId);
-  }
-}
-
-function isWorkItemCacheInvalidationEvent(event: StreamEventEnvelopeDto): boolean {
-  // Match all work_item_written events so updated/picked actions also refresh the cache.
-  return event.type === "work_item_written";
-}
-
-function isAgentStateCacheInvalidationEvent(event: StreamEventEnvelopeDto): boolean {
-  return (
-    event.type === "agent_state_changed" ||
-    event.type === "state_changed" ||
-    event.type === "message_processing_started" ||
-    event.type === "turn_terminal" ||
-    event.type === "work_item_written" ||
-    event.type === "task_created" ||
-    event.type === "task_status_updated" ||
-    event.type === "task_result_received" ||
-    event.type === "workspace_entered" ||
-    event.type === "workspace_used" ||
-    event.type === "workspace_attached" ||
-    event.type === "workspace_detached" ||
-    event.type === "workspace_exited" ||
-    event.type === "worktree_entered" ||
-    event.type === "worktree_exited"
-  );
-}
-
-function updateBriefHydrationState(
-  state: RuntimeStoreState,
-  agentId: string,
-  action: Extract<SessionProjectionAction, { type: "briefs_hydration_started" | "briefs_hydration_failed" }>,
-  displayLevel: DisplayLevel,
-): Partial<RuntimeStoreState> {
-  const current = state.sessionsByAgentId[agentId] ?? emptyAgentSession();
-  return {
-    sessionsByAgentId: {
-      ...state.sessionsByAgentId,
-      [agentId]: applyProjectionAction(current, action, displayLevel),
-    },
-  };
-}
-
 export function agentDetailErrorKind(error: unknown): string {
   if (error instanceof Error) {
     if (error.name === "RuntimeHttpError") return "http_error";
@@ -4915,15 +5061,11 @@ export function agentDetailErrorKind(error: unknown): string {
   return "unknown";
 }
 
-function briefHydrationErrorKind(error: unknown): string {
-  return isTimeoutAbortError(error) ? "timeout" : "request_failed";
-}
-
 export function agentBriefPatchFromEvents(
   events: StreamEventEnvelopeDto[],
   briefRecordsById: Record<string, RuntimeBriefRecord> = {},
-): Pick<AgentSummary, "lastBrief" | "lastTurnTime"> | undefined {
-  let patch: Pick<AgentSummary, "lastBrief" | "lastTurnTime"> | undefined;
+): Pick<AgentSummary, "lastBrief" | "lastTurnTime" | "latestBriefAt"> | undefined {
+  let patch: Pick<AgentSummary, "lastBrief" | "lastTurnTime" | "latestBriefAt"> | undefined;
   for (const event of events) {
     if (!canApplySessionEvent(event)) continue;
     if (event.type !== "brief_created") continue;
@@ -4935,96 +5077,10 @@ export function agentBriefPatchFromEvents(
     patch = {
       lastBrief: resolvedText,
       lastTurnTime: formatTime(createdAt),
+      ...(createdAt ? { latestBriefAt: createdAt } : {}),
     };
   }
   return patch;
-}
-
-function missingMessageIdsForHydration(session: AgentSessionState | undefined): string[] {
-  return session ? messageIdsForProjectionHydration(session).slice(-100) : [];
-}
-
-function missingTranscriptEntryIdsForHydration(session: AgentSessionState | undefined): string[] {
-  return session ? transcriptEntryIdsForProjectionHydration(session).slice(-100) : [];
-}
-
-export function missingBriefIdsForHydration(session: AgentSessionState | undefined): string[] {
-  return session ? briefIdsForProjectionHydration(session).slice(-100) : [];
-}
-
-function mergeHydratedMessagesIntoSession(
-  state: RuntimeStoreState,
-  agentId: string,
-  messages: RuntimeMessageEnvelope[],
-  missingMessageIds: string[],
-  displayLevel: DisplayLevel,
-): Partial<RuntimeStoreState> {
-  const current = state.sessionsByAgentId[agentId] ?? emptyAgentSession();
-  if (!messages.length && !missingMessageIds.length) return {};
-  const projected = applyProjectionAction(current, {
-    type: "messages_hydrated",
-    messages,
-    missingIds: missingMessageIds,
-  }, displayLevel);
-
-  return {
-    sessionsByAgentId: {
-      ...state.sessionsByAgentId,
-      [agentId]: projected,
-    },
-  };
-}
-
-function mergeHydratedTranscriptEntriesIntoSession(
-  state: RuntimeStoreState,
-  agentId: string,
-  entries: RuntimeTranscriptEntry[],
-  missingEntryIds: string[],
-  displayLevel: DisplayLevel,
-): Partial<RuntimeStoreState> {
-  const current = state.sessionsByAgentId[agentId] ?? emptyAgentSession();
-  if (!entries.length && !missingEntryIds.length) return {};
-  let projected = applyProjectionAction(current, {
-    type: "transcripts_hydrated",
-    entries,
-    missingIds: missingEntryIds,
-  }, displayLevel);
-  const briefPatch = agentBriefPatchFromEvents(projectionEvents(projected), projected.briefRecordsById);
-  projected = { ...projected, detail: patchAgentDetail(projected.detail, undefined, briefPatch) };
-
-  return {
-    bootstrap: patchBootstrapAgent(state.bootstrap, agentId, undefined, briefPatch),
-    sessionsByAgentId: {
-      ...state.sessionsByAgentId,
-      [agentId]: projected,
-    },
-  };
-}
-
-function mergeHydratedBriefRecordsIntoSession(
-  state: RuntimeStoreState,
-  agentId: string,
-  recordsById: Record<string, RuntimeBriefRecord>,
-  notFoundBriefIds: string[],
-  displayLevel: DisplayLevel,
-): Partial<RuntimeStoreState> {
-  const current = state.sessionsByAgentId[agentId] ?? emptyAgentSession();
-  if (!Object.keys(recordsById).length && !notFoundBriefIds.length) return {};
-  let projected = applyProjectionAction(current, {
-    type: "briefs_hydrated",
-    recordsById,
-    missingIds: notFoundBriefIds,
-  }, displayLevel);
-  const briefPatch = agentBriefPatchFromEvents(projectionEvents(projected), projected.briefRecordsById);
-  projected = { ...projected, detail: patchAgentDetail(projected.detail, undefined, briefPatch) };
-
-  return {
-    bootstrap: patchBootstrapAgent(state.bootstrap, agentId, undefined, briefPatch),
-    sessionsByAgentId: {
-      ...state.sessionsByAgentId,
-      [agentId]: projected,
-    },
-  };
 }
 
 function agentRunPatchFromEvents(events: StreamEventEnvelopeDto[]): Pick<AgentSummary, "currentRunId" | "lifecycle"> | undefined {
@@ -5062,7 +5118,7 @@ function patchBootstrapAgent(
   bootstrap: RuntimeBootstrap,
   agentId: string,
   runPatch: Pick<AgentSummary, "currentRunId" | "lifecycle"> | undefined,
-  briefPatch: Pick<AgentSummary, "lastBrief" | "lastTurnTime"> | undefined,
+  briefPatch: Pick<AgentSummary, "lastBrief" | "lastTurnTime" | "latestBriefAt"> | undefined,
 ): RuntimeBootstrap {
   if (!runPatch && !briefPatch) return bootstrap;
   return {
@@ -5074,7 +5130,7 @@ function patchBootstrapAgent(
 function patchAgentDetail(
   detail: AgentDetail | null,
   runPatch: Pick<AgentSummary, "currentRunId" | "lifecycle"> | undefined,
-  briefPatch: Pick<AgentSummary, "lastBrief" | "lastTurnTime"> | undefined,
+  briefPatch: Pick<AgentSummary, "lastBrief" | "lastTurnTime" | "latestBriefAt"> | undefined,
 ): AgentDetail | null {
   if (!detail || (!runPatch && !briefPatch)) return detail;
   return {
@@ -5087,19 +5143,6 @@ function patchAgentDetail(
   };
 }
 
-function updateSemanticHistoryState(
-  state: RuntimeStoreState,
-  agentId: string,
-  displayLevel: DisplayLevel,
-  history: SemanticHistoryState,
-): Partial<RuntimeStoreState> {
-  return {
-    sessionsByAgentId: {
-      ...state.sessionsByAgentId,
-      [agentId]: withSemanticHistoryState(state.sessionsByAgentId[agentId], displayLevel, history),
-    },
-  };
-}
 
 function mergeEventPageIntoSession(
   state: RuntimeStoreState,
@@ -5169,3 +5212,38 @@ function formatTime(value: string | null | undefined): string {
   if (Number.isNaN(date.getTime())) return "—";
   return new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" }).format(date);
 }
+
+function presentationAuthRejected(state: RuntimeStoreState): boolean {
+  return Boolean(state.bootstrap.connection.authRequired)
+    || state.discovery.freshness === "unauthorized";
+}
+
+useRuntimeStore.subscribe((state, previous) => {
+  if (presentationAuthRejected(state)) {
+    if (!presentationAuthRejected(previous)) {
+      agentAvatarResources.reset();
+      // Auth rejection is terminal for both presentation and conversation
+      // caches, including async hydration still in flight.
+      void clearConversationCaches();
+      useRuntimeStore.setState({
+        agentCreations: {},
+        agentCreationContext: state.agentCreationContext + 1,
+      });
+    }
+    if (state.currentUser || !state.currentUserLoaded || state.bootstrap.agents.length > 0 || state.agentRosterSource !== undefined) {
+      useRuntimeStore.setState({
+        currentUser: undefined, currentUserLoaded: true, agentRosterSource: undefined,
+        bootstrap: { ...state.bootstrap, agents: [], attentionCount: 0, metrics: [] },
+      });
+    }
+  } else if (state.agentRosterSource === "http"
+    && (state.bootstrap.agents !== previous.bootstrap.agents
+      || state.currentUser !== previous.currentUser || state.agentRosterSource !== previous.agentRosterSource)) {
+    const key = agentPresentationCacheKey(currentRemoteKey(runtimeConnectionConfig), state.currentUser);
+    if (key && key === confirmedPresentationSubjectKey) void writeCachedAgents(key, state.bootstrap.agents);
+  }
+  if (state.rightPanelView !== previous.rightPanelView) rememberPanelView(state.rightPanelView);
+  if (state.rightPanelOpen !== previous.rightPanelOpen || state.rightPanelMode !== previous.rightPanelMode) {
+    writePanelPreferences({ ...readPanelPreferences(), open: state.rightPanelOpen, mode: state.rightPanelMode });
+  }
+});

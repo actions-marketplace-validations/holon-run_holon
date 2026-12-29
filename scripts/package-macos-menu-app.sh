@@ -16,11 +16,24 @@ build_number="${HOLON_BUILD_NUMBER:-$(date -u +%Y%m%d%H%M)}"
 app_dir="$output_dir/Holon.app"
 contents_dir="$app_dir/Contents"
 package_dir="$repo_root/apps/macos/HolonMenu"
+sparkle_feed="${HOLON_SPARKLE_FEED_URL:-}"
+sparkle_key="${HOLON_SPARKLE_PUBLIC_KEY:-}"
 
 [[ -x "$holon_binary" ]] || {
   echo "holon binary is missing or not executable: $holon_binary" >&2
   exit 1
 }
+
+if [[ -n "$sparkle_feed$sparkle_key" ]]; then
+  if [[ ! "$sparkle_feed" =~ ^https://[^/[:space:]]+/[^[:space:]]+$ ]]; then
+    echo "HOLON_SPARKLE_FEED_URL must be an HTTPS appcast URL when configuring updates" >&2
+    exit 1
+  fi
+  if [[ ! "$sparkle_key" =~ ^[A-Za-z0-9+/]{43}=$ ]]; then
+    echo "HOLON_SPARKLE_PUBLIC_KEY must be a base64-encoded 32-byte Ed25519 key" >&2
+    exit 1
+  fi
+fi
 
 rm -rf "$app_dir"
 mkdir -p "$contents_dir/MacOS" "$contents_dir/Resources/bin"
@@ -48,15 +61,15 @@ done < <(find "$swift_bin_path" -maxdepth 1 -type d -name '*HolonMenu*.bundle' -
 chmod 755 "$contents_dir/MacOS/HolonMenu" "$contents_dir/Resources/bin/holon"
 install_name_tool -add_rpath "@executable_path/../Frameworks" "$contents_dir/MacOS/HolonMenu"
 
+"$repo_root/scripts/generate-macos-app-icon.sh" "$contents_dir/Resources/Holon.icns"
 cp "$package_dir/Resources/Info.plist" "$contents_dir/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $version" "$contents_dir/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $build_number" "$contents_dir/Info.plist"
-/usr/libexec/PlistBuddy -c \
-  "Set :SUFeedURL ${HOLON_SPARKLE_FEED_URL:-https://releases.holon.run/macos/appcast.xml}" \
-  "$contents_dir/Info.plist"
-/usr/libexec/PlistBuddy -c \
-  "Set :SUPublicEDKey ${HOLON_SPARKLE_PUBLIC_KEY:-UNCONFIGURED}" \
-  "$contents_dir/Info.plist"
+if [[ -n "$sparkle_feed" ]]; then
+  plutil -insert SUFeedURL -string "$sparkle_feed" "$contents_dir/Info.plist"
+  plutil -insert SUPublicEDKey -string "$sparkle_key" "$contents_dir/Info.plist"
+  plutil -insert SUEnableAutomaticChecks -bool YES "$contents_dir/Info.plist"
+fi
 
 sparkle_framework="$(find "$package_dir/.build" -path '*/Sparkle.framework' -type d -print -quit)"
 if [[ -n "$sparkle_framework" ]]; then

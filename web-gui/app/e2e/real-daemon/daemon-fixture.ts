@@ -7,7 +7,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 
-import { expect, test as base } from "@playwright/test";
+import { expect, type Page, test as base } from "@playwright/test";
 
 const DEFAULT_AGENT_ID = "default";
 const START_TIMEOUT_MS = 30_000;
@@ -15,6 +15,8 @@ const STOP_TIMEOUT_MS = 10_000;
 
 interface DaemonController {
   readonly agentId: string;
+  /** Isolated fixture home, for deterministic on-disk file/registry setup. */
+  readonly home: string;
   readonly baseUrl: string;
   readonly token: string;
   api(pathname: string, init?: RequestInit): Promise<Response>;
@@ -26,8 +28,130 @@ interface DaemonController {
 
 interface DaemonOptions {
   webDist: string;
+  /** Start without a model, provider credentials, or inherited runtime config. */
+  emptyConfig?: boolean;
+  /** Skip the normal default-agent bootstrap for empty-runtime onboarding tests. */
+  createInitialAgent?: boolean;
   /** Extra environment variables for the daemon process (e.g. provider overrides). */
   env?: Record<string, string>;
+}
+
+interface AgentCreateApi {
+  api(pathname: string, init?: RequestInit): Promise<Response>;
+}
+
+interface AgentBootstrapStepView {
+  status: "pending" | "succeeded" | "failed";
+}
+
+interface AgentDetailView {
+  identity: { agent_id: string; incarnation: number; status: string };
+  bootstrap?: {
+    status: string;
+    template: AgentBootstrapStepView;
+    runtime: AgentBootstrapStepView;
+    workspace: AgentBootstrapStepView;
+    model: AgentBootstrapStepView;
+    initial_message: AgentBootstrapStepView;
+  };
+}
+
+export interface AgentCreateResult {
+  identity: { agent_id: string; incarnation: number; status: string };
+  receipt: {
+    receipt_id: string;
+    agent_id: string;
+    stage: string;
+    lifecycle: string;
+    created: boolean;
+    job_id?: string;
+    bootstrap: AgentDetailView["bootstrap"];
+  };
+}
+
+function pendingBootstrapSteps(bootstrap: AgentCreateResult["receipt"]["bootstrap"]): string[] {
+  if (!bootstrap) return [];
+  return (["template", "runtime", "workspace", "model", "initial_message"] as const)
+    .filter((step) => bootstrap[step].status === "pending");
+}
+
+/**
+ * Create a named agent and return only once *that* created instance is usable.
+ *
+ * Creation answers `200` when the agent is already bootstrapped and `202`
+ * when the receipt's bootstrap still runs in the background. A `202` is
+ * resolved against the receipt's own identity (`agent_id` + `incarnation`),
+ * never against an arbitrary later 2xx for the same agent id; other statuses
+ * fail with the response body instead of being treated as success.
+ */
+export async function createAgentReady(
+  daemon: AgentCreateApi,
+  agentId: string,
+  body: Record<string, unknown> = { template: null },
+): Promise<AgentCreateResult> {
+  const response = await daemon.api(`/control/agents/${agentId}/create`, {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+  const text = await response.text();
+  if (response.status !== 200 && response.status !== 202) {
+    throw new Error(`agent '${agentId}' creation failed with ${response.status}: ${text}`);
+  }
+  const created = JSON.parse(text) as AgentCreateResult;
+  expect(created.receipt.agent_id, text).toBe(agentId);
+  expect(created.identity.agent_id, text).toBe(agentId);
+  expect(created.identity.incarnation, text).toBeGreaterThan(0);
+  if (response.status === 200) {
+    expect(created.receipt.stage, text).toBe("bootstrapped");
+    expect(created.identity.status, text).toBe("active");
+    expect(created.receipt.bootstrap?.status, text).toBe("ready");
+    expect(pendingBootstrapSteps(created.receipt.bootstrap), text).toEqual([]);
+    return created;
+  }
+
+  expect(created.receipt.stage, text).toBe("provisioning");
+  const { incarnation } = created.identity;
+  await expect.poll(async () => {
+    const detail = await daemon.api(`/control/agents/${agentId}/detail`);
+    if (!detail.ok) return `detail ${detail.status}`;
+    const current = await detail.json() as AgentDetailView;
+    const state = `${current.identity.agent_id}@${current.identity.incarnation}:${current.identity.status}`;
+    if (current.identity.agent_id !== agentId || current.identity.incarnation !== incarnation) {
+      return state;
+    }
+    return `${state}:${current.bootstrap?.status}:${pendingBootstrapSteps(current.bootstrap).join(",") || "settled"}`;
+  }, {
+    timeout: 60_000,
+    message: `agent '${agentId}' incarnation ${incarnation} did not settle after a 202 receipt`,
+  }).toBe(`${agentId}@${incarnation}:active:ready:settled`);
+  return created;
+}
+
+export interface PromptSendBody {
+  text?: string;
+  expected_incarnation?: number | null;
+}
+
+/**
+ * Record operator-input attempts for one agent and answer them with a
+ * retryable failure. The app, not this probe, decides when to send: a cached
+ * preview may render an enabled composer, and a failed send must keep the
+ * draft without resending it on its own.
+ */
+export async function captureFailedPromptSends(
+  page: Page,
+  agentId = DEFAULT_AGENT_ID,
+): Promise<PromptSendBody[]> {
+  const sends: PromptSendBody[] = [];
+  await page.route(new RegExp(`/api/control/agents/${agentId}/prompt(?:\\?|$)`), async (route) => {
+    sends.push(JSON.parse(route.request().postData() ?? "{}") as PromptSendBody);
+    await route.fulfill({
+      status: 503,
+      contentType: "application/json",
+      body: JSON.stringify({ error: "operator input is not available in this preview" }),
+    });
+  });
+  return sends;
 }
 
 type Fixtures = {
@@ -55,10 +179,11 @@ async function reservePort(): Promise<number> {
 /**
  * The daemon fails fast at startup unless the configured model chain has a
  * usable provider, and CI runners hold no provider credentials. Every daemon
- * therefore gets a local stub provider that rejects requests quickly, so
+ * normally gets a local stub provider that rejects requests quickly, so
  * startup succeeds and turns settle as deterministic provider errors without
  * external network calls. Specs that need real provider behavior override
- * OPENAI_API_KEY / HOLON_OPENAI_BASE_URL through `options.env`.
+ * OPENAI_API_KEY / HOLON_OPENAI_BASE_URL through `options.env`. First-run specs
+ * opt into emptyConfig instead and configure credentials through the real UI.
  */
 async function startStubProvider(): Promise<{ baseUrl: string; stop: () => Promise<void> }> {
   const port = await reservePort();
@@ -130,6 +255,7 @@ async function createDaemon(
 ): Promise<{ controller: DaemonController; cleanup: () => Promise<void> }> {
   const root = await mkdtemp(path.join(os.tmpdir(), "holon-web-e2e-"));
   const home = path.join(root, "home");
+  const userHome = path.join(root, "user-home");
   const tokenFile = path.join(root, "control-token");
   const controlToken = randomBytes(24).toString("hex");
   const artifactDir = path.resolve("test-results", "real-daemon", `worker-${workerIndex}`);
@@ -141,11 +267,24 @@ async function createDaemon(
   const binary = path.resolve(
     process.env.HOLON_E2E_DAEMON_BIN ?? "../../target/debug/holon",
   );
+  // The test runner itself may be launched inside an agent process. Do not let
+  // that process identity become the daemon's default public Agent.
+  const { HOLON_AGENT_ID: _inheritedAgentId, ...inheritedEnv } = process.env;
+  if (options.emptyConfig) {
+    // Keep only process-launch essentials: neither parent-agent provenance nor
+    // provider credentials, alternate config roots, or proxy settings may leak.
+    for (const key of Object.keys(inheritedEnv)) {
+      if (!["PATH", "LANG", "LC_ALL", "TZ", "RUST_BACKTRACE", "RUST_LOG", "RUST_MIN_STACK", "SYSTEMROOT", "WINDIR"].includes(key)) {
+        delete inheritedEnv[key];
+      }
+    }
+  }
   let child: ChildProcessWithoutNullStreams | undefined;
   let agentCreated = false;
   let stderrStream: WriteStream | undefined;
 
   await mkdir(home, { recursive: true });
+  await mkdir(userHome, { recursive: true });
   await mkdir(artifactDir, { recursive: true });
   await writeFile(tokenFile, `${controlToken}\n`, { mode: 0o600 });
 
@@ -163,11 +302,25 @@ async function createDaemon(
       path.resolve(options.webDist),
     ], {
       env: {
-        ...process.env,
+        ...inheritedEnv,
+        // Nested delegation futures need more stack in unoptimized debug builds.
+        RUST_MIN_STACK: inheritedEnv.RUST_MIN_STACK ?? "33554432",
+        ...(options.emptyConfig ? {
+          HOLON_BOOTSTRAP: "true",
+          HOME: userHome,
+          USERPROFILE: userHome,
+          XDG_CONFIG_HOME: path.join(userHome, ".config"),
+          XDG_DATA_HOME: path.join(userHome, ".local", "share"),
+          XDG_CACHE_HOME: path.join(userHome, ".cache"),
+        } : {}),
         HOLON_HOME: home,
-        HOLON_MODEL: "openai/gpt-5.4",
-        OPENAI_API_KEY: "e2e-provider-key",
+        HOLON_AGENT_ID: DEFAULT_AGENT_ID,
+        ...(options.emptyConfig ? {} : {
+          HOLON_MODEL: "openai/gpt-5.4",
+          OPENAI_API_KEY: "e2e-provider-key",
+        }),
         HOLON_OPENAI_BASE_URL: stubProvider.baseUrl,
+        HOLON_DISABLE_PROVIDER_FALLBACK: "true",
         HOLON_CONTROL_AUTH_MODE: "required",
         HOLON_CALLBACK_BASE_URL: baseUrl,
         ...(options.env ?? {}),
@@ -178,26 +331,11 @@ async function createDaemon(
     stderrStream = createWriteStream(stderrPath, { flags: "a" });
     child.stderr.pipe(stderrStream);
     await waitForReady(baseUrl, controlToken, child);
-    if (!agentCreated) {
-      const response = await fetch(
-        `${baseUrl}/api/control/agents/${DEFAULT_AGENT_ID}/create`,
-        {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${controlToken}`,
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({
-            authority_class: "operator_instruction",
-            template: null,
-          }),
-        },
-      );
-      if (!response.ok) {
-        throw new Error(
-          `agent bootstrap failed with ${response.status}: ${await response.text()}`,
-        );
-      }
+    if (!agentCreated && !options.emptyConfig && options.createInitialAgent !== false) {
+      await createAgentReady({ api }, DEFAULT_AGENT_ID, {
+        authority_class: "operator_instruction",
+        template: null,
+      });
       agentCreated = true;
     }
   };
@@ -225,6 +363,7 @@ async function createDaemon(
 
   const controller: DaemonController = {
     agentId: DEFAULT_AGENT_ID,
+    home,
     baseUrl,
     token: controlToken,
     api,
@@ -284,6 +423,7 @@ export const test = base.extend<Fixtures>({
     const consoleMessages: string[] = [];
     const requestFailures: string[] = [];
     const errorResponses: string[] = [];
+    const pendingErrorReads: Promise<void>[] = [];
     page.on("console", (message) => {
       consoleMessages.push(`[${message.type()}] ${message.text()}`);
     });
@@ -294,15 +434,41 @@ export const test = base.extend<Fixtures>({
     });
     page.on("response", (response) => {
       if (response.status() >= 400) {
-        errorResponses.push(
-          `${response.status()} ${response.request().method()} ${response.url()}`,
-        );
+        const entry = `${response.status()} ${response.request().method()} ${response.url()}`;
+        if (response.status() === 503) {
+          const retryAfter = response.headers()["retry-after"] ?? null;
+          pendingErrorReads.push(response.text().then((text) => {
+            try {
+              const body = JSON.parse(text) as {
+                code?: unknown;
+                retryable?: unknown;
+                context?: { operation?: unknown; persistence_certainty?: unknown };
+              };
+              const fields = {
+                code: typeof body?.code === "string" ? body.code : null,
+                retryable: typeof body?.retryable === "boolean" ? body.retryable : null,
+                retry_after: retryAfter,
+                operation: typeof body?.context?.operation === "string" ? body.context.operation : null,
+                persistence_certainty: typeof body?.context?.persistence_certainty === "string"
+                  ? body.context.persistence_certainty : null,
+              };
+              errorResponses.push(`${entry} ${JSON.stringify(fields)}`);
+            } catch {
+              errorResponses.push(`${entry} {"retry_after":${JSON.stringify(retryAfter)},"parse_error":true}`);
+            }
+          }).catch(() => {
+            errorResponses.push(`${entry} {"retry_after":${JSON.stringify(retryAfter)},"body_unavailable":true}`);
+          }));
+        } else {
+          errorResponses.push(entry);
+        }
       }
     });
 
     await use();
 
     if (testInfo.status === testInfo.expectedStatus) return;
+    await Promise.allSettled(pendingErrorReads);
     await testInfo.attach("browser-console", {
       body: Buffer.from(consoleMessages.join("\n")),
       contentType: "text/plain",
@@ -315,12 +481,13 @@ export const test = base.extend<Fixtures>({
       const bridge = window.__HOLON_E2E__;
       if (!bridge) return null;
       const snapshot = bridge.snapshot();
-      const ledgers = await Promise.all(snapshot.agentIds.map(async (agentId) => ({
+      // The ledger bridges are retired tombstones (#3808); attach the
+      // conversation read-model probe for every visible agent instead.
+      const conversations = snapshot.agentIds.map((agentId) => ({
         agentId,
-        ledger: await bridge.ledger(agentId),
-        partitions: await bridge.ledgerPartitions(agentId),
-      })));
-      return { snapshot, ledgers };
+        conversation: bridge.conversation(agentId),
+      })).filter((entry) => entry.conversation !== null);
+      return { snapshot, conversations };
     }).catch((error: unknown) => ({ error: String(error) }));
     await testInfo.attach("diagnostics", {
       body: Buffer.from(JSON.stringify(diagnostics, null, 2)),

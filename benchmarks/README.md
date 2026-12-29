@@ -43,6 +43,13 @@ Repo-local layout:
 - `tasks/<task_id>.yaml`
 - `suites/<suite_id>.yaml`
 
+Manifest and suite validation is implemented in
+`benchmark/lib/manifest.mjs`. Task manifests require the repository, issue,
+base revision, benchmark mode, task kind, evaluation policy, budget, review,
+and metadata groups; suites require task references, runner definitions, PR
+policy, and timeout configuration. Use `validate-manifest` before a real-repo
+run when checking a new task.
+
 Use:
 
 ```bash
@@ -63,6 +70,13 @@ node benchmark/run.mjs suite --suite benchmarks/suites/deepseek-transport-pilot.
 This command uses paid provider traffic. Run it only with operator authorization
 and required credentials. The suite disables provider fallback and does not
 create PRs or change the default DeepSeek route.
+
+Node harness results are rooted at `.benchmark-results/`. Individual
+task/runner repetitions are stored below the selected label, and suite runs
+also emit `paired-summary.json` and `paired-summary.md`. The default CI
+workflow does not execute these real-repo commands or upload this directory;
+its benchmark job uploads the Rust performance JSON files under
+`target/performance/`.
 
 To push benchmark branches and create draft PRs, either:
 
@@ -91,6 +105,64 @@ The HTTP suite constructs 101 visible agents and 200 work items before timing,
 then covers the runtime performance snapshot, agent roster, and single or
 repeated large work-item responses through in-process `Router::oneshot`
 requests. It does not bind a socket or include network transfer time.
+
+The HTTP suite also has explicitly selected child-state workloads. They use a
+temporary SQLite database, `StubProvider`, and real uncached parent `/state`
+requests; fixture setup is outside the request timer:
+
+```bash
+HOLON_BENCH_FILTER=http.child_state.loaded.0,http.child_state.loaded.1,http.child_state.loaded.50 \
+HOLON_BENCH_SAMPLES=3 HOLON_BENCH_CHILD_REQUESTS=3 \
+cargo bench --bench http_control > child-state.json
+```
+
+Each child owns three active tasks (queued/running/cancelling). History defaults
+to zero; `HOLON_BENCH_CHILD_HISTORY=100000` explicitly adds unrelated terminal
+tasks. Requests are serial and bounded by `HOLON_BENCH_CHILD_BUDGET_MS` (default
+60000 per cell) and `HOLON_BENCH_CHILD_TIMEOUT_MS` (default 15000 per request).
+These are outer harness limits, not overrides of production projection gates.
+The harness stops at the first unsuccessful request and skips all subsequent
+workloads, including non-child workloads in a mixed filter; check `warmup`,
+`outcomes`, and `load.aborted`, not just the command exit status.
+Each fixture host is shut down before its temporary home is removed, including
+setup/measurement failures and early aborts. Shutdown is outside request timing;
+failure to finish within 15 seconds aborts the suite rather than starting
+another cell. Completed cells record this in `fixture_cleanup`.
+
+Beyond the serial fresh-AppState workload, the `child-state.v3` fixture also
+supports shared-gate cells: `HOLON_BENCH_CHILD_CONCURRENCY` closed-loop workers
+share one AppState and projection gate; `HOLON_BENCH_CHILD_ROUTE_MIX=state|snapshot|mixed`
+selects routes (the snapshot routes exercise the per-request capability
+preflight lane, `/state` does not); `HOLON_BENCH_CHILD_PARENTS` creates distinct
+parent state keys. Saturation cells set `HOLON_BENCH_CHILD_ARRIVAL_PER_SEC`
+with a `HOLON_BENCH_CHILD_MAX_INFLIGHT` bound; there, classified queue-full 503
+responses are expected outcomes recorded per reason under `failure_reasons`
+instead of aborting the cell, while any other failure still stops it.
+`HOLON_BENCH_CHILD_LOAD_MODE=loaded|unloaded|mixed` selects whether children
+are runtime-loaded or storage-backed, and benchmark ids are
+`http.child_state.<load_mode>.<children>`. Concurrent cells report one
+before/after cell-level stage and gate delta instead of summing overlapping
+per-request stage counters.
+
+`child_state` results include HTTP/child-summary p50 and p95, CPU and peak RSS,
+inclusive attribution-stage deltas, and independent read-only SQL probes with
+query plans, fullscan/VM steps, and returned/decoded row counts. Nested stages
+overlap; SQL probes are not request timings. p99 stays null unless every one of
+at least three batches has 1000 successful requests.
+For comparisons, save old/new executables, run A-A then A-B-B-A with the same
+fixture/settings, and label each invocation with `HOLON_BENCH_COMPARISON=AA`
+or `ABBA` and `HOLON_BENCH_POSITION` (one-based). Labels do not switch code.
+Avoid concurrent benchmarks, preserve failures, and report missing concurrency
+or `/snapshot` coverage rather than inferring production capacity or 503 fixes.
+See the [stage 1 child-state results](child-state-stage1.md) for the bounded
+#3745 comparison, deadline-censored baseline, and unmeasured matrix.
+See the [preflight admission queue results](projection-preflight-queue-3745-3800.md)
+for the shared-gate #3745/#3800 acceptance cells and their uncovered matrix.
+
+The opt-in [State HTTP retention comparison](state-http.md) adds loaded/cold
+agents, shared-gate clients, Work queues and continuous writer updates. It uses
+saved original/candidate executables and preserves per-cell failures.
+
 The memory suite isolates every sample in a child process, grows a session with
 1,000 events and 100 briefs, repeatedly reads bounded history windows, and
 records current/peak RSS plus SQLite directory growth before and after dropping

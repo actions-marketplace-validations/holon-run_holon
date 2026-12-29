@@ -11,6 +11,7 @@ CALLBACK_CAPABILITY_PATTERN = re.compile(
 )
 SCENARIOS = (
     "runtime-agent-lifecycle",
+    "runtime-shared-credential-delete",
     "runtime-upgrade-v030",
     "runtime-upgrade-interrupted-schema47",
     "scheduler-task-wait",
@@ -24,6 +25,7 @@ SCENARIOS = (
     "scheduler-worktree",
     "scheduler-spawn",
     "scheduler-checkpoint",
+    "scheduler-timer-admission",
 )
 
 
@@ -71,11 +73,17 @@ class Scenario:
         self.workspace_ids: list[str] = []
         self.execution_root_ids: list[str] = []
         self.first_turn_closed = False
-        self.current_input_text = ""
+        self.current_inputs: list[dict[str, Any]] = []
         self.extra_requests = 0
         self.lock = threading.Lock()
         self.interrupted_schema47_seen = False
         self.interrupted_schema47_kinds: set[str] = set()
+        self.timer_ids: list[str] = []
+        self.timer_dispatch_requests: list[dict[str, Any]] = []
+        self.shared_delete_operations: dict[str, dict[str, Any]] = {}
+        self.shared_delete_children: set[str] = set()
+        self.shared_delete_pending: dict[str, str] = {}
+        self.upgrade_markers_seen: set[str] = set()
 
     def observe(self, request: dict[str, Any]) -> str:
         raw = json.dumps(request, ensure_ascii=False)
@@ -85,6 +93,9 @@ class Scenario:
         for task_id in re.findall(r"task_[0-9a-f]{15}", raw):
             if task_id not in self.task_ids:
                 self.task_ids.append(task_id)
+        for timer_id in re.findall(r"timer_[0-9a-f]{15}", raw):
+            if timer_id not in self.timer_ids:
+                self.timer_ids.append(timer_id)
         for workspace_id in re.findall(r"ws_[0-9a-f]+", raw):
             if workspace_id not in self.workspace_ids:
                 self.workspace_ids.append(workspace_id)
@@ -133,7 +144,7 @@ class Scenario:
         return raw
 
     @staticmethod
-    def current_input(request: dict[str, Any]) -> str:
+    def current_input_items(request: dict[str, Any]) -> list[dict[str, Any]]:
         texts = [
             content["text"]
             for item in request.get("input", [])
@@ -142,10 +153,80 @@ class Scenario:
             if isinstance(content, dict) and isinstance(content.get("text"), str)
         ]
         for text in reversed(texts):
-            marker = "## current_input\nCurrent input:\n"
-            if marker in text:
-                return text.rsplit(marker, 1)[1]
-        return ""
+            section = re.search(r"(?m)^## current_input\n", text)
+            if section is None:
+                continue
+            current = text[section.end():]
+            if current.startswith(
+                "Current input batch (receive order; each item retains its own "
+                "authority and reply route):\n"
+            ):
+                headers = list(re.finditer(
+                    r"(?m)^- reply_context_id: [^\n]+\n"
+                    r"  source_ref: [^\n]+\n  provenance: ([^\n]+)\n",
+                    current,
+                ))
+                items = []
+                for index, header in enumerate(headers):
+                    end = headers[index + 1].start() if index + 1 < len(headers) else len(current)
+                    rendered = current[header.end():end]
+                    body = re.search(
+                        r"(?m)^  representation: (?:full|bounded_preview)\n"
+                        r"  body(?: preview)?:\n",
+                        rendered,
+                    )
+                    provenance = json.loads(header[1])
+                    if body is None or not isinstance(provenance, dict):
+                        raise ValueError("Invalid current input batch item")
+                    items.append({
+                        "provenance": provenance,
+                        "body": rendered[body.end():].strip(),
+                    })
+                return items
+            if current.startswith("Current input:\n"):
+                # Retained upgrade fixtures still use the pre-batch projection.
+                headers = list(re.finditer(
+                    r"(?m)^- ((?:\[[^\]\n]+\])+)[ \t]*", current,
+                ))
+                items = []
+                for index, header in enumerate(headers):
+                    tags = re.findall(r"\[([^\]]+)\]", header[1])
+                    end = headers[index + 1].start() if index + 1 < len(headers) else len(current)
+                    items.append({
+                        "provenance": {
+                            "kind": next(
+                                (tag.removeprefix("trigger:") for tag in tags
+                                 if tag.startswith("trigger:")),
+                                None,
+                            ),
+                            "authority_class": (
+                                "runtime_instruction" if "runtime_instruction" in tags else None
+                            ),
+                            "origin": {"kind": tags[0]},
+                        },
+                        "body": current[header.end():end].strip(),
+                    })
+                return items
+        return []
+
+    @staticmethod
+    def current_input(request: dict[str, Any]) -> str:
+        return "\n".join(item["body"] for item in Scenario.current_input_items(request))
+
+    @staticmethod
+    def is_runtime_input(item: dict[str, Any], kind: str) -> bool:
+        provenance = item["provenance"]
+        return (
+            provenance.get("kind") == kind
+            and provenance.get("authority_class") == "runtime_instruction"
+            and provenance.get("origin", {}).get("kind") == "system"
+        )
+
+    def has_runtime_input(self, kind: str, marker: str) -> bool:
+        return any(
+            self.is_runtime_input(item, kind) and marker in item["body"]
+            for item in self.current_inputs
+        )
 
     def call(
         self, name: str, args: dict[str, Any], text: str | None = None
@@ -158,15 +239,24 @@ class Scenario:
     def consume(self, request: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         if self.name == "runtime-upgrade-interrupted-schema47":
             raw = self.observe(request)
+            # #3025 keeps interrupted-turn operator input in the serialized
+            # history, so candidate recovery prompts replay the old-phase
+            # markers in the full payload. Collect the interrupted kinds from
+            # the raw payload (the status endpoint attests both blockers),
+            # but stall only while the live current_input still carries the
+            # marker; candidate turns must not be blocked by replayed history.
+            current = self.current_input(request)
             if "UPGRADE-SCHEMA47-LIFECYCLE-" in raw:
                 with self.lock:
                     self.interrupted_schema47_kinds.add("agent_lifecycle")
                     self.interrupted_schema47_seen = True
-                threading.Event().wait(300)
             if "UPGRADE-SCHEMA47-WORKITEM-" in raw:
                 with self.lock:
                     self.interrupted_schema47_kinds.add("work_item")
                     self.interrupted_schema47_seen = True
+            if "UPGRADE-SCHEMA47-LIFECYCLE-" in current:
+                threading.Event().wait(300)
+            if "UPGRADE-SCHEMA47-WORKITEM-" in current:
                 threading.Event().wait(300)
             markers = re.findall(r"UPGRADE-SCHEMA47-CANDIDATE-[0-9a-f]+", raw)
             return 200, response(
@@ -177,8 +267,8 @@ class Scenario:
             raw = self.observe(request)
             if request.get("instructions") == "Reply with exactly OK.":
                 return 200, response([text_item("OK")], "resp_doctor")
-            current_input = self.current_input(request)
-            self.current_input_text = current_input
+            self.current_inputs = self.current_input_items(request)
+            current_input = "\n".join(item["body"] for item in self.current_inputs)
             if (
                 self.name == "scheduler-spawn"
                 and "SCHEDULER-SPAWN-CHILD-" in current_input
@@ -191,24 +281,50 @@ class Scenario:
                     [text_item(f"Child completed {marker}.")],
                     "resp_scheduler_spawn_child",
                 )
-            if (
-                "[trigger:internal_followup][runtime_instruction][InternalFollowup]"
-                in current_input
-                and "This is the first run of Holon" in current_input
+            if self.current_inputs and all(
+                self.is_runtime_input(item, "internal_followup")
+                and item["body"].startswith("This is the first run of Holon")
+                for item in self.current_inputs
             ):
                 return 200, response(
                     [text_item("Deterministic Holon test runtime ready.")], "resp_intro"
                 )
+            if self.current_inputs and all(
+                self.is_runtime_input(item, "internal_followup")
+                and item["body"].startswith(
+                    "This agent was just created without an initial message"
+                )
+                for item in self.current_inputs
+            ):
+                # #2795: agents created without an explicit initial_message run
+                # one runtime-owned bootstrap initialization turn. Answer it
+                # deterministically without consuming a scripted phase.
+                return 200, response(
+                    [text_item("Agent bootstrap initialization complete.")],
+                    "resp_agent_bootstrap_intro",
+                )
             if self.name == "runtime-upgrade-v030":
-                # Serialized history carries the earlier phase marker, so the
-                # current prompt's marker is the last occurrence in the payload.
-                markers = re.findall(r"UPGRADE-V030-(?:OLD|NEW)-[0-9a-f]+", raw)
-                if markers and self.phase < self.expected_phase():
+                # History must never consume a phase intended for a new prompt.
+                markers = re.findall(
+                    r"UPGRADE-V030-(?:OLD|NEW)-[0-9a-f]+", current_input
+                )
+                if (
+                    markers
+                    and markers[-1] not in self.upgrade_markers_seen
+                    and self.phase < self.expected_phase()
+                ):
+                    self.upgrade_markers_seen.add(markers[-1])
                     self.phase += 1
                     return 200, response(
                         [text_item(markers[-1])],
                         f"resp_runtime_upgrade_v030_{self.phase}",
                     )
+                self.extra_requests += 1
+                return 409, {
+                    "error": {"type": "transcript_exhausted", "message": str(self.phase)}
+                }
+            if self.name == "runtime-shared-credential-delete":
+                return self.shared_credential_delete(request, current_input)
             if self.name == "runtime-agent-lifecycle":
                 markers = re.findall(
                     r"AGENT-LIFECYCLE-(?:BEFORE|AFTER)-[0-9a-f]+",
@@ -250,7 +366,76 @@ class Scenario:
                 return self.spawn()
             if self.name == "scheduler-checkpoint":
                 return self.checkpoint()
+            if self.name == "scheduler-timer-admission":
+                return self.timer_admission(raw)
             return 409, {"error": {"type": "unknown_scenario", "message": self.name}}
+
+    def timer_admission(self, raw: str) -> tuple[int, dict[str, Any]]:
+        markers = re.findall(r"SCHEDULER-TIMER-ADMISSION-[0-9a-f]+", raw)
+        marker = markers[-1] if markers else "SCHEDULER-TIMER-ADMISSION-missing"
+        todos = [
+            {"text": "timer-dispatch-1", "state": "pending"},
+            {"text": "timer-dispatch-2", "state": "pending"},
+        ]
+        if self.phase == 0:
+            return self.call(
+                "CreateWorkItem",
+                {"objective": marker, "plan_status": "ready", "todo_list": todos},
+            )
+        if len(self.work_ids) != 1:
+            return 409, {"error": {"type": "timer_work_item_identity"}}
+        wid = self.work_ids[0]
+        if self.phase == 1:
+            return self.call("PickWorkItem", {"work_item_id": wid})
+        if self.phase == 2:
+            # The harness checks the first stable exact wait before restarting;
+            # this interval leaves room for that barrier, not a blind sleep.
+            return self.call(
+                "CreateTimer",
+                {"duration_ms": 30000, "interval_ms": 30000, "summary": marker},
+            )
+        if len(self.timer_ids) != 1:
+            return 409, {"error": {"type": "timer_identity"}}
+        timer_id = self.timer_ids[0]
+        if self.phase in {3, 6}:
+            return self.call(
+                "WaitFor",
+                {
+                    "wake": "timer", "resource": timer_id, "delivery": "silent",
+                    "reason": f"exact timer admission dispatch {1 if self.phase == 3 else 2}",
+                },
+            )
+        if self.phase in {4, 7}:
+            ticks = [
+                item["provenance"] for item in self.current_inputs
+                if item["provenance"].get("kind") == "timer_tick"
+                and item["provenance"].get("authority_class") == "runtime_instruction"
+                and item["provenance"].get("origin", {}).get("kind") == "timer"
+                and item["provenance"].get("origin", {}).get("timer_id") == timer_id
+                and item["provenance"].get("work_item_id") == wid
+            ]
+            if len(ticks) != 1 or any(
+                entry["message_id"] == ticks[0].get("id")
+                for entry in self.timer_dispatch_requests
+            ):
+                return 409, {"error": {"type": "missing_exact_timer_dispatch"}}
+            self.timer_dispatch_requests.append({
+                "phase": self.phase, "message_id": ticks[0]["id"],
+                "work_item_id": wid, "timer_id": timer_id,
+            })
+            return self.call(
+                "GetWorkItem", {"work_item_id": wid, "include_todo_list": True}
+            )
+        if self.phase in {5, 8}:
+            todos[0]["state"] = "completed"
+            if self.phase == 8:
+                todos[1]["state"] = "completed"
+            return self.call(
+                "UpdateWorkItem", {"work_item_id": wid, "todo_list": todos}
+            )
+        if self.phase == 9:
+            return self.call("CancelTimer", {"timer_id": timer_id})
+        return self.call("CompleteWorkItem", {"work_item_id": wid}, f"{marker}-COMPLETE")
 
     def multi(self) -> tuple[int, dict[str, Any]]:
         if self.phase == 0:
@@ -288,9 +473,8 @@ class Scenario:
                 "error": {"type": "missing_work_item_id", "message": str(self.phase)}
             }
         wid = self.work_ids[index]
-        if self.phase == 7 and (
-            "[trigger:system_tick]" not in self.current_input_text
-            or self.markers["multi_b"] not in self.current_input_text
+        if self.phase == 7 and not self.has_runtime_input(
+            "system_tick", self.markers["multi_b"]
         ):
             if self.first_turn_closed:
                 return 409, {
@@ -374,12 +558,55 @@ class Scenario:
             args: dict[str, Any] = {
                 "wake": wake,
                 "reason": f"deterministic {marker_key} wait",
+                "delivery": "silent",
             }
             if wake == "external":
                 args["resource"] = self.markers.get(
                     "callback", "docker-e2e:deterministic"
                 )
             return self.call("WaitFor", args)
+        if wake == "external":
+            if self.phase == 3:
+                return self.call(
+                    "PickWorkItem",
+                    {
+                        "work_item_id": wid,
+                        "clear_blocker": True,
+                        "reason": "external inbox wake received",
+                    },
+                )
+            if self.phase == 4:
+                self.phase += 1
+                return 200, response(
+                    [text_item("Resumed waiting WorkItem after external inbox wake.")],
+                    "resp_external_inbox_wake_resumed",
+                )
+            if self.phase == 5:
+                return self.call(
+                    "GetWorkItem", {"work_item_id": wid, "include_todo_list": True}
+                )
+            if self.phase == 6:
+                return self.call(
+                    "UpdateWorkItem",
+                    {
+                        "work_item_id": wid,
+                        "todo_list": [
+                            {"text": f"{todo_prefix}-wait", "state": "completed"},
+                            {"text": f"{todo_prefix}-complete", "state": "completed"},
+                        ],
+                    },
+                )
+            if self.phase == 7:
+                completion = self.markers.get(f"{marker_key}_complete") or self.markers[
+                    marker_key
+                ].replace(
+                    f"SCHEDULER-{marker_key.upper()}-WAIT-",
+                    f"SCHEDULER-{marker_key.upper()}-COMPLETE-",
+                )
+                return self.call("CompleteWorkItem", {"work_item_id": wid}, completion)
+            return 409, {
+                "error": {"type": "transcript_exhausted", "message": str(self.phase)}
+            }
         if self.phase == 3:
             return self.call(
                 "GetWorkItem", {"work_item_id": wid, "include_todo_list": True}
@@ -452,9 +679,10 @@ class Scenario:
                     "wake": "task_result",
                     "resource": self.task_ids[-1],
                     "reason": "deterministic task completion",
+                    "delivery": "silent",
                 },
             )
-        if self.phase in {4, 6}:
+        if self.phase == 4:
             return self.call(
                 "GetWorkItem",
                 {"work_item_id": wid, "include_todo_list": True},
@@ -468,9 +696,30 @@ class Scenario:
                         "callback", "docker-e2e:deterministic"
                     ),
                     "reason": "deterministic external completion",
+                    "delivery": "silent",
+                },
+            )
+        if self.phase == 6:
+            return self.call(
+                "PickWorkItem",
+                {
+                    "work_item_id": wid,
+                    "clear_blocker": True,
+                    "reason": "external inbox wake received",
                 },
             )
         if self.phase == 7:
+            self.phase += 1
+            return 200, response(
+                [text_item("Resumed task-wait WorkItem after external inbox wake.")],
+                "resp_task_wait_external_resumed",
+            )
+        if self.phase == 8:
+            return self.call(
+                "GetWorkItem",
+                {"work_item_id": wid, "include_todo_list": True},
+            )
+        if self.phase == 9:
             return self.call(
                 "UpdateWorkItem",
                 {
@@ -481,7 +730,7 @@ class Scenario:
                     ],
                 },
             )
-        if self.phase == 8:
+        if self.phase == 10:
             return self.call(
                 "CompleteWorkItem",
                 {"work_item_id": wid},
@@ -542,6 +791,7 @@ class Scenario:
                         "callback", "docker-e2e:deterministic"
                     ),
                     "reason": "deterministic concurrent wait",
+                    "delivery": "silent",
                 },
             )
         if len(self.work_ids) < 2:
@@ -571,11 +821,7 @@ class Scenario:
                 self.markers.get("concurrent_complete_b", "concurrent-complete-b"),
             )
         if self.phase == 6:
-            marker = self.markers.get("concurrent_a", "SCHEDULER-CONCURRENT-A")
-            if (
-                "[trigger:" not in self.current_input_text
-                or marker not in self.current_input_text
-            ):
+            if not self.has_runtime_input("system_tick", "inbox wake"):
                 self.phase += 1
                 return 200, response(
                     [text_item("Completed deterministic concurrent WorkItem B.")],
@@ -584,10 +830,25 @@ class Scenario:
             self.phase += 1
         if self.phase == 7:
             return self.call(
+                "PickWorkItem",
+                {
+                    "work_item_id": self.work_ids[0],
+                    "clear_blocker": True,
+                    "reason": "external inbox wake received",
+                },
+            )
+        if self.phase == 8:
+            self.phase += 1
+            return 200, response(
+                [text_item("Resumed deterministic concurrent WorkItem A after inbox wake.")],
+                "resp_concurrent_a_resumed",
+            )
+        if self.phase == 9:
+            return self.call(
                 "GetWorkItem",
                 {"work_item_id": self.work_ids[0], "include_todo_list": True},
             )
-        if self.phase == 8:
+        if self.phase == 10:
             return self.call(
                 "UpdateWorkItem",
                 {
@@ -598,7 +859,7 @@ class Scenario:
                     ],
                 },
             )
-        if self.phase == 9:
+        if self.phase == 11:
             return self.call(
                 "CompleteWorkItem",
                 {"work_item_id": self.work_ids[0]},
@@ -646,6 +907,7 @@ class Scenario:
                 {
                     "wake": "operator_input",
                     "reason": "deterministic compaction wait",
+                    "delivery": "silent",
                 },
             )
         if self.phase == 6:
@@ -699,6 +961,7 @@ class Scenario:
             args: dict[str, Any] = {
                 "wake": wake,
                 "reason": f"deterministic {prefix} wait",
+                "delivery": "silent",
             }
             if wake == "external":
                 args["resource"] = self.markers.get(
@@ -750,17 +1013,11 @@ class Scenario:
                 self.markers.get(f"{prefix}_complete_b", f"{prefix}-complete-b"),
             )
         if self.phase == 8:
-            self.phase += 1
-            return 200, response(
-                [text_item("Completed deterministic interject WorkItem.")],
-                f"resp_{prefix}_interject_complete",
-            )
-        if self.phase == 9:
             return self.call(
                 "GetWorkItem",
                 {"work_item_id": self.work_ids[0], "include_todo_list": True},
             )
-        if self.phase == 10:
+        if self.phase == 9:
             return self.call(
                 "UpdateWorkItem",
                 {
@@ -771,7 +1028,7 @@ class Scenario:
                     ],
                 },
             )
-        if self.phase == 11:
+        if self.phase == 10:
             return self.call(
                 "CompleteWorkItem",
                 {"work_item_id": self.work_ids[0]},
@@ -964,6 +1221,7 @@ class Scenario:
                         "callback", "docker-e2e:deterministic"
                     ),
                     "reason": "deterministic checkpoint wait",
+                    "delivery": "silent",
                 },
             )
         if self.phase == 5:
@@ -991,17 +1249,34 @@ class Scenario:
                 ),
             )
         if self.phase == 8:
+            if not self.has_runtime_input("system_tick", "inbox wake"):
+                self.phase += 1
+                return 200, response(
+                    [text_item("Completed deterministic checkpoint WorkItem B.")],
+                    "resp_checkpoint_b_complete",
+                )
+            self.phase += 1
+        if self.phase == 9:
+            return self.call(
+                "PickWorkItem",
+                {
+                    "work_item_id": self.work_ids[0],
+                    "clear_blocker": True,
+                    "reason": "external inbox wake received",
+                },
+            )
+        if self.phase == 10:
             self.phase += 1
             return 200, response(
-                [text_item("Completed deterministic checkpoint WorkItem B.")],
-                "resp_checkpoint_b_complete",
+                [text_item("Resumed deterministic checkpoint WorkItem A after inbox wake.")],
+                "resp_checkpoint_a_resumed",
             )
-        if self.phase == 9:
+        if self.phase == 11:
             return self.call(
                 "GetWorkItem",
                 {"work_item_id": self.work_ids[0], "include_todo_list": True},
             )
-        if self.phase == 10:
+        if self.phase == 12:
             return self.call(
                 "UpdateWorkItem",
                 {
@@ -1012,7 +1287,7 @@ class Scenario:
                     ],
                 },
             )
-        if self.phase == 11:
+        if self.phase == 13:
             return self.call(
                 "CompleteWorkItem",
                 {"work_item_id": self.work_ids[0]},
@@ -1024,22 +1299,104 @@ class Scenario:
             "error": {"type": "transcript_exhausted", "message": str(self.phase)}
         }
 
+    def shared_credential_delete(
+        self, request: dict[str, Any], current_input: str,
+    ) -> tuple[int, dict[str, Any]]:
+        """Route concurrent children by current input, never serialized history."""
+        child = re.search(r"SHARED-DELETE-CHILD-(?:target|sibling)-[0-9a-f]+", current_input)
+        marker = re.search(r"SHARED-DELETE-RESULT-[A-Za-z0-9-]+", current_input)
+        if child and marker is None:
+            if child[0] in self.shared_delete_children:
+                self.extra_requests += 1
+                return 409, {"error": {"type": "duplicate_child_request"}}
+            self.shared_delete_children.add(child[0])
+            self.phase += 1
+            return 200, response([text_item(child[0])], f"resp_{child[0]}")
+
+        outputs = {
+            item.get("call_id"): item.get("output")
+            for item in request.get("input", [])
+            if isinstance(item, dict) and item.get("type") == "function_call_output"
+        }
+        pending = [cid for cid in outputs if cid in self.shared_delete_pending]
+        if pending:
+            cid = pending[-1]
+            key = self.shared_delete_pending.pop(cid)
+            operation = self.shared_delete_operations[key]
+            output = outputs[cid]
+            if isinstance(output, str):
+                try:
+                    output = json.loads(output)
+                except json.JSONDecodeError:
+                    pass
+            if isinstance(output, dict):
+                output = output.get("envelope", {}).get("result", output.get("result", output))
+            if operation["operation"] == "spawn" and operation["stage"] == 1:
+                if not isinstance(output, dict) or not isinstance(output.get("agent_id"), str):
+                    return 409, {"error": {"type": "missing_invoke_identity"}}
+                operation["stage"] = 2
+                return self.shared_delete_call(
+                    key, "GetAgent", {"agent_id": output["agent_id"]},
+                )
+            if operation["operation"] == "stale" and "agent_cleanup_stale_incarnation" not in json.dumps(output):
+                return 409, {"error": {"type": "missing_stale_rejection"}}
+            operation["stage"] = 3
+            self.phase += 1
+            return 200, response([text_item(key)], f"resp_{key}")
+        if marker is None:
+            self.extra_requests += 1
+            return 409, {"error": {"type": "missing_current_delete_operation"}}
+        key = marker[0]
+        if key in self.shared_delete_operations:
+            self.extra_requests += 1
+            return 409, {"error": {"type": "duplicate_delete_operation"}}
+        operation_match = re.search(r"SHARED-DELETE-OP:(spawn|delete|stale|alive)", current_input)
+        data_match = re.search(r"SHARED-DELETE-DATA:(\{[^\n]*\})", current_input)
+        if operation_match is None or data_match is None:
+            return 409, {"error": {"type": "missing_delete_operation_data"}}
+        operation = operation_match[1]
+        data = json.loads(data_match[1])
+        self.shared_delete_operations[key] = {"operation": operation, "stage": 1}
+        if operation == "spawn":
+            return self.shared_delete_call(key, "InvokeAgent", {
+                "target": {"kind": "new_subagent", "workspace_mode": "inherit"},
+                "initial_message": (
+                    f"Reply exactly {data['child_marker']}. Do not create any files "
+                    "or user deliverables; do not call tools."
+                ),
+            })
+        if operation in {"delete", "stale"}:
+            return self.shared_delete_call(key, "DeleteAgent", data)
+        self.shared_delete_operations[key]["stage"] = 3
+        self.phase += 1
+        return 200, response([text_item(key)], f"resp_{key}")
+
+    def shared_delete_call(
+        self, marker: str, name: str, args: dict[str, Any],
+    ) -> tuple[int, dict[str, Any]]:
+        cid = f"shared-delete-{self.phase}-{name}"
+        self.shared_delete_pending[cid] = marker
+        self.phase += 1
+        return 200, response([call_item(cid, name, args)], f"resp_{cid}")
+
     def expected_phase(self) -> int:
         return {
             "runtime-agent-lifecycle": 2,
-            "runtime-upgrade-v030": 2,
+            "runtime-shared-credential-delete": 21,
+            "runtime-upgrade-v030": 6,
             "runtime-upgrade-interrupted-schema47": 0,
-            "scheduler-task-wait": 9,
+            "scheduler-task-wait": 11,
             "scheduler-provider-retry": 2,
             "scheduler-multi": 11,
-            "scheduler-external": 6,
+            "scheduler-external": 8,
             "scheduler-operator": 6,
-            "scheduler-concurrent": 10,
-            "scheduler-interject": 12,
+            "scheduler-concurrent": 12,
+            "scheduler-interject": 11,
             "scheduler-compaction": 9,
             "scheduler-worktree": 11,
             "scheduler-spawn": 6,
-            "scheduler-checkpoint": 12,
+            "scheduler-checkpoint": 14,
+            "scheduler-timer-admission": 11,
         }[self.name]
 
     def status(self) -> dict[str, Any]:
@@ -1057,13 +1414,16 @@ class Scenario:
                 "complete": complete,
             }
         expected = self.expected_phase()
-        return {
+        status = {
             "scenario": self.name,
             "phase": self.phase,
             "expected_phase": expected,
             "extra_requests": self.extra_requests,
             "complete": self.phase == expected and self.extra_requests == 0,
         }
+        if self.name == "scheduler-timer-admission":
+            status["timer_dispatch_requests"] = self.timer_dispatch_requests
+        return status
 
 
 def make_handler(scenario: Scenario, log: Path) -> type[BaseHTTPRequestHandler]:
@@ -1099,6 +1459,14 @@ def make_handler(scenario: Scenario, log: Path) -> type[BaseHTTPRequestHandler]:
                     raise ValueError
             except (ValueError, json.JSONDecodeError):
                 self.send_json(400, {"error": {"type": "invalid_json"}})
+                return
+            if (
+                scenario.name == "runtime-shared-credential-delete"
+                and "SHARED-DELETE-" in json.dumps(request)
+                and self.headers.get("Authorization") != "Bearer deterministic-shared-credential"
+            ):
+                scenario.extra_requests += 1
+                self.send_json(401, {"error": {"type": "shared_credential_required"}})
                 return
             log.parent.mkdir(parents=True, exist_ok=True)
             with log.open("a") as stream:

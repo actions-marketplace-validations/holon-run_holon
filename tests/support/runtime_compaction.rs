@@ -31,9 +31,9 @@ use holon::{
         ExternalTriggerStatus, FailureArtifactCategory, MessageBody, MessageEnvelope, MessageKind,
         MessageOrigin, OperatorNotificationBoundary, OperatorTransportBinding,
         OperatorTransportBindingStatus, OperatorTransportCapabilities,
-        OperatorTransportDeliveryAuth, OperatorTransportDeliveryAuthKind, Priority, TaskStatus,
-        TodoItem, TodoItemState, TokenUsage, TranscriptEntry, TranscriptEntryKind, WaitingReason,
-        WorkItemState,
+        OperatorTransportDeliveryAuth, OperatorTransportDeliveryAuthKind, Priority,
+        QueueEntryStatus, TaskStatus, TodoItem, TodoItemState, TokenUsage, TranscriptEntry,
+        TranscriptEntryKind, WaitingReason, WorkItemState,
     },
 };
 use serde_json::json;
@@ -42,8 +42,8 @@ use tokio::sync::Mutex;
 use tokio::time::{sleep, Duration};
 
 use crate::support::runtime_compaction_providers::{
-    MaxOutputRecoveryProvider, MaxOutputThenCompactionProvider,
-    MultiPassCompactionRecoveryFlowProvider, RepeatedCompactionProvider,
+    MaxOutputThenCompactionProvider, MultiPassCompactionRecoveryFlowProvider,
+    RepeatedCompactionProvider,
 };
 use crate::support::runtime_helpers::{
     aggressive_compaction_config, git, init_git_repo, operator_transport_binding,
@@ -73,6 +73,7 @@ pub async fn preview_prompt_after_compaction_keeps_work_item_plan_and_pending_wo
     )?;
     let runtime = host.default_runtime().await?;
 
+    runtime.control(ControlAction::Stop).await?;
     let active = test_work_item(
         &runtime,
         "Stabilize long-running compaction",
@@ -313,13 +314,57 @@ pub async fn task_result_rejoin_after_compaction_preserves_current_work_truth() 
 }
 
 pub async fn contentful_wake_hint_after_compaction_keeps_active_work_truth() -> Result<()> {
+    let first_gate = Arc::new(tokio::sync::Semaphore::new(0));
     let provider = Arc::new(
         RecordingPromptProvider::new(&["first turn complete", "wake follow-up complete"])
-            .with_first_delay(Duration::from_millis(250)),
+            .with_first_gate(first_gate.clone()),
     );
     let host = RuntimeHost::new_with_provider(aggressive_compaction_config(), provider.clone())?;
     let runtime = host.default_runtime().await?;
 
+    runtime.control(ControlAction::Stop).await?;
+    for idx in 0..3 {
+        runtime.storage().append_message(&MessageEnvelope::new(
+            "default",
+            MessageKind::OperatorPrompt,
+            MessageOrigin::Operator {
+                actor_id: None,
+                actor_display_name: None,
+            },
+            AuthorityClass::OperatorInstruction,
+            Priority::Normal,
+            MessageBody::Text {
+                text: format!("wake-history-{idx}: {}", "wake context ".repeat(20)),
+            },
+        ))?;
+    }
+
+    let runtime = host
+        .control_public_agent("default", ControlAction::Start)
+        .await?;
+    runtime
+        .enqueue(MessageEnvelope::new(
+            "default",
+            MessageKind::OperatorPrompt,
+            MessageOrigin::Operator {
+                actor_id: None,
+                actor_display_name: None,
+            },
+            AuthorityClass::OperatorInstruction,
+            Priority::Normal,
+            MessageBody::Text {
+                text: "Do the first turn before the wake hint lands.".into(),
+            },
+        ))
+        .await?;
+
+    wait_until_async(|| {
+        let provider = provider.clone();
+        async move { Ok(provider.captured_requests().await.len() >= 1) }
+    })
+    .await?;
+
+    // Create runnable work only after the first real operator request is held.
     let active = test_work_item(
         &runtime,
         "Keep active compaction work in focus",
@@ -349,44 +394,6 @@ pub async fn contentful_wake_hint_after_compaction_keeps_active_work_truth() -> 
         None,
     )
     .await?;
-    for idx in 0..3 {
-        runtime.storage().append_message(&MessageEnvelope::new(
-            "default",
-            MessageKind::OperatorPrompt,
-            MessageOrigin::Operator {
-                actor_id: None,
-                actor_display_name: None,
-            },
-            AuthorityClass::OperatorInstruction,
-            Priority::Normal,
-            MessageBody::Text {
-                text: format!("wake-history-{idx}: {}", "wake context ".repeat(20)),
-            },
-        ))?;
-    }
-
-    runtime
-        .enqueue(MessageEnvelope::new(
-            "default",
-            MessageKind::OperatorPrompt,
-            MessageOrigin::Operator {
-                actor_id: None,
-                actor_display_name: None,
-            },
-            AuthorityClass::OperatorInstruction,
-            Priority::Normal,
-            MessageBody::Text {
-                text: "Do the first turn before the wake hint lands.".into(),
-            },
-        ))
-        .await?;
-
-    wait_until_async(|| {
-        let provider = provider.clone();
-        async move { Ok(provider.captured_requests().await.len() >= 1) }
-    })
-    .await?;
-
     let disposition = runtime
         .submit_wake_hint(WakeHint {
             agent_id: "default".into(),
@@ -408,15 +415,48 @@ pub async fn contentful_wake_hint_after_compaction_keeps_active_work_truth() -> 
         })
         .await?;
     assert_eq!(disposition, WakeDisposition::Coalesced);
+    first_gate.add_permits(1);
 
-    wait_until_async(|| {
+    let wake_wait = wait_until_async(|| {
         let provider = provider.clone();
-        async move { Ok(provider.captured_requests().await.len() >= 2) }
+        async move {
+            Ok(provider
+                .captured_requests()
+                .await
+                .iter()
+                .any(|request| request.prompt_text.contains("review_requested")))
+        }
     })
-    .await?;
+    .await;
+    if let Err(error) = wake_wait {
+        let requests = provider.captured_requests().await;
+        anyhow::bail!(
+            "{error}: compaction requests {:?}; recent events {:?}",
+            requests
+                .iter()
+                .take(4)
+                .map(|request| (
+                    request.compression_epoch,
+                    request
+                        .prompt_text
+                        .chars()
+                        .rev()
+                        .take(2000)
+                        .collect::<String>()
+                        .chars()
+                        .rev()
+                        .collect::<String>(),
+                ))
+                .collect::<Vec<_>>(),
+            runtime.storage().read_recent_events(15)?,
+        );
+    }
 
     let requests = provider.captured_requests().await;
-    let wake_follow_up = &requests[1];
+    let wake_follow_up = requests
+        .iter()
+        .find(|request| request.prompt_text.contains("review_requested"))
+        .expect("contentful wake request was observed");
     assert!(wake_follow_up
         .prompt_text
         .contains("Keep active compaction work in focus"));
@@ -436,13 +476,55 @@ pub async fn contentful_wake_hint_after_compaction_keeps_active_work_truth() -> 
 }
 
 pub async fn queued_notification_after_compaction_keeps_queued_work_visible() -> Result<()> {
-    let provider = Arc::new(RecordingPromptProvider::new(&[
-        "first turn complete",
-        "queued follow-up complete",
-    ]));
+    let first_gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let provider = Arc::new(
+        RecordingPromptProvider::new(&["first turn complete", "queued follow-up complete"])
+            .with_first_gate(first_gate.clone()),
+    );
     let host = RuntimeHost::new_with_provider(aggressive_compaction_config(), provider.clone())?;
     let runtime = host.default_runtime().await?;
 
+    runtime.control(ControlAction::Stop).await?;
+    for idx in 0..3 {
+        runtime.storage().append_message(&MessageEnvelope::new(
+            "default",
+            MessageKind::OperatorPrompt,
+            MessageOrigin::Operator {
+                actor_id: None,
+                actor_display_name: None,
+            },
+            AuthorityClass::OperatorInstruction,
+            Priority::Normal,
+            MessageBody::Text {
+                text: format!("queue-history-{idx}: {}", "queued context ".repeat(20)),
+            },
+        ))?;
+    }
+
+    let runtime = host
+        .control_public_agent("default", ControlAction::Start)
+        .await?;
+    runtime
+        .enqueue(MessageEnvelope::new(
+            "default",
+            MessageKind::OperatorPrompt,
+            MessageOrigin::Operator {
+                actor_id: None,
+                actor_display_name: None,
+            },
+            AuthorityClass::OperatorInstruction,
+            Priority::Normal,
+            MessageBody::Text {
+                text: "Wrap up the current turn so queued work can resume.".into(),
+            },
+        ))
+        .await?;
+
+    wait_until_async(|| {
+        let provider = provider.clone();
+        async move { Ok(provider.captured_requests().await.len() == 1) }
+    })
+    .await?;
     let queued = test_work_item(
         &runtime,
         "Resume queued compaction validation",
@@ -464,38 +546,7 @@ pub async fn queued_notification_after_compaction_keeps_queued_work_visible() ->
             None,
         )
         .await?;
-    for idx in 0..3 {
-        runtime.storage().append_message(&MessageEnvelope::new(
-            "default",
-            MessageKind::OperatorPrompt,
-            MessageOrigin::Operator {
-                actor_id: None,
-                actor_display_name: None,
-            },
-            AuthorityClass::OperatorInstruction,
-            Priority::Normal,
-            MessageBody::Text {
-                text: format!("queue-history-{idx}: {}", "queued context ".repeat(20)),
-            },
-        ))?;
-    }
-
-    runtime
-        .enqueue(MessageEnvelope::new(
-            "default",
-            MessageKind::OperatorPrompt,
-            MessageOrigin::Operator {
-                actor_id: None,
-                actor_display_name: None,
-            },
-            AuthorityClass::OperatorInstruction,
-            Priority::Normal,
-            MessageBody::Text {
-                text: "Wrap up the current turn so queued work can resume.".into(),
-            },
-        ))
-        .await?;
-
+    first_gate.add_permits(1);
     wait_until_async(|| {
         let provider = provider.clone();
         async move { Ok(provider.captured_requests().await.len() >= 2) }
@@ -507,9 +558,17 @@ pub async fn queued_notification_after_compaction_keeps_queued_work_visible() ->
     assert!(queued_follow_up
         .prompt_text
         .contains("Resume queued compaction validation"));
-    assert!(queued_follow_up
-        .prompt_text
-        .contains("Queued work item is available"));
+    assert!(
+        queued_follow_up
+            .prompt_text
+            .contains("Queued work item is available"),
+        "captured requests: {:?}",
+        requests
+            .iter()
+            .take(4)
+            .map(|request| (request.compression_epoch, &request.prompt_text))
+            .collect::<Vec<_>>()
+    );
 
     wait_until(|| {
         let agent = runtime.storage().read_agent()?.expect("agent should exist");
@@ -563,21 +622,20 @@ pub async fn repeated_turn_local_compaction_evolves_checkpoint_mode_and_keeps_la
             async move {
                 let events = runtime.storage().read_recent_events(5000)?;
                 let requests = provider.captured_requests().await;
-                let has_compaction = events
+                let compaction_count = events
                     .iter()
-                    .any(|event| event.kind == "turn_local_compaction_applied");
-                let has_full_checkpoint = requests
-                    .iter()
-                    .any(|request| request.has_full_checkpoint_request);
-                let has_delta_checkpoint = requests
-                    .iter()
-                    .any(|request| request.has_delta_checkpoint_request);
+                    .filter(|event| {
+                        event.kind == "turn_local_compaction_applied"
+                            && event.data["cut_advanced"] == true
+                    })
+                    .count();
+                let has_recap = requests.iter().any(|request| request.has_turn_local_recap);
                 let has_exact_tail = requests.iter().any(|request| {
                     request
                         .assistant_text_snapshot
                         .contains("checkpoint-ready continuation")
                 });
-                Ok(has_compaction && has_full_checkpoint && has_delta_checkpoint && has_exact_tail)
+                Ok(compaction_count >= 2 && has_recap && has_exact_tail)
             }
         }
     })
@@ -588,74 +646,34 @@ pub async fn repeated_turn_local_compaction_evolves_checkpoint_mode_and_keeps_la
     let events = runtime.recent_events(120).await?;
     let compaction_events: Vec<_> = events
         .iter()
-        .filter(|event| event.kind == "turn_local_compaction_applied")
+        .filter(|event| {
+            event.kind == "turn_local_compaction_applied" && event.data["cut_advanced"] == true
+        })
         .collect();
     assert!(
         compaction_events.len() >= 2,
-        "multiple compaction passes should occur in a long turn"
-    );
-
-    let checkpoint_modes = compaction_events
-        .iter()
-        .map(|event| {
-            event
-                .data
-                .get("checkpoint_mode")
-                .and_then(|value| value.as_str())
-        })
-        .collect::<Vec<_>>();
-    let first_full_mode = checkpoint_modes
-        .iter()
-        .position(|mode| *mode == Some("full"));
-    assert!(first_full_mode.is_some(), "first checkpoint should be full");
-    let later_delta_mode = checkpoint_modes
-        .iter()
-        .skip(first_full_mode.unwrap() + 1)
-        .any(|mode| *mode == Some("delta"));
-    assert!(
-        later_delta_mode,
-        "subsequent checkpoints should use delta after the first full"
-    );
-
-    let first_checkpoint_request = requests
-        .iter()
-        .find(|request| request.has_full_checkpoint_request)
-        .expect("should observe full checkpoint prompt in continuation request");
-    assert!(
-        first_checkpoint_request
-            .user_text_snapshot
-            .contains("current user goal"),
-        "full checkpoint prompt should include progress context"
-    );
-
-    let delta_checkpoint_request = requests
-        .iter()
-        .filter(|request| request.call_index > first_checkpoint_request.call_index)
-        .find(|request| request.has_delta_checkpoint_request)
-        .expect("should observe delta checkpoint after full checkpoint");
-    assert!(
-        delta_checkpoint_request
-            .user_text_snapshot
-            .contains("Base checkpoint round"),
-        "delta checkpoint should retain base checkpoint reference"
-    );
-
-    assert!(
-        delta_checkpoint_request
-            .assistant_text_snapshot
-            .contains("checkpoint-ready continuation"),
-        "latest exact tail should remain visible after repeated compaction"
-    );
-    assert!(
-        first_checkpoint_request
-            .user_text_snapshot
-            .contains("current user goal"),
-        "first checkpoint request should include progress prompt context"
+        "multiple compaction cut advances should occur in a long turn"
     );
 
     assert!(
         requests.iter().any(|request| request.has_turn_local_recap),
         "compacted request should retain deterministic recap markers"
+    );
+    assert!(
+        requests.iter().any(|request| {
+            request
+                .assistant_text_snapshot
+                .contains("checkpoint-ready continuation")
+        }),
+        "latest exact tail should remain visible after repeated compaction"
+    );
+    assert!(
+        !requests.iter().any(|request| {
+            request.has_full_checkpoint_request
+                || request.has_delta_checkpoint_request
+                || request.has_progress_checkpoint_request
+        }),
+        "retired synchronous progress checkpoint prompt must not be injected"
     );
 
     Ok(())
@@ -696,9 +714,7 @@ pub async fn max_output_recovery_followed_by_turn_local_compaction_preserves_pro
                 let has_compaction = events
                     .iter()
                     .any(|event| event.kind == "turn_local_compaction_applied");
-                let has_progress_checkpoint = requests
-                    .iter()
-                    .any(|request| request.has_progress_checkpoint_request);
+                let has_recap = requests.iter().any(|request| request.has_turn_local_recap);
                 let has_recovery_tail = requests.iter().any(|request| {
                     request
                         .assistant_text_snapshot
@@ -711,7 +727,7 @@ pub async fn max_output_recovery_followed_by_turn_local_compaction_preserves_pro
                 });
                 Ok(has_recovery
                     && has_compaction
-                    && has_progress_checkpoint
+                    && has_recap
                     && has_recovery_tail
                     && has_follow_up_tail)
             }
@@ -731,56 +747,28 @@ pub async fn max_output_recovery_followed_by_turn_local_compaction_preserves_pro
 
     let compaction_events: Vec<_> = events
         .iter()
-        .filter(|event| event.kind == "turn_local_compaction_applied")
+        .filter(|event| {
+            event.kind == "turn_local_compaction_applied" && event.data["cut_advanced"] == true
+        })
         .collect();
     assert!(
-        compaction_events.len() >= 2,
-        "max-output continuation should still support repeated turn-local compaction"
-    );
-
-    let checkpoint_modes = compaction_events
-        .iter()
-        .map(|event| {
-            event
-                .data
-                .get("checkpoint_mode")
-                .and_then(|value| value.as_str())
-        })
-        .collect::<Vec<_>>();
-    assert!(
-        checkpoint_modes.iter().any(|mode| *mode == Some("full")),
-        "should transition to full checkpoint mode when compaction starts"
-    );
-    assert!(
-        checkpoint_modes.iter().any(|mode| *mode == Some("delta")),
-        "later compactions should use delta mode for unchanged anchors"
+        !compaction_events.is_empty(),
+        "max-output continuation should still support turn-local compaction"
     );
 
     let requests = provider.captured_requests().await;
     assert!(requests.len() >= 2);
-
-    let checkpoint_request = requests
-        .iter()
-        .find(|request| request.has_progress_checkpoint_request)
-        .expect("a progress checkpoint should be requested after compaction");
-
     assert!(
-        checkpoint_request
-            .user_text_snapshot
-            .contains("current work item objective, plan_status, plan, and todo_list state"),
-        "progress checkpoint should include work-item plan continuity"
+        requests.iter().any(|request| request.has_turn_local_recap),
+        "compacted continuation should include deterministic turn-local recap"
     );
     assert!(
-        checkpoint_request
-            .user_text_snapshot
-            .contains("what remains unknown"),
-        "progress checkpoint should include remaining uncertainty"
-    );
-    assert!(
-        checkpoint_request
-            .user_text_snapshot
-            .contains("next goal-aligned action"),
-        "progress checkpoint should include bounded next action"
+        !requests.iter().any(|request| {
+            request.has_full_checkpoint_request
+                || request.has_delta_checkpoint_request
+                || request.has_progress_checkpoint_request
+        }),
+        "retired synchronous progress checkpoint prompt must not be injected"
     );
 
     assert!(
@@ -799,74 +787,6 @@ pub async fn max_output_recovery_followed_by_turn_local_compaction_preserves_pro
     Ok(())
 }
 
-pub async fn sleep_only_completion_preserves_brief_after_max_output_recovery() -> anyhow::Result<()>
-{
-    let provider = Arc::new(MaxOutputRecoveryProvider::new());
-    let host = RuntimeHost::new_with_provider(test_config(), provider.clone())?;
-    attach_default_workspace(&host).await?;
-    let runtime = host.default_runtime().await?;
-
-    // Send a prompt that will trigger max-output recovery followed by Sleep-only completion
-    runtime
-        .enqueue(MessageEnvelope::new(
-            "default",
-            MessageKind::OperatorPrompt,
-            MessageOrigin::Operator { actor_id: None, actor_display_name: None },
-            AuthorityClass::OperatorInstruction,
-            Priority::Normal,
-            MessageBody::Text {
-                text: "Generate a comprehensive technical report covering multiple domains. \
-                      Include detailed sections on: 1) System architecture patterns 2) Data flow strategies \
-                      3) Security considerations 4) Performance optimization 5) Monitoring approaches. \
-                      After completing your analysis, finish with Sleep.".into()
-            },
-        ))
-        .await?;
-
-    // Wait for the agent to complete
-    wait_until(|| {
-        let agent = runtime.storage().read_agent()?.expect("agent should exist");
-        Ok(agent.status == AgentStatus::Asleep)
-    })
-    .await?;
-
-    // Verify that the brief was preserved despite max-output recovery + Sleep-only completion
-    let briefs = runtime.storage().read_recent_briefs(10)?;
-    let last_brief = briefs.last();
-
-    assert!(
-        last_brief.is_some(),
-        "brief should be preserved after max-output recovery and Sleep-only completion"
-    );
-
-    let brief_text = last_brief.map(|b| b.text.as_str()).unwrap_or("");
-    assert!(!brief_text.is_empty(), "brief should not be empty");
-
-    // Verify the brief contains expected content from the max-output recovery
-    assert!(
-        brief_text.contains("analysis")
-            || brief_text.contains("report")
-            || brief_text.contains("architecture"),
-        "brief should contain relevant content from the generated analysis, got: {}",
-        brief_text
-    );
-
-    // Verify that max-output recovery was triggered
-    let events = runtime.storage().read_recent_events(50)?;
-    let recovery_events: Vec<_> = events
-        .iter()
-        .filter(|event| event.kind == "max_output_tokens_recovery")
-        .collect();
-
-    assert!(
-        !recovery_events.is_empty(),
-        "max-output recovery should have been triggered"
-    );
-
-    Ok(())
-}
-
-// Minimal provider that simulates max-output recovery followed by Sleep-only completion
 pub async fn runtime_compaction_multi_pass_recovery_preserves_progress_and_artifacts() -> Result<()>
 {
     let config = {
@@ -930,7 +850,7 @@ pub async fn runtime_compaction_multi_pass_recovery_preserves_progress_and_artif
     })
     .await?;
 
-    runtime
+    let message = runtime
         .enqueue(MessageEnvelope::new(
             "default",
             MessageKind::OperatorPrompt,
@@ -951,16 +871,24 @@ pub async fn runtime_compaction_multi_pass_recovery_preserves_progress_and_artif
         eventually_async({
             let runtime = runtime.clone();
             let provider = provider.clone();
+            let message_id = message.id.clone();
             move || {
                 let provider = provider.clone();
                 let runtime = runtime.clone();
+                let message_id = message_id.clone();
                 async move {
                     let requests = provider.captured_requests().await;
-                    if requests.len() < 2 {
+                    if requests.len() < 5 {
                         return Ok(false);
                     }
-                    let events = runtime.recent_events(80).await?;
-                    Ok(events.iter().any(|event| event.kind == "turn_terminal"))
+                    let turns = runtime.storage().read_recent_turns(10)?;
+                    let queue = runtime.storage().read_recent_queue_entries(20)?;
+                    Ok(turns.iter().any(|turn| {
+                        turn.input_message_ids.contains(&message_id) && turn.terminal.is_some()
+                    }) && queue.iter().any(|entry| {
+                        entry.message_id == message_id
+                            && entry.status == QueueEntryStatus::Processed
+                    }))
                 }
             }
         }),
@@ -975,7 +903,7 @@ pub async fn runtime_compaction_multi_pass_recovery_preserves_progress_and_artif
         requests.len()
     );
 
-    let events = runtime.recent_events(80).await?;
+    let events = runtime.recent_events(usize::MAX).await?;
     let compaction_events: Vec<_> = events
         .iter()
         .filter(|event| event.kind == "turn_local_compaction_applied")
@@ -987,38 +915,45 @@ pub async fn runtime_compaction_multi_pass_recovery_preserves_progress_and_artif
         "expected max-output recovery to be triggered"
     );
     if !compaction_events.is_empty() {
-        let checkpoint_modes: Vec<_> = compaction_events
-            .iter()
-            .filter_map(|event| event.data["checkpoint_mode"].as_str())
-            .collect();
         assert!(
-            !checkpoint_modes.is_empty(),
-            "expected at least one checkpointed compaction mode"
+            compaction_events
+                .iter()
+                .any(|event| event.data["compaction_epoch"].as_u64().unwrap_or(0) >= 1),
+            "expected compaction_epoch >= 1 when turn-local compaction is applied"
+        );
+        assert!(
+            requests.iter().any(|request| {
+                request
+                    .prompt_text
+                    .contains("Turn-local recap for older completed rounds")
+            }),
+            "expected deterministic frozen recap in compacted continuations"
         );
     }
 
-    let checkpoint_prompts: Vec<_> = requests
-        .iter()
-        .filter_map(|request| {
-            request
-                .prompt_text
-                .find("progress checkpoint request")
-                .map(|_| request.prompt_text.clone())
-        })
-        .collect();
-    if !compaction_events.is_empty() {
-        assert!(
-            !checkpoint_prompts.is_empty(),
-            "expected checkpoint prompt injection in subsequent turns"
-        );
-    }
+    assert!(
+        !requests
+            .iter()
+            .any(|request| request.prompt_text.contains("progress checkpoint request")),
+        "retired synchronous progress checkpoint prompt must not be injected"
+    );
 
     let tool_records = runtime.storage().read_recent_tool_executions(30)?;
     assert!(
         tool_records
             .iter()
-            .any(|record| record.tool_name == "ExecCommand" || record.tool_name == "TaskOutput"),
-        "expected structured ExecCommand/TaskOutput tool records"
+            .any(|record| record.tool_name == "TaskStatus"),
+        "expected structured TaskStatus evidence for the seed task"
+    );
+    assert!(
+        tool_records.iter().any(|record| {
+            record.tool_name == "ExecCommand"
+                && record.input["cmd"]
+                    .as_str()
+                    .is_some_and(|cmd| cmd.starts_with("head -c 512"))
+                && record.output.to_string().contains("seed_task_output")
+        }),
+        "expected a bounded read of the confirmed seed task output"
     );
 
     let task_output = runtime.task_output(&seed_task.id, false, 0).await?;

@@ -8,18 +8,18 @@
 // provider implementations and shared harness helpers have been moved to
 // runtime_providers.rs and runtime_helpers.rs respectively.
 
+use crate::support::runtime_helpers::ready_agent_summary;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use async_trait::async_trait;
 use chrono::Utc;
 use holon::{
     config::{AppConfig, ControlAuthMode},
     host::RuntimeHost,
     ingress::{WakeDisposition, WakeHint},
-    policy::validate_message_kind_for_origin,
     provider::{
         AgentProvider, ConversationMessage, ModelBlock, ProviderTurnRequest, ProviderTurnResponse,
         StubProvider,
@@ -35,13 +35,13 @@ use holon::{
         OperatorTransportDeliveryAuth, OperatorTransportDeliveryAuthKind, Priority,
         QueueEntryStatus, TaskStatus, TodoItem, TodoItemState, TokenUsage, TranscriptEntry,
         TranscriptEntryKind, TurnNoBriefReason, TurnTerminalKind, WaitConditionKind, WaitingReason,
-        WorkItemState,
+        WorkItemPlanStatus, WorkItemState,
     },
 };
 use serde_json::json;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 
-use tokio::time::{sleep, Duration};
+use tokio::time::{sleep, timeout, Duration};
 
 use crate::support::runtime_compaction_providers::MaxOutputRecoveryProvider;
 use crate::support::runtime_helpers::{
@@ -85,6 +85,45 @@ fn admitted_operator_prompt(
     )
 }
 
+async fn wait_for_completed_turn(
+    runtime: &holon::runtime::RuntimeHandle,
+    message_id: &str,
+) -> Result<()> {
+    // Poll the resident terminal before opening canonical readers: repeated
+    // schema loading must not contend with the actor this fixture observes.
+    wait_until_async(|| async {
+        if !runtime
+            .agent_state()
+            .await?
+            .last_turn_terminal
+            .as_ref()
+            .is_some_and(|terminal| terminal.kind == TurnTerminalKind::Completed)
+        {
+            return Ok(false);
+        }
+        Ok(runtime.storage().read_recent_turns(20)?.iter().any(|turn| {
+            turn.input_message_ids.iter().any(|id| id == message_id)
+                && turn
+                    .terminal
+                    .as_ref()
+                    .is_some_and(|terminal| terminal.kind == TurnTerminalKind::Completed)
+        }))
+    })
+    .await
+    .map_err(|error| {
+        error.context(format!(
+            "message {message_id} did not settle; data_dir={:?}; agent={:?}; turns={:?}; queue={:?}",
+            runtime.storage().data_dir(),
+            runtime
+                .storage()
+                .read_agent()
+                .map(|agent| agent.map(|agent| (agent.status, agent.last_runtime_failure))),
+            runtime.storage().read_recent_turns(5),
+            runtime.storage().read_recent_queue_entries(5),
+        ))
+    })
+}
+
 async fn invoke_new_subagent(
     runtime: &holon::runtime::RuntimeHandle,
     message: String,
@@ -93,7 +132,11 @@ async fn invoke_new_subagent(
     model_request: Option<holon::types::AgentModelRequest>,
 ) -> Result<holon::types::AgentInvocationReceipt> {
     let registry = ToolRegistry::new(std::path::PathBuf::new());
-    let caller_agent_id = runtime.agent_summary().await?.identity.agent_id;
+    let caller_agent_id = ready_agent_summary(runtime)
+        .await?
+        .identity
+        .agent_id
+        .clone();
     let (result, _) = registry
         .execute(
             runtime,
@@ -151,6 +194,17 @@ impl AgentProvider for WaitForDispatchProvider {
             request.tools.iter().any(|tool| tool.name == "WaitFor"),
             "WaitFor must be exposed to the provider tool surface"
         );
+        for text in std::iter::once(request.prompt_frame.system_prompt.as_str()).chain(
+            request
+                .prompt_frame
+                .system_blocks
+                .iter()
+                .chain(&request.prompt_frame.context_blocks)
+                .map(|block| block.text.as_str()),
+        ) {
+            assert!(!text.contains("Default external ingress:"));
+            assert!(!text.contains("/api/callbacks/"));
+        }
 
         let mut blocks = Vec::new();
         if let Some(text) = self.assistant_text {
@@ -162,12 +216,15 @@ impl AgentProvider for WaitForDispatchProvider {
             input: json!({
                 "reason": "waiting for PR checks",
                 "wake": "external",
+                "delivery": "silent",
                 "resource": "github:holon-run/holon#2237"
             }),
             kind: holon::provider::ModelToolCallKind::Function,
+            provider_data: None,
         });
 
         Ok(ProviderTurnResponse {
+            normalized_token_usage: None,
             blocks,
             stop_reason: None,
             input_tokens: 10,
@@ -180,17 +237,46 @@ impl AgentProvider for WaitForDispatchProvider {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QueuedTaskResultWaitMode {
+    QueuedReentry,
+    LiveConsumption,
+}
+
 struct QueuedTaskResultWaitProvider {
     calls: Mutex<usize>,
     task_id: Mutex<Option<String>>,
+    release_path: PathBuf,
+    wait_request_entered: Notify,
+    allow_wait: Notify,
+    mode: QueuedTaskResultWaitMode,
 }
 
 impl QueuedTaskResultWaitProvider {
-    fn new() -> Self {
+    fn new(release_path: PathBuf) -> Self {
         Self {
             calls: Mutex::new(0),
             task_id: Mutex::new(None),
+            release_path,
+            wait_request_entered: Notify::new(),
+            allow_wait: Notify::new(),
+            mode: QueuedTaskResultWaitMode::QueuedReentry,
         }
+    }
+
+    fn for_live_consumption(release_path: PathBuf) -> Self {
+        Self {
+            mode: QueuedTaskResultWaitMode::LiveConsumption,
+            ..Self::new(release_path)
+        }
+    }
+
+    async fn wait_at_request_gate(&self) -> Result<()> {
+        self.wait_request_entered.notify_one();
+        timeout(Duration::from_secs(10), self.allow_wait.notified())
+            .await
+            .map_err(|_| anyhow::anyhow!("timed out releasing the task-result provider request"))?;
+        Ok(())
     }
 
     async fn calls(&self) -> usize {
@@ -215,10 +301,14 @@ impl AgentProvider for QueuedTaskResultWaitProvider {
                 id: "promote-background-command".into(),
                 name: "ExecCommand".into(),
                 input: json!({
-                    "cmd": "sleep 0.4; printf background_done",
+                    "cmd": format!(
+                        "while [ ! -f '{}' ]; do sleep 0.01; done; printf background_done",
+                        self.release_path.display()
+                    ),
                     "yield_time_ms": 100
                 }),
                 kind: holon::provider::ModelToolCallKind::Function,
+                provider_data: None,
             }],
             2 => {
                 let task_id = request
@@ -238,38 +328,86 @@ impl AgentProvider for QueuedTaskResultWaitProvider {
                     })
                     .expect("promoted command receipt should include the task id");
                 *self.task_id.lock().await = Some(task_id);
+                if self.mode == QueuedTaskResultWaitMode::LiveConsumption {
+                    self.wait_at_request_gate().await?;
+                }
                 vec![ModelBlock::ToolUse {
                     id: "wait-for-background-completion".into(),
                     name: "ExecCommand".into(),
                     input: json!({
-                        "cmd": "sleep 0.7",
+                        "cmd": "true",
                         "yield_time_ms": 2_000
                     }),
                     kind: holon::provider::ModelToolCallKind::Function,
+                    provider_data: None,
                 }]
             }
-            3 => vec![ModelBlock::ToolUse {
-                id: "wait-for-queued-task-result".into(),
-                name: "WaitFor".into(),
-                input: json!({
-                    "reason": "consume the completed background command result",
-                    "wake": "task_result",
-                    "resource": self
-                        .task_id
-                        .lock()
-                        .await
-                        .clone()
-                        .expect("task id should be captured before WaitFor")
-                }),
-                kind: holon::provider::ModelToolCallKind::Function,
-            }],
-            4 => vec![ModelBlock::Text {
-                text: "background command result observed".into(),
-            }],
+            3 => {
+                if self.mode == QueuedTaskResultWaitMode::QueuedReentry {
+                    self.wait_at_request_gate().await?;
+                } else {
+                    assert!(
+                        request.conversation.iter().any(|message| matches!(
+                            message,
+                            ConversationMessage::UserText(text)
+                                if text.contains("Current live input batch")
+                                    && text.contains("background_done")
+                        )),
+                        "the task result must reach the provider before the late WaitFor"
+                    );
+                    self.wait_at_request_gate().await?;
+                }
+                vec![ModelBlock::ToolUse {
+                    id: "wait-for-queued-task-result".into(),
+                    name: "WaitFor".into(),
+                    input: json!({
+                        "reason": "consume the completed background command result",
+                        "wake": "task_result",
+                        "delivery": "silent",
+                        "resource": self
+                            .task_id
+                            .lock()
+                            .await
+                            .clone()
+                            .expect("task id should be captured before WaitFor")
+                    }),
+                    kind: holon::provider::ModelToolCallKind::Function,
+                    provider_data: None,
+                }]
+            }
+            4 => {
+                if self.mode == QueuedTaskResultWaitMode::LiveConsumption {
+                    let receipt = request
+                        .conversation
+                        .iter()
+                        .filter_map(|message| match message {
+                            ConversationMessage::UserToolResults(results) => Some(results),
+                            _ => None,
+                        })
+                        .flatten()
+                        .find(|result| result.tool_use_id == "wait-for-queued-task-result")
+                        .expect("the late WaitFor receipt must reach the same turn");
+                    assert!(!receipt.is_error, "{}", receipt.content);
+                    let receipt: serde_json::Value = serde_json::from_str(&receipt.content)?;
+                    assert_eq!(
+                        receipt["result"]["disposition"],
+                        "task_result_already_admitted"
+                    );
+                    assert_eq!(receipt["result"]["continuation"], "continue_turn");
+                    assert_eq!(
+                        receipt["result"]["task_id"].as_str(),
+                        self.task_id.lock().await.as_deref()
+                    );
+                }
+                vec![ModelBlock::Text {
+                    text: "background command result observed".into(),
+                }]
+            }
             _ => anyhow::bail!("unexpected provider call {call}"),
         };
 
         Ok(ProviderTurnResponse {
+            normalized_token_usage: None,
             blocks,
             stop_reason: None,
             input_tokens: 10,
@@ -286,6 +424,8 @@ pub async fn tool_only_wait_for_persists_turn_without_result_brief() -> Result<(
     let provider = Arc::new(WaitForDispatchProvider::new(None));
     let host = RuntimeHost::new_with_provider(test_config(), provider.clone())?;
     let runtime = host.default_runtime().await?;
+    let triggers = runtime.runtime_db().external_triggers();
+    assert!(triggers.latest_for_agent("default")?.is_empty());
     let message = runtime
         .enqueue(admitted_operator_prompt("default", "wait for the checks"))
         .await?;
@@ -295,7 +435,7 @@ pub async fn tool_only_wait_for_persists_turn_without_result_brief() -> Result<(
             .storage()
             .read_recent_turns(10)?
             .iter()
-            .any(|turn| turn.input_message_ids.contains(&message.id)))
+            .any(|turn| turn.input_message_ids.contains(&message.id) && turn.terminal.is_some()))
     })
     .await?;
 
@@ -305,6 +445,12 @@ pub async fn tool_only_wait_for_persists_turn_without_result_brief() -> Result<(
         .active_wait_conditions_for_agent("default")?;
     assert_eq!(waits.len(), 1);
     assert_eq!(waits[0].kind, WaitConditionKind::External);
+    assert!(matches!(
+        waits[0].wake_sources.as_slice(),
+        [holon::types::WakeSource::ExternalIngress {
+            external_trigger_id: None
+        }]
+    ));
     assert_eq!(waits[0].waiting_for, "waiting for PR checks");
     assert_eq!(
         waits[0].subject_ref.as_deref(),
@@ -334,10 +480,15 @@ pub async fn tool_only_wait_for_persists_turn_without_result_brief() -> Result<(
             || event.data["related_message_id"].as_str() != Some(message.id.as_str())
     }));
 
+    assert!(triggers.latest_for_agent("default")?.is_empty());
+    runtime
+        .ensure_default_external_ingress(CallbackDeliveryMode::WakeHint)
+        .await?;
+    assert_eq!(triggers.latest_for_agent("default")?.len(), 1);
     Ok(())
 }
 
-pub async fn wait_for_with_assistant_text_persists_result_brief() -> Result<()> {
+pub async fn silent_wait_for_with_assistant_text_does_not_publish_brief() -> Result<()> {
     const DELIVERY: &str = "Checks are still running; I will wait for an update.";
 
     let provider = Arc::new(WaitForDispatchProvider::new(Some(DELIVERY)));
@@ -355,7 +506,7 @@ pub async fn wait_for_with_assistant_text_persists_result_brief() -> Result<()> 
             .storage()
             .read_recent_turns(10)?
             .iter()
-            .any(|turn| turn.input_message_ids.contains(&message.id)))
+            .any(|turn| turn.input_message_ids.contains(&message.id) && turn.terminal.is_some()))
     })
     .await?;
 
@@ -373,23 +524,32 @@ pub async fn wait_for_with_assistant_text_persists_result_brief() -> Result<()> 
                 && brief.related_message_id.as_deref() == Some(message.id.as_str())
         })
         .collect::<Vec<_>>();
-    assert_eq!(result_briefs.len(), 1);
-    assert_eq!(result_briefs[0].text, DELIVERY);
-    assert!(result_briefs[0].finalizes_assistant_round_id.is_some());
+    assert!(result_briefs.is_empty());
 
     let turns = runtime.storage().read_recent_turns(10)?;
     let turn = turns
         .iter()
         .find(|turn| turn.input_message_ids.contains(&message.id))
         .expect("text plus WaitFor turn should be persisted");
-    assert_eq!(turn.produced_brief_ids, vec![result_briefs[0].id.clone()]);
+    assert!(turn.produced_brief_ids.is_empty());
     assert_eq!(turn.waiting_condition_ids, vec![waits[0].id.clone()]);
+    assert_eq!(
+        turn.terminal.as_ref().map(|terminal| terminal.kind),
+        Some(TurnTerminalKind::Completed)
+    );
+    let events = runtime.recent_events(100).await?;
+    assert!(events.iter().all(|event| {
+        event.kind != "brief_created"
+            || event.data["related_message_id"].as_str() != Some(message.id.as_str())
+    }));
 
     Ok(())
 }
 
 pub async fn queued_task_result_wait_settles_tool_only_turn_and_reenters_model() -> Result<()> {
-    let provider = Arc::new(QueuedTaskResultWaitProvider::new());
+    let gate = tempfile::tempdir()?;
+    let release_path = gate.path().join("release");
+    let provider = Arc::new(QueuedTaskResultWaitProvider::new(release_path.clone()));
     let host = RuntimeHost::new_with_provider(test_config(), provider.clone())?;
     attach_default_workspace(&host).await?;
     let runtime = host.default_runtime().await?;
@@ -400,19 +560,70 @@ pub async fn queued_task_result_wait_settles_tool_only_turn_and_reenters_model()
         ))
         .await?;
 
+    // Release the command only after the third request passes the P2 safe point,
+    // then hold WaitFor until its canonical result is durably queued.
+    timeout(
+        Duration::from_secs(10),
+        provider.wait_request_entered.notified(),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("timed out waiting for the queued-result provider request"))?;
+    let task_id = provider
+        .task_id()
+        .await
+        .expect("provider should capture the promoted task id");
+    std::fs::write(&release_path, b"release")?;
+    wait_until_async_for(Duration::from_secs(10), || async {
+        let Some(task) = runtime.task_record(&task_id).await? else {
+            return Ok(false);
+        };
+        if task.status != TaskStatus::Completed
+            || task
+                .detail
+                .as_ref()
+                .and_then(|detail| detail.get("terminal_snapshot_ready"))
+                .and_then(serde_json::Value::as_bool)
+                != Some(true)
+        {
+            return Ok(false);
+        }
+        let Some(result_message_id) = task.parent_message_id.as_deref() else {
+            return Ok(false);
+        };
+        let Some(result_message) = runtime.storage().read_message_by_id(result_message_id)? else {
+            return Ok(false);
+        };
+        Ok(result_message.kind == MessageKind::TaskResult
+            && result_message.task_id.as_deref() == Some(task_id.as_str())
+            && runtime
+                .storage()
+                .latest_queue_entries()?
+                .iter()
+                .any(|entry| {
+                    entry.message_id == result_message_id
+                        && entry.status == QueueEntryStatus::Queued
+                }))
+    })
+    .await?;
+    provider.allow_wait.notify_one();
+
     eventually_for(Duration::from_secs(10), || {
         let queue_entries = runtime.storage().read_recent_queue_entries(20)?;
         Ok(queue_entries.iter().any(|entry| {
             entry.message_id == message.id && entry.status == QueueEntryStatus::Processed
         }))
     })
-    .await?;
+    .await
+    .map_err(|error| {
+        anyhow::anyhow!(
+            "operator queue did not settle: {error}; queue={:?}; turns={:?}; transcript={:?}; events={:?}",
+            runtime.storage().read_recent_queue_entries(5),
+            runtime.storage().read_recent_turns(5),
+            runtime.storage().read_recent_transcript(8),
+            runtime.storage().read_recent_events(8),
+        )
+    })?;
 
-    assert_eq!(provider.calls().await, 4);
-    let task_id = provider
-        .task_id()
-        .await
-        .expect("provider should capture the promoted task id");
     let task_result = runtime
         .storage()
         .read_recent_messages(20)?
@@ -429,8 +640,18 @@ pub async fn queued_task_result_wait_settles_tool_only_turn_and_reenters_model()
             entry.message_id == task_result.id && entry.status == QueueEntryStatus::Processed
         }))
     })
-    .await?;
+    .await
+    .map_err(|error| {
+        anyhow::anyhow!(
+            "task-result queue did not settle: {error}; queue={:?}; turns={:?}; transcript={:?}; events={:?}",
+            runtime.storage().read_recent_queue_entries(5),
+            runtime.storage().read_recent_turns(5),
+            runtime.storage().read_recent_transcript(8),
+            runtime.storage().read_recent_events(8),
+        )
+    })?;
 
+    assert_eq!(provider.calls().await, 4);
     let turns = runtime.storage().read_recent_turns(20)?;
     let operator_turn = turns
         .iter()
@@ -455,6 +676,194 @@ pub async fn queued_task_result_wait_settles_tool_only_turn_and_reenters_model()
         .as_ref()
         .and_then(|terminal| terminal.no_brief_reason.as_ref())
         .is_none());
+
+    Ok(())
+}
+
+pub async fn live_task_result_consumption_continues_after_late_wait_for() -> Result<()> {
+    let gate = tempfile::tempdir()?;
+    let release_path = gate.path().join("release");
+    let provider = Arc::new(QueuedTaskResultWaitProvider::for_live_consumption(
+        release_path.clone(),
+    ));
+    let host = RuntimeHost::new_with_provider(test_config(), provider.clone())?;
+    attach_default_workspace(&host).await?;
+    let runtime = host.default_runtime().await?;
+    let message = runtime
+        .enqueue(admitted_operator_prompt(
+            "default",
+            "consume the promoted command result before requesting a wait",
+        ))
+        .await?;
+
+    // Hold round two until the canonical result is queued, then let its `true`
+    // tool reach the safe point that attaches the result before round three.
+    timeout(
+        Duration::from_secs(10),
+        provider.wait_request_entered.notified(),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("timed out waiting for the live-result provider request"))?;
+    let task_id = provider
+        .task_id()
+        .await
+        .expect("provider should capture the promoted task id");
+    std::fs::write(&release_path, b"release")?;
+    wait_until_async_for(Duration::from_secs(10), || async {
+        let Some(task) = runtime.task_record(&task_id).await? else {
+            return Ok(false);
+        };
+        if task.status != TaskStatus::Completed
+            || task
+                .detail
+                .as_ref()
+                .and_then(|detail| detail.get("terminal_snapshot_ready"))
+                .and_then(serde_json::Value::as_bool)
+                != Some(true)
+        {
+            return Ok(false);
+        }
+        let Some(result_message_id) = task.parent_message_id.as_deref() else {
+            return Ok(false);
+        };
+        let Some(result_message) = runtime.storage().read_message_by_id(result_message_id)? else {
+            return Ok(false);
+        };
+        Ok(result_message.kind == MessageKind::TaskResult
+            && result_message.task_id.as_deref() == Some(task_id.as_str())
+            && runtime
+                .storage()
+                .latest_queue_entries()?
+                .iter()
+                .any(|entry| {
+                    entry.message_id == result_message_id
+                        && entry.status == QueueEntryStatus::Queued
+                }))
+    })
+    .await?;
+    let task = runtime
+        .task_record(&task_id)
+        .await?
+        .expect("the completed task should remain available");
+    let result_message_id = task
+        .parent_message_id
+        .expect("the terminal snapshot should identify its canonical result");
+    provider.allow_wait.notify_one();
+
+    timeout(
+        Duration::from_secs(10),
+        provider.wait_request_entered.notified(),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("timed out observing the canonical live-result admission"))?;
+    // Pause before the late WaitFor so admission is checked independently of
+    // terminal settlement, without relying on the Interjected queue status.
+    let database = rusqlite::Connection::open_with_flags(
+        host.config().runtime_db_path(),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    let read_canonical_evidence = || -> Result<(serde_json::Value, serde_json::Value)> {
+        let (settlement, attempt): (String, String) = database.query_row(
+            "SELECT settlements.payload_json, attempts.payload_json
+             FROM task_result_settlements settlements
+             JOIN execution_protocol_attempts attempts
+               ON attempts.agent_id = settlements.agent_id
+              AND attempts.attempt_id = settlements.activation_id
+             WHERE settlements.message_id = ?1",
+            [&result_message_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        Ok((
+            serde_json::from_str(&settlement)?,
+            serde_json::from_str(&attempt)?,
+        ))
+    };
+    let (admission, admitted_attempt) = read_canonical_evidence()?;
+    assert_eq!(admission["state"], "caller_admitted");
+    assert!(admission["admitted_at"].is_string());
+    assert_eq!(
+        admitted_attempt["source_message_id"].as_str(),
+        Some(message.id.as_str())
+    );
+    provider.allow_wait.notify_one();
+
+    eventually_for(Duration::from_secs(10), || {
+        Ok(runtime
+            .storage()
+            .latest_queue_entries()?
+            .iter()
+            .any(|entry| {
+                entry.message_id == message.id && entry.status == QueueEntryStatus::Processed
+            }))
+    })
+    .await?;
+    assert_eq!(provider.calls().await, 4);
+    assert_eq!(
+        runtime
+            .storage()
+            .latest_queue_entries()?
+            .iter()
+            .find(|entry| entry.message_id == result_message_id)
+            .map(|entry| &entry.status),
+        Some(&QueueEntryStatus::Interjected),
+        "a same-turn consumed result must not require a Processed queue entry"
+    );
+
+    let turns = runtime.storage().read_recent_turns(20)?;
+    assert_eq!(
+        turns.len(),
+        1,
+        "no separate task-result turn should be opened"
+    );
+    let operator_turn = &turns[0];
+    assert!(operator_turn.input_message_ids.contains(&message.id));
+    assert!(operator_turn.input_message_ids.contains(&result_message_id));
+    assert_eq!(
+        operator_turn
+            .terminal
+            .as_ref()
+            .map(|terminal| terminal.kind),
+        Some(TurnTerminalKind::Completed)
+    );
+    assert!(!operator_turn.produced_brief_ids.is_empty());
+    assert!(operator_turn.waiting_condition_ids.is_empty());
+    assert!(runtime
+        .storage()
+        .latest_wait_conditions_for_agent("default")?
+        .is_empty());
+    assert_eq!(operator_turn.live_input_batches.len(), 1);
+    let batch = &operator_turn.live_input_batches[0];
+    assert_eq!(batch.safe_point.provider_round, 3);
+    assert!(batch.ordinary_message_ids.is_empty());
+    assert_eq!(batch.items.len(), 1);
+    assert_eq!(batch.items[0].message_id, result_message_id);
+
+    let (settlement, attempt) = read_canonical_evidence()?;
+    assert_eq!(settlement["state"], "settled");
+    assert_eq!(settlement["disposition"], "model_delivered");
+    assert_eq!(settlement["activation_id"], admission["activation_id"]);
+    assert_eq!(settlement["result_identity"], admission["result_identity"]);
+    assert_eq!(attempt["attempt_id"], admitted_attempt["attempt_id"]);
+    assert_eq!(
+        settlement["activation_id"].as_str(),
+        Some(batch.activation_id.as_str())
+    );
+    assert_eq!(
+        batch.result_identities,
+        vec![settlement["result_identity"]
+            .as_str()
+            .expect("the settlement must identify the consumed result")
+            .to_string()]
+    );
+    assert_eq!(attempt["state"], "settled");
+    assert_eq!(
+        attempt["source_message_id"].as_str(),
+        Some(message.id.as_str())
+    );
+    assert_eq!(
+        attempt["turn_id"].as_str(),
+        Some(operator_turn.turn_id.as_str())
+    );
     Ok(())
 }
 
@@ -472,13 +881,7 @@ pub async fn turn_execution_boundary_persists_queue_transcript_and_briefs() -> R
         ))
         .await?;
 
-    wait_until(|| {
-        let queue_entries = runtime.storage().read_recent_queue_entries(20)?;
-        Ok(queue_entries.iter().any(|entry| {
-            entry.message_id == message.id && entry.status == QueueEntryStatus::Processed
-        }))
-    })
-    .await?;
+    wait_for_completed_turn(&runtime, &message.id).await?;
 
     let queue_entries = runtime.storage().read_recent_queue_entries(20)?;
     let statuses = queue_entries
@@ -538,7 +941,7 @@ pub async fn message_processing_creates_briefs_and_sleeps() -> Result<()> {
 
     let message = admitted_operator_prompt("default", "hello");
     runtime.enqueue(message.clone()).await?;
-    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    wait_for_completed_turn(&runtime, &message.id).await?;
 
     let briefs = runtime.recent_briefs(10).await?;
     assert_eq!(briefs.len(), 1);
@@ -554,6 +957,46 @@ pub async fn message_processing_creates_briefs_and_sleeps() -> Result<()> {
 
     let session = runtime.agent_state().await?;
     assert_eq!(session.status, AgentStatus::Asleep);
+    Ok(())
+}
+
+/// A settled turn keeps its terminal identity in the terminal record.
+///
+/// Callers that wait for a turn to finish must use `last_turn_terminal` rather
+/// than requiring an active `current_turn_id`.
+pub async fn settled_turn_retains_terminal_turn_identity() -> Result<()> {
+    let host =
+        RuntimeHost::new_with_provider(test_config(), Arc::new(StubProvider::new("stub result")))?;
+    let runtime = host.default_runtime().await?;
+
+    let message = admitted_operator_prompt("default", "settle this turn");
+    runtime.enqueue(message.clone()).await?;
+
+    wait_until_async_for(Duration::from_secs(15), || async {
+        let state = runtime.agent_state().await?;
+        Ok(state
+            .last_turn_terminal
+            .as_ref()
+            .is_some_and(|terminal| terminal.kind == TurnTerminalKind::Completed))
+    })
+    .await?;
+
+    let state = runtime.agent_state().await?;
+    let terminal = state
+        .last_turn_terminal
+        .as_ref()
+        .expect("settled turn keeps its terminal record");
+    assert_eq!(terminal.kind, TurnTerminalKind::Completed);
+    assert_eq!(
+        state.current_turn_id.as_deref(),
+        None,
+        "a settled turn clears the active current turn"
+    );
+    assert_eq!(state.pending, 0, "a settled turn drains the queue");
+    assert!(
+        state.current_run_id.is_none(),
+        "a settled turn leaves no active run"
+    );
     Ok(())
 }
 
@@ -694,12 +1137,13 @@ pub async fn update_work_item_creates_and_updates_persisted_snapshot() -> Result
     let created = runtime
         .create_work_item(
             "Ship work-item runtime foundation".into(),
-            None,
+            Some(WorkItemPlanStatus::NeedsInput),
             None,
             Vec::new(),
         )
         .await?;
     assert!(created.id.starts_with("work_"));
+    assert_eq!(created.plan_status, WorkItemPlanStatus::NeedsInput);
 
     let updated = runtime
         .update_work_item_fields(
@@ -715,6 +1159,7 @@ pub async fn update_work_item_creates_and_updates_persisted_snapshot() -> Result
     let latest = runtime.latest_work_item(&created.id).await?.unwrap();
     assert_eq!(latest.id, created.id);
     assert_eq!(latest.state, WorkItemState::Open);
+    assert_eq!(latest.plan_status, WorkItemPlanStatus::NeedsInput);
     assert_eq!(
         latest.blocked_by.as_deref(),
         Some("queued follow-up after CI")
@@ -814,13 +1259,41 @@ pub async fn timer_tick_wakes_sleeping_session() -> Result<()> {
 pub async fn wake_hint_coalesces_while_running_and_reenters_once() -> Result<()> {
     let provider = Arc::new(WakeHintProvider::new());
     let host = RuntimeHost::new_with_provider(test_config(), provider.clone())?;
-    let runtime = host.default_runtime().await?;
+    // Settle startup bootstrap and initial context resources before enqueuing
+    // so the test does not race startup recovery under concurrent test load.
+    let runtime = host
+        .default_runtime_bootstrapped_observed(None)
+        .await
+        .context("default runtime bootstrap failed")?;
+    runtime.await_initial_resources().await;
 
     runtime
         .enqueue(admitted_operator_prompt("default", "do the first turn"))
-        .await?;
+        .await
+        .with_context(|| {
+            format!(
+                "enqueue first turn failed (accepts_execution_admission={}, last_runtime_failure={:?})",
+                runtime.accepts_execution_admission(),
+                runtime
+                    .storage()
+                    .read_agent()
+                    .ok()
+                    .flatten()
+                    .and_then(|state| state.last_runtime_failure)
+            )
+        })?;
 
-    tokio::time::timeout(Duration::from_secs(10), provider.wait_for_first_call()).await?;
+    tokio::time::timeout(Duration::from_secs(10), provider.wait_for_first_call())
+        .await
+        .context("timed out waiting for first provider call")?;
+    // Re-acquire the active runtime instance from the host after waiting on the
+    // shared provider barrier: if the earlier generation exited on a transient
+    // retryable error and host recovery replaced it, the old handle's admission
+    // is intentionally closed while the replacement instance runs turn 1.
+    let runtime = host
+        .default_runtime()
+        .await
+        .context("failed to resolve active default runtime before wake hints")?;
     let first = runtime
         .submit_wake_hint(WakeHint {
             agent_id: "default".into(),
@@ -835,7 +1308,19 @@ pub async fn wake_hint_coalesces_while_running_and_reenters_once() -> Result<()>
             correlation_id: Some("corr-1".into()),
             causation_id: None,
         })
-        .await?;
+        .await
+        .with_context(|| {
+            format!(
+                "first submit_wake_hint failed (accepts_execution_admission={}, last_runtime_failure={:?})",
+                runtime.accepts_execution_admission(),
+                runtime
+                    .storage()
+                    .read_agent()
+                    .ok()
+                    .flatten()
+                    .and_then(|state| state.last_runtime_failure)
+            )
+        })?;
     let second = runtime
         .submit_wake_hint(WakeHint {
             agent_id: "default".into(),
@@ -850,7 +1335,19 @@ pub async fn wake_hint_coalesces_while_running_and_reenters_once() -> Result<()>
             correlation_id: Some("corr-2".into()),
             causation_id: None,
         })
-        .await?;
+        .await
+        .with_context(|| {
+            format!(
+                "second submit_wake_hint failed (accepts_execution_admission={}, last_runtime_failure={:?})",
+                runtime.accepts_execution_admission(),
+                runtime
+                    .storage()
+                    .read_agent()
+                    .ok()
+                    .flatten()
+                    .and_then(|state| state.last_runtime_failure)
+            )
+        })?;
     assert_eq!(first, WakeDisposition::Coalesced);
     assert_eq!(second, WakeDisposition::Coalesced);
     provider.release_first_call();
@@ -890,6 +1387,7 @@ pub async fn wake_hint_coalesces_while_running_and_reenters_once() -> Result<()>
                 && continuation.model_reentry
         }));
 
+    host.shutdown().await?;
     Ok(())
 }
 
@@ -927,7 +1425,7 @@ pub async fn stopped_agent_ignores_wake_hint() -> Result<()> {
 }
 
 pub async fn multi_session_state_is_isolated() -> Result<()> {
-    let host = RuntimeHost::new_with_provider(test_config(), Arc::new(StubProvider::new("ok")))?;
+    let host = RuntimeHost::new_with_provider(test_config(), Arc::new(DelayedTextProvider))?;
     host.create_named_agent("alpha", None).await?;
     host.create_named_agent("beta", None).await?;
     let a = host.get_or_create_agent("alpha").await?;
@@ -937,7 +1435,18 @@ pub async fn multi_session_state_is_isolated() -> Result<()> {
     a.enqueue(alpha_message.clone()).await?;
     let beta_message = admitted_operator_prompt("beta", "beta");
     b.enqueue(beta_message.clone()).await?;
-    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    for (runtime, message) in [(&a, &alpha_message), (&b, &beta_message)] {
+        wait_until(|| {
+            let turns = runtime.storage().read_recent_turns(10)?;
+            let queue = runtime.storage().read_recent_queue_entries(10)?;
+            Ok(turns.iter().any(|turn| {
+                turn.input_message_ids.contains(&message.id) && turn.terminal.is_some()
+            }) && queue.iter().any(|entry| {
+                entry.message_id == message.id && entry.status == QueueEntryStatus::Processed
+            }))
+        })
+        .await?;
+    }
 
     let alpha_briefs = a.recent_briefs(10).await?;
     let beta_briefs = b.recent_briefs(10).await?;
@@ -1024,7 +1533,7 @@ pub async fn notify_operator_records_default_public_and_private_child_targets() 
     assert!(events
         .iter()
         .any(|event| event.kind == "operator_notification_requested"));
-    let summary = child_runtime.agent_summary().await?;
+    let summary = ready_agent_summary(&child_runtime).await?;
     assert_ne!(
         summary.closure.waiting_reason,
         Some(WaitingReason::AwaitingOperatorInput)
@@ -1225,10 +1734,10 @@ pub async fn agent_summary_last_turn_token_usage_survives_transcript_windowing()
     let host = RuntimeHost::new_with_provider(test_config(), Arc::new(ToolUsingProvider::new()))?;
     let runtime = host.default_runtime().await?;
 
-    runtime
+    let message = runtime
         .enqueue(admitted_operator_prompt("default", "inspect session state"))
         .await?;
-    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    wait_for_completed_turn(&runtime, &message.id).await?;
 
     for i in 0..60 {
         runtime
@@ -1248,7 +1757,7 @@ pub async fn agent_summary_last_turn_token_usage_survives_transcript_windowing()
         Some(TokenUsage::new(100, 50))
     );
 
-    let summary = runtime.agent_summary().await?;
+    let summary = ready_agent_summary(&runtime).await?;
     assert_eq!(
         summary.token_usage.last_turn,
         Some(TokenUsage::new(100, 50))
@@ -1256,14 +1765,50 @@ pub async fn agent_summary_last_turn_token_usage_survives_transcript_windowing()
     Ok(())
 }
 
+pub async fn stopped_agent_cannot_recreate_default_external_ingress() -> Result<()> {
+    let host = RuntimeHost::new_with_provider(test_config(), Arc::new(StubProvider::new("ok")))?;
+    let runtime = host.default_runtime().await?;
+    let capability = runtime
+        .ensure_default_external_ingress(CallbackDeliveryMode::WakeHint)
+        .await?;
+
+    // Keep the instance loaded so rejection must come from lifecycle posture,
+    // not host unload closing execution admission.
+    runtime.control(ControlAction::Stop).await?;
+    assert_eq!(runtime.agent_state().await?.status, AgentStatus::Stopped);
+    let error = runtime
+        .ensure_default_external_ingress(CallbackDeliveryMode::WakeHint)
+        .await
+        .expect_err("stopped agent must not mint another ingress capability");
+    assert!(error.to_string().contains("stopped"));
+
+    let descriptors = runtime.latest_external_triggers().await?;
+    assert_eq!(descriptors.len(), 1);
+    assert_eq!(
+        descriptors[0].external_trigger_id,
+        capability.external_trigger_id
+    );
+    assert_eq!(descriptors[0].status, ExternalTriggerStatus::Revoked);
+
+    runtime.control(ControlAction::Start).await?;
+    let restarted = runtime
+        .ensure_default_external_ingress(CallbackDeliveryMode::WakeHint)
+        .await?;
+    assert_ne!(
+        restarted.external_trigger_id,
+        capability.external_trigger_id
+    );
+    host.shutdown().await?;
+    Ok(())
+}
+
 pub async fn default_external_ingress_register_and_revoke_state() -> Result<()> {
     let host = RuntimeHost::new_with_provider(test_config(), Arc::new(StubProvider::new("ok")))?;
     let runtime = host.default_runtime().await?;
     let registry = ToolRegistry::new(runtime.workspace_root());
-    let work_item = runtime
-        .create_work_item("wait for CI callback".into(), None, None, Vec::new())
-        .await?;
-    runtime.pick_work_item(work_item.id).await?;
+    let before = ready_agent_summary(&runtime).await?;
+    assert!(before.active_wait_conditions.is_empty());
+    assert_ne!(before.closure.outcome, ClosureOutcome::Waiting);
 
     let create_error = registry
         .execute(
@@ -1293,13 +1838,17 @@ pub async fn default_external_ingress_register_and_revoke_state() -> Result<()> 
         .next()
         .expect("trigger url should end with a token");
 
-    let waiting: Vec<()> = vec![];
     let descriptors = runtime.latest_external_triggers().await?;
-    assert!(waiting.is_empty());
     assert_eq!(descriptors.len(), 1);
     assert_eq!(descriptors[0].status, ExternalTriggerStatus::Active);
 
-    let summary = runtime.agent_summary().await?;
+    let summary = ready_agent_summary(&runtime).await?;
+    assert!(summary.active_wait_conditions.is_empty());
+    assert_eq!(summary.closure.outcome, before.closure.outcome);
+    assert_eq!(
+        summary.closure.waiting_reason,
+        before.closure.waiting_reason
+    );
     assert_eq!(summary.active_external_triggers.len(), 1);
     assert_ne!(summary.closure.outcome, ClosureOutcome::Waiting);
     assert_ne!(
@@ -1308,6 +1857,7 @@ pub async fn default_external_ingress_register_and_revoke_state() -> Result<()> 
     );
     let summary_json = serde_json::to_string(&summary)?;
     assert!(!summary_json.contains(callback_token));
+    assert!(!summary_json.contains(trigger_url));
 
     let (state_result, _) = registry
         .execute(
@@ -1322,8 +1872,8 @@ pub async fn default_external_ingress_register_and_revoke_state() -> Result<()> 
         )
         .await?;
     let state_text = state_result.content_text()?;
-    assert!(state_text.contains("active_external_triggers"));
-    assert!(state_text.contains("external_trigger_id"));
+    assert!(!state_text.contains("active_external_triggers"));
+    assert!(state_result.envelope.result.as_ref().unwrap()["agent"]["identity"].is_object());
     assert!(!state_text.contains(callback_token));
     assert!(!state_text.contains(trigger_url));
 
@@ -1363,9 +1913,11 @@ pub async fn default_external_ingress_register_and_revoke_state() -> Result<()> 
         .expect("external_trigger_revoked event");
     assert!(cancelled_event.data["external_trigger_id"].is_string());
 
-    let waiting: Vec<()> = vec![];
     let descriptors = runtime.latest_external_triggers().await?;
-    assert!(waiting.is_empty());
+    assert!(ready_agent_summary(&runtime)
+        .await?
+        .active_wait_conditions
+        .is_empty());
     let revoked_descriptor = descriptors
         .iter()
         .find(|descriptor| descriptor.external_trigger_id == capability.external_trigger_id)
@@ -1375,7 +1927,7 @@ pub async fn default_external_ingress_register_and_revoke_state() -> Result<()> 
         let runtime = runtime.clone();
         let external_trigger_id = capability.external_trigger_id.clone();
         async move {
-            let summary = runtime.agent_summary().await?;
+            let summary = ready_agent_summary(&runtime).await?;
             Ok(summary
                 .active_external_triggers
                 .iter()
@@ -1383,7 +1935,7 @@ pub async fn default_external_ingress_register_and_revoke_state() -> Result<()> 
         }
     })
     .await?;
-    let summary = runtime.agent_summary().await?;
+    let summary = ready_agent_summary(&runtime).await?;
     assert!(summary
         .active_external_triggers
         .iter()
@@ -1402,24 +1954,13 @@ pub async fn timer_wait_surfaces_waiting_reason() -> Result<()> {
         .schedule_timer(5_000, None, Some("wait for time".into()))
         .await?;
 
-    let summary = runtime.agent_summary().await?;
+    let summary = ready_agent_summary(&runtime).await?;
     assert_eq!(summary.closure.outcome, ClosureOutcome::Waiting);
     assert_eq!(
         summary.closure.waiting_reason,
         Some(WaitingReason::AwaitingTimer)
     );
     Ok(())
-}
-
-pub fn policy_blocks_mismatched_origin() {
-    let mismatch = validate_message_kind_for_origin(
-        &MessageKind::WebhookEvent,
-        &MessageOrigin::Operator {
-            actor_id: None,
-            actor_display_name: None,
-        },
-    );
-    assert!(!mismatch.allowed);
 }
 
 pub async fn sleep_only_completion_preserves_brief_after_max_output_recovery() -> anyhow::Result<()>

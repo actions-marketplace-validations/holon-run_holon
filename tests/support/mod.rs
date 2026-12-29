@@ -8,7 +8,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use async_trait::async_trait;
 use axum::Router;
 use holon::{
@@ -34,6 +34,90 @@ use tokio::{
     task::JoinHandle,
     time::{Duration, Instant},
 };
+
+/// Reload resolves models from disk, not the in-memory test provider registry.
+pub fn persist_reload_config(config: &mut AppConfig) -> Result<()> {
+    config.stored_config.model.default = Some("openai/gpt-5.4".into());
+    config.stored_config.providers = serde_json::from_value(serde_json::json!({
+        "openai": {
+            "transport": "openai_chat_completions",
+            "base_url": "http://127.0.0.1:9/v1",
+            "auth": {"source": "none", "kind": "none"}
+        }
+    }))?;
+    holon::config::save_persisted_config_at(&config.config_file_path, &config.stored_config)
+}
+
+pub fn init_test_tracing() {
+    static INIT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    INIT.get_or_init(|| {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .with_test_writer()
+            .try_init();
+    });
+}
+
+pub async fn get_ready_observer_response(
+    client: &reqwest::Client,
+    url: String,
+) -> Result<reqwest::Response> {
+    ready_observer_get(client.get(url)).await
+}
+
+/// Observer readiness budget, aligned with the 10–20s `wait_until_async_for`
+/// budgets used by the same control harness: under CI runner load the first
+/// non-503 response can arrive after 3s (issue #5920).
+const READY_OBSERVER_GET_TIMEOUT: Duration = Duration::from_secs(15);
+
+pub async fn ready_observer_get(request: reqwest::RequestBuilder) -> Result<reqwest::Response> {
+    let preview = request
+        .try_clone()
+        .context("observer GET must be cloneable")?
+        .build()?;
+    anyhow::ensure!(
+        preview.method() == reqwest::Method::GET,
+        "observer retry requires GET"
+    );
+    let url = preview.url().clone();
+    let deadline = Instant::now() + READY_OBSERVER_GET_TIMEOUT;
+    loop {
+        let response = tokio::time::timeout_at(
+            deadline,
+            request
+                .try_clone()
+                .context("observer GET must be cloneable")?
+                .send(),
+        )
+        .await??;
+        if response.status() != reqwest::StatusCode::SERVICE_UNAVAILABLE {
+            return Ok(response);
+        }
+        let gzip = response
+            .headers()
+            .get(reqwest::header::CONTENT_ENCODING)
+            .is_some_and(|value| value == "gzip");
+        let bytes = tokio::time::timeout_at(deadline, response.bytes()).await??;
+        let error: serde_json::Value = if gzip {
+            serde_json::from_reader(flate2::read::GzDecoder::new(&bytes[..]))?
+        } else {
+            serde_json::from_slice(&bytes)?
+        };
+        anyhow::ensure!(
+            matches!(
+                error["code"].as_str(),
+                Some(
+                    "runtime_db_busy"
+                        | "projection_stale_unhandled"
+                        | "agent_reconciliation_pending"
+                )
+            ) && error["retryable"] == true
+                && Instant::now() < deadline,
+            "observer GET {url} failed: {error}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
 
 pub struct TestConfigBuilder {
     data_dir: Option<PathBuf>,
@@ -90,7 +174,12 @@ pub async fn test_work_item(
     blocked_by: Option<&str>,
 ) -> Result<WorkItemRecord> {
     let mut record = runtime
-        .create_work_item(objective.to_string(), None, None, Vec::new())
+        .create_work_item(
+            objective.to_string(),
+            blocked_by.map(|_| holon::types::WorkItemPlanStatus::NeedsInput),
+            None,
+            Vec::new(),
+        )
         .await?;
     if let Some(blocked_by) = blocked_by {
         record = runtime
@@ -117,6 +206,7 @@ pub async fn test_work_item(
 
 impl TestConfigBuilder {
     pub fn new() -> Self {
+        let context = holon::context::ContextConfig::default();
         Self {
             data_dir: None,
             workspace_dir: None,
@@ -125,9 +215,10 @@ impl TestConfigBuilder {
             control_auth_mode: ControlAuthMode::Auto,
             compaction_trigger_messages: 10,
             compaction_keep_recent_messages: 4,
-            prompt_budget_estimated_tokens: 16384,
-            compaction_trigger_estimated_tokens: 8192,
-            compaction_keep_recent_estimated_tokens: 2048,
+            prompt_budget_estimated_tokens: context.prompt_budget_estimated_tokens,
+            compaction_trigger_estimated_tokens: context.compaction_trigger_estimated_tokens,
+            compaction_keep_recent_estimated_tokens: context
+                .compaction_keep_recent_estimated_tokens,
         }
     }
 
@@ -189,9 +280,10 @@ impl TestConfigBuilder {
             .unwrap_or_else(|| workspace_dir_owner.as_ref().unwrap().path().to_path_buf());
         let config = AppConfig {
             default_agent_id: "default".into(),
+            default_agent_explicitly_configured: false,
             http_addr: self.http_addr,
             callback_base_url: "http://127.0.0.1:0".into(),
-            user_home_dir: None,
+            user_home_dir: Some(data_dir.clone()),
             home_dir: data_dir.clone(),
             data_dir: data_dir.clone(),
             socket_path: data_dir.join("run").join("holon.sock"),
@@ -210,6 +302,7 @@ impl TestConfigBuilder {
             auth: Default::default(),
             api_cors: Default::default(),
             api_projection: Default::default(),
+            local_apps: Default::default(),
             config_file_path: data_dir.join("config.json"),
             stored_config: Default::default(),
             default_model: holon::config::ModelRouteRef::parse_compatible(
@@ -223,6 +316,9 @@ impl TestConfigBuilder {
             runtime_max_output_tokens: 8192,
             default_tool_output_tokens: 8_000,
             max_tool_output_tokens: 64_000,
+            command_task_output_retention_bytes: 8 * 1024 * 1024,
+            command_task_output_quota_bytes: 64 * 1024 * 1024,
+            daemon_disk_monitor: Default::default(),
             disable_provider_fallback: false,
             tui_alternate_screen: holon::config::AltScreenMode::Auto,
             validated_model_overrides: std::collections::HashMap::new(),
@@ -266,12 +362,29 @@ pub fn git(path: &Path, args: &[&str]) -> Result<String> {
 }
 
 pub fn init_git_repo(path: &Path) -> Result<()> {
+    // `git init` is idempotent, so a mistaken call on a real checkout would
+    // rewrite its user identity, overwrite README.md, and add a stray commit.
+    if path.join(".git").exists() {
+        anyhow::bail!(
+            "init_git_repo refuses to reuse an existing git repository at {}",
+            path.display()
+        );
+    }
     git(path, &["init"])?;
-    git(path, &["config", "user.email", "holon@example.com"])?;
-    git(path, &["config", "user.name", "Holon Test"])?;
     std::fs::write(path.join("README.md"), "holon\n")?;
     git(path, &["add", "README.md"])?;
-    git(path, &["commit", "-m", "init"])?;
+    git(
+        path,
+        &[
+            "-c",
+            "user.name=Holon Test",
+            "-c",
+            "user.email=holon@example.com",
+            "commit",
+            "-m",
+            "init",
+        ],
+    )?;
     Ok(())
 }
 
@@ -314,6 +427,30 @@ pub async fn attach_default_workspace(host: &RuntimeHost) -> Result<()> {
             None,
         )
         .await?;
+    // Workspace ACK intentionally precedes resource I/O. Wait for the original
+    // observer before exposing routes that require the new instruction source.
+    let ready = async {
+        loop {
+            match runtime.agent_summary().await {
+                Ok(_) => return Ok::<_, anyhow::Error>(()),
+                Err(error)
+                    if error.to_string()
+                        == "context resource source differs from its observation"
+                        || error
+                            .to_string()
+                            .starts_with("context resources are not ready: Dirty")
+                        || error.is::<holon::runtime_db::RuntimeDbRetryableError>() =>
+                {
+                    // Let the workspace/resource writer finish its publication.
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), ready)
+        .await
+        .context("workspace resource observer did not publish")??;
     Ok(())
 }
 
@@ -795,10 +932,17 @@ pub async fn spawn_server_for_host(host: RuntimeHost) -> Result<(String, TestSer
 pub async fn spawn_server_with_config(
     config: AppConfig,
 ) -> Result<(RuntimeHost, String, TestServerHandle)> {
+    spawn_server_with_config_and_provider(config, Arc::new(StubProvider::new("route result"))).await
+}
+
+pub async fn spawn_server_with_config_and_provider(
+    config: AppConfig,
+    provider: Arc<dyn holon::provider::AgentProvider>,
+) -> Result<(RuntimeHost, String, TestServerHandle)> {
     std::fs::create_dir_all(&config.workspace_dir)?;
     init_git_repo(&config.workspace_dir)?;
     let bind_addr = config.http_addr.clone();
-    let host = RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("route result")))?;
+    let host = RuntimeHost::new_with_provider(config, provider)?;
     attach_default_workspace(&host).await?;
     let router: Router = http::router(AppState::for_tcp(host.clone()));
     let listener = TcpListener::bind(&bind_addr).await?;
@@ -837,6 +981,7 @@ pub async fn spawn_server_with_runtime_config(
 }
 
 // HTTP route support modules
+pub mod http_apps;
 pub mod http_callback;
 pub mod http_client;
 pub mod http_control;

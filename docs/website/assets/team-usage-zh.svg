@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="650" viewBox="0 0 1200 650" role="img" aria-labelledby="title desc">
+<title id="title">131 天累计 Token 用量、角色占比与运行轮次唤醒结构</title><desc id="desc">2026年6月25日至11月2日，六类共享Agent累计204.31亿Token（含缓存输入），共运行39,809轮：外部Webhook事件唤醒占59.16%，内部续跑与调度占36.98%，人工直接发消息占2.88%，定时任务占0.99%。</desc>
+<rect width="1200" height="650" rx="16" fill="#f7faff"/>
+<g font-family="Noto Sans CJK SC, sans-serif" fill="#183457">
+<text x="30" y="46" font-size="26" fill="#183457" font-weight="600">131 天，共享 Agent 的累计用量与唤醒结构</text>
+<text x="30" y="78" font-size="19" fill="#536b87" font-weight="400">2026.06.25 至 11.02 · 北京时间 · 仅留存记录，数值各自四舍五入，不代表费用或成果</text>
+<rect x="26" y="100" width="594" height="524" rx="12" fill="#ffffff" stroke="#d5e2f2" stroke-width="1.5"/>
+<text x="50" y="148" font-size="36" fill="#183457" font-weight="600">204.31 亿 Token</text>
+<text x="50" y="182" font-size="19" fill="#183457" font-weight="400">输入 201.95 亿 · 输出 2.36 亿</text>
+<text x="50" y="210" font-size="18" fill="#536b87" font-weight="400">含缓存读取 172.82 亿（占输入 85.6%），已计入输入</text>
+<path d="M152 412 L152.000 310.000 A102 102 0 0 1 202.580 500.576 Z" fill="#285fa7" stroke="#ffffff" stroke-width="2"/>
+<path d="M152 412 L202.580 500.576 A102 102 0 0 1 62.000 460.000 Z" fill="#398a88" stroke="#ffffff" stroke-width="2"/>
+<path d="M152 412 L62.000 460.000 A102 102 0 0 1 97.210 325.965 Z" fill="#bd8131" stroke="#ffffff" stroke-width="2"/>
+<path d="M152 412 L97.210 325.965 A102 102 0 0 1 116.675 316.312 Z" fill="#75579d" stroke="#ffffff" stroke-width="2"/>
+<path d="M152 412 L116.675 316.312 A102 102 0 0 1 137.577 311.025 Z" fill="#56643e" stroke="#ffffff" stroke-width="2"/>
+<path d="M152 412 L137.577 311.025 A102 102 0 0 1 152.000 310.000 Z" fill="#c35672" stroke="#ffffff" stroke-width="2"/>
+<text x="278" y="258" font-size="20" fill="#183457" font-weight="600">按角色划分</text>
+<text x="504" y="258" font-size="17" fill="#536b87" font-weight="400" text-anchor="end">亿 Token</text>
+<text x="596" y="258" font-size="17" fill="#536b87" font-weight="400" text-anchor="end">占比</text>
+<rect x="278" y="284" width="15" height="15" rx="3" fill="#285fa7"/>
+<text x="302" y="300" font-size="19" fill="#183457" font-weight="400">代码审阅</text>
+<text x="504" y="300" font-size="19" fill="#183457" font-weight="400" text-anchor="end">85.28</text>
+<text x="596" y="300" font-size="19" fill="#183457" font-weight="400" text-anchor="end">41.74%</text>
+<rect x="278" y="332" width="15" height="15" rx="3" fill="#398a88"/>
+<text x="302" y="348" font-size="19" fill="#183457" font-weight="400">现场调查</text>
+<text x="504" y="348" font-size="19" fill="#183457" font-weight="400" text-anchor="end">52.02</text>
+<text x="596" y="348" font-size="19" fill="#183457" font-weight="400" text-anchor="end">25.46%</text>
+<rect x="278" y="380" width="15" height="15" rx="3" fill="#bd8131"/>
+<text x="302" y="396" font-size="19" fill="#183457" font-weight="400">测试验收</text>
+<text x="504" y="396" font-size="19" fill="#183457" font-weight="400" text-anchor="end">48.57</text>
+<text x="596" y="396" font-size="19" fill="#183457" font-weight="400" text-anchor="end">23.77%</text>
+<rect x="278" y="428" width="15" height="15" rx="3" fill="#75579d"/>
+<text x="302" y="444" font-size="19" fill="#183457" font-weight="400">产品运维</text>
+<text x="504" y="444" font-size="19" fill="#183457" font-weight="400" text-anchor="end">6.94</text>
+<text x="596" y="444" font-size="19" fill="#183457" font-weight="400" text-anchor="end">3.40%</text>
+<rect x="278" y="476" width="15" height="15" rx="3" fill="#56643e"/>
+<text x="302" y="492" font-size="19" fill="#183457" font-weight="400">协作助手</text>
+<text x="504" y="492" font-size="19" fill="#183457" font-weight="400" text-anchor="end">6.89</text>
+<text x="596" y="492" font-size="19" fill="#183457" font-weight="400" text-anchor="end">3.37%</text>
+<rect x="278" y="524" width="15" height="15" rx="3" fill="#c35672"/>
+<text x="302" y="540" font-size="19" fill="#183457" font-weight="400">数据分析</text>
+<text x="504" y="540" font-size="19" fill="#183457" font-weight="400" text-anchor="end">4.61</text>
+<text x="596" y="540" font-size="19" fill="#183457" font-weight="400" text-anchor="end">2.26%</text>
+<rect x="638" y="100" width="536" height="524" rx="12" fill="#ffffff" stroke="#d5e2f2" stroke-width="1.5"/>
+<text x="662" y="148" font-size="36" fill="#183457" font-weight="600">39,809 个运行轮次</text>
+<text x="662" y="182" font-size="19" fill="#183457" font-weight="400">97.1% 由外部事件、内部续跑或定时触发</text>
+<text x="662" y="210" font-size="18" fill="#536b87" font-weight="400">累计完成 3,986 个 WorkItem · 131 天每日均有运行记录</text>
+<text x="662" y="258" font-size="20" fill="#183457" font-weight="600">工作由什么唤醒</text>
+<text x="1150" y="258" font-size="17" fill="#536b87" font-weight="400" text-anchor="end">轮次 · 占比</text>
+<text x="662" y="296" font-size="19" fill="#183457" font-weight="600">外部 Webhook 事件</text>
+<text x="1150" y="296" font-size="19" fill="#183457" font-weight="600" text-anchor="end">23,551 轮 · 59.16%</text>
+<rect x="662" y="306" width="488" height="14" rx="7" fill="#eaf1fb"/>
+<rect x="662" y="306" width="288.7" height="14" rx="7" fill="#285fa7"/>
+<text x="662" y="340" font-size="16.5" fill="#536b87" font-weight="400">34,876 次设备日志、GitHub 与 CI 回调合批触发</text>
+<text x="662" y="378" font-size="19" fill="#183457" font-weight="600">内部续跑与队列调度</text>
+<text x="1150" y="378" font-size="19" fill="#183457" font-weight="600" text-anchor="end">14,720 轮 · 36.98%</text>
+<rect x="662" y="388" width="488" height="14" rx="7" fill="#eaf1fb"/>
+<rect x="662" y="388" width="180.4" height="14" rx="7" fill="#398a88"/>
+<text x="662" y="422" font-size="16.5" fill="#536b87" font-weight="400">子任务结果返回、内部跟进与 WorkItem 到期复检</text>
+<text x="662" y="460" font-size="19" fill="#183457" font-weight="600">人工直接发消息</text>
+<text x="1150" y="460" font-size="19" fill="#183457" font-weight="600" text-anchor="end">1,145 轮 · 2.88%</text>
+<rect x="662" y="470" width="488" height="14" rx="7" fill="#eaf1fb"/>
+<rect x="662" y="470" width="14.0" height="14" rx="7" fill="#bd8131"/>
+<text x="662" y="504" font-size="16.5" fill="#536b87" font-weight="400">来自 11 个团队成员与管理端身份</text>
+<text x="662" y="542" font-size="19" fill="#183457" font-weight="600">定时任务</text>
+<text x="1150" y="542" font-size="19" fill="#183457" font-weight="600" text-anchor="end">393 轮 · 0.99%</text>
+<rect x="662" y="552" width="488" height="14" rx="7" fill="#eaf1fb"/>
+<rect x="662" y="552" width="6.0" height="14" rx="7" fill="#75579d"/>
+<text x="662" y="586" font-size="16.5" fill="#536b87" font-weight="400">日常巡检与周期汇总</text>
+</g></svg>

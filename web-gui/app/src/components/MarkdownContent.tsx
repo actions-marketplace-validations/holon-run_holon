@@ -1,27 +1,25 @@
-import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
-import remarkGfm from "remark-gfm";
-import { SKIP, visit } from "unist-util-visit";
-import { memo, useEffect, useState, type ImgHTMLAttributes, type ReactNode } from "react";
+import ReactMarkdown, { type Components } from "react-markdown";
+import { createContext, useContext, memo, useEffect, useState, useMemo, useRef, useId, type AnchorHTMLAttributes, type ImgHTMLAttributes, type ReactNode } from "react";
 
 import { useRuntimeStore } from "../runtime/runtime-store";
-import type { RuntimeCitation } from "../runtime/types";
-import { isHttpNotFoundError } from "../runtime/client";
-
-const WORKSPACE_URL_RE = /workspace:\/\/[^\s<>"')\]]+/g;
-// Inline code spans only become links when the whole span is exactly one URL.
-const CODE_SPAN_URL_RE = /^(?:https?:\/\/|mailto:)\S+$/i;
+import type { RuntimeCitation, WorkspaceFileLocation, ResolvedFileLocation } from "../runtime/types";
+import { collectMarkdownReferences, remarkFileReferences } from "./file-references/markdown";
+import { useFileIdentity, useReferences } from "./file-references/use-references";
+import { filePreviewUrl, parseCodeLineFragment, type FileTarget } from "./file-references/references";
+import { normalizeTexDelimiters, rehypeHolonKatex, remarkHolonMath } from "./markdown-math";
+import { remarkHolonGfm } from "./remark-holon-gfm";
 
 interface MarkdownContentProps {
   text: string;
   citations?: RuntimeCitation[];
   compact?: boolean;
+  baseFile?: ResolvedFileLocation;
+  fragment?: string;
+  onFragmentChange?: (fragment: string) => void;
+  onOpenFile?: (target: FileTarget) => void;
 }
 
-export interface WorkspaceImageRef {
-  workspaceId: string;
-  path: string;
-  executionRootId?: string;
-}
+export type WorkspaceImageRef = WorkspaceFileLocation;
 
 export function parseWorkspaceImageRef(src: string | undefined): WorkspaceImageRef | undefined {
   if (!src?.startsWith("workspace://")) return undefined;
@@ -41,7 +39,14 @@ export function parseWorkspaceImageRef(src: string | undefined): WorkspaceImageR
   if (queryStart >= 0) {
     for (const pair of remainder.slice(queryStart + 1).split("&")) {
       const eq = pair.indexOf("=");
-      if (eq <= 0 || pair.slice(0, eq) !== "root") continue;
+      if (
+        eq <= 0 ||
+        pair.slice(0, eq) !== "root" ||
+        !pair.slice(eq + 1) ||
+        executionRootId !== undefined
+      ) {
+        return undefined;
+      }
       try {
         executionRootId = decodeURIComponent(pair.slice(eq + 1));
       } catch {
@@ -67,39 +72,6 @@ export function parseWorkspaceImageRef(src: string | undefined): WorkspaceImageR
   }
 }
 
-export function markdownUrlTransform(url: string, key: string): string {
-  if ((key === "src" || key === "href") && parseWorkspaceImageRef(url)) return url;
-  // Keep workspace:// URLs as-is (even invalid ones) so the renderer
-  // component can decide whether to render as link or plain text.
-  if ((key === "src" || key === "href") && url.startsWith("workspace://")) return url;
-  return defaultUrlTransform(url);
-}
-
-export function resolveWorkspaceRelativePath(baseFilePath: string, src: string | undefined): string | undefined {
-  if (!src || /^[a-z][a-z\d+.-]*:/i.test(src) || src.startsWith("//")) return undefined;
-  const pathOnly = src.split(/[?#]/, 1)[0];
-  if (!pathOnly) return undefined;
-
-  const parts = pathOnly.startsWith("/") ? [] : baseFilePath.split("/").filter(Boolean).slice(0, -1);
-  try {
-    for (const rawPart of pathOnly.split("/")) {
-      if (!rawPart || rawPart === ".") continue;
-      const part = decodeURIComponent(rawPart);
-      if (part === ".") continue;
-      if (part === "..") {
-        if (parts.length === 0) return undefined;
-        parts.pop();
-        continue;
-      }
-      parts.push(part);
-    }
-  } catch {
-    return undefined;
-  }
-
-  return parts.length > 0 ? parts.join("/") : undefined;
-}
-
 interface WorkspaceImageProps extends Omit<ImgHTMLAttributes<HTMLImageElement>, "src"> {
   workspaceId: string;
   path: string;
@@ -114,16 +86,21 @@ export function WorkspaceImage({
   ...props
 }: WorkspaceImageProps) {
   const fetchWorkspaceFileBlob = useRuntimeStore((s) => s.fetchWorkspaceFileBlob);
-  const [objectUrl, setObjectUrl] = useState<string>();
-  const [error, setError] = useState<string>();
+  const scope = useFileIdentity();
+  const identity = JSON.stringify([scope, workspaceId, executionRootId, path]);
+  const [loaded, setLoaded] = useState<{ identity: string; url: string }>();
+  const objectUrl = loaded?.identity === identity ? loaded.url : undefined;
+  const [attempt, setAttempt] = useState(0);
+  const [failure, setFailure] = useState<{ identity: string; message: string }>();
+  const error = failure?.identity === identity ? failure.message : undefined;
 
   useEffect(() => {
     let cancelled = false;
     let createdUrl: string | undefined;
-    setObjectUrl(undefined);
-    setError(undefined);
+    setLoaded(undefined);
+    setFailure(undefined);
 
-    void fetchWorkspaceFileBlob(workspaceId, path, executionRootId)
+    void fetchWorkspaceFileBlob({ workspaceId, path, executionRootId })
       .then((blob) => {
         const nextUrl = URL.createObjectURL(blob);
         if (cancelled) {
@@ -131,34 +108,27 @@ export function WorkspaceImage({
           return;
         }
         createdUrl = nextUrl;
-        setObjectUrl(nextUrl);
+        setLoaded({ identity, url: nextUrl });
       })
       .catch((err) => {
-        if (!cancelled) setError(err instanceof Error ? err.message : String(err));
+        if (!cancelled) setFailure({ identity, message: err instanceof Error ? err.message : String(err) });
       });
 
     return () => {
       cancelled = true;
       if (createdUrl) URL.revokeObjectURL(createdUrl);
     };
-  }, [fetchWorkspaceFileBlob, workspaceId, path, executionRootId]);
+  }, [fetchWorkspaceFileBlob, workspaceId, path, executionRootId, identity, attempt]);
 
   if (error) {
-    if (isHttpNotFoundError(error)) {
-      return (
-        <span className="workspace-image-error" title={error}>
-          {alt ?? path} image file not found (moved, cleaned up, or root removed)
-        </span>
-      );
-    }
     return (
       <span className="workspace-image-error" title={error}>
-        {alt ?? path} image unavailable
+        {alt ?? path}: {error} <button type="button" onClick={(event) => { event.preventDefault(); event.stopPropagation(); setAttempt((value) => value + 1); }}>Retry</button>
       </span>
     );
   }
   if (!objectUrl) {
-    return <span className="workspace-image-loading">Loading image…</span>;
+    return <span className="workspace-image-loading">{alt ?? path} — Loading image…</span>;
   }
   return (
     <span className="workspace-image-frame">
@@ -166,93 +136,10 @@ export function WorkspaceImage({
         {...props}
         src={objectUrl}
         alt={alt ?? path}
+        onError={() => setFailure({ identity, message: "Image could not be decoded" })}
       />
     </span>
   );
-}
-
-interface WorkspaceFileLinkProps {
-  href: string;
-  children?: ReactNode;
-}
-
-export function WorkspaceFileLink({ href, children }: WorkspaceFileLinkProps) {
-  const showFileBrowser = useRuntimeStore((s) => s.showFileBrowser);
-  const selectedAgentId = useRuntimeStore((s) => s.selectedAgentId);
-  const workspaceRef = parseWorkspaceImageRef(href);
-  if (!workspaceRef) {
-    return (
-      <a href={href} rel="noreferrer" target="_blank">
-        {children}
-      </a>
-    );
-  }
-  return (
-    <a
-      href={href}
-      onClick={(e) => {
-        e.preventDefault();
-        showFileBrowser(selectedAgentId, workspaceRef.workspaceId, undefined, undefined, workspaceRef.path);
-      }}
-      rel="noreferrer"
-    >
-      {children}
-    </a>
-  );
-}
-
-/**
- * GFM autolink only covers http(s)/www. URLs. This plugin extends
- * autolinking to bare `workspace://` URLs so that they render as
- * clickable links in markdown text.
- */
-export function remarkWorkspaceAutolink() {
-  return (tree: import("unist").Node) => {
-    visit(tree, "text", (node: any, index: number | null, parent: any) => {
-      if (index === null || !parent || parent.type === "link") return;
-      const value: string = node.value;
-      if (!value.includes("workspace://")) return;
-
-      const segments: any[] = [];
-      let last = 0;
-      WORKSPACE_URL_RE.lastIndex = 0;
-      let m: RegExpExecArray | null;
-      while ((m = WORKSPACE_URL_RE.exec(value)) !== null) {
-        // Strip trailing punctuation that is unlikely to be part of the URL
-        const url = m[0].replace(/[.,;!?:]+$/, "");
-        // Only autolink valid workspace:// URLs
-        if (!parseWorkspaceImageRef(url)) continue;
-        if (m.index > last) segments.push({ type: "text", value: value.slice(last, m.index) });
-        segments.push({ type: "link", url, children: [{ type: "text", value: url }] });
-        const trailing = m[0].slice(url.length);
-        if (trailing) segments.push({ type: "text", value: trailing });
-        last = m.index + m[0].length;
-      }
-      if (segments.length === 0) return;
-      if (last < value.length) segments.push({ type: "text", value: value.slice(last) });
-
-      parent.children.splice(index, 1, ...segments);
-      return [SKIP, index + segments.length] as [typeof SKIP, number];
-    });
-  };
-}
-
-/**
- * Markdown renders inline code spans (`` `…` ``) as plain text, so agents
- * that wrap URLs in backticks lose clickable links. This plugin converts
- * inline code spans whose entire content is exactly one allowlisted URL
- * (http/https/mailto, or a valid `workspace://` ref) into links that keep
- * their code styling. Code spans mixed with other text stay untouched.
- */
-export function remarkCodeSpanAutolink() {
-  return (tree: import("unist").Node) => {
-    visit(tree, "inlineCode", (node: any, index: number | null, parent: any) => {
-      if (index === null || !parent || parent.type === "link") return;
-      const url: string = node.value;
-      if (!parseWorkspaceImageRef(url) && !CODE_SPAN_URL_RE.test(url)) return;
-      parent.children[index] = { type: "link", url, children: [node] };
-    });
-  };
 }
 
 export function stripOpenAiCitationSentinels(text: string): string {
@@ -286,7 +173,73 @@ export function safeCitation(citation: RuntimeCitation): RuntimeCitation | undef
   }
 }
 
-function MarkdownContentView({ text, citations, compact = false }: MarkdownContentProps) {
+type RenderReference = (key: string, children: ReactNode, image?: boolean, alt?: string, linkProps?: AnchorHTMLAttributes<HTMLAnchorElement>, imageProps?: ImgHTMLAttributes<HTMLImageElement>) => ReactNode;
+const MarkdownReferenceContext = createContext<RenderReference | undefined>(undefined);
+
+// Keep element types stable while resolver results and callbacks change.
+// Inline component definitions remount loaded images on every preview render.
+const markdownComponents: Components = {
+  a: function MarkdownLink({ children, href, node, ...props }) {
+    const renderReference = useContext(MarkdownReferenceContext);
+    const key = node?.properties["data-file-reference"];
+    if (typeof key === "string" && renderReference) return renderReference(key, children, false, undefined, props);
+    return <a {...props} href={href} rel="noopener noreferrer" target="_blank">{children}</a>;
+  },
+  img: function MarkdownImage({ src, alt, node, ...props }) {
+    const renderReference = useContext(MarkdownReferenceContext);
+    const key = node?.properties["data-file-reference"];
+    if (typeof key === "string" && renderReference) return renderReference(key, alt || "Image", true, alt, undefined, props);
+    return src ? <img {...props} src={src} alt={alt ?? ""} /> : <span>{alt || "Image"} — Unsupported image URL</span>;
+  },
+};
+
+function MarkdownContentView({ text, citations, compact = false, baseFile, fragment, onFragmentChange, onOpenFile }: MarkdownContentProps) {
+  const baseKey = JSON.stringify(baseFile);
+  const base = useMemo(() => baseFile, [baseKey]);
+  const visibleText = useMemo(() => normalizeTexDelimiters(stripOpenAiCitationSentinels(text)), [text]);
+  const references = useMemo(() => collectMarkdownReferences(visibleText, base), [visibleText, base]);
+  const { results } = useReferences(references);
+  const prefix = `${useId()}-`;
+  const container = useRef<HTMLDivElement>(null);
+  const [fragmentError, setFragmentError] = useState<string>();
+  const scrollToFragment = (name: string) => {
+    const heading = [...(container.current?.querySelectorAll<HTMLElement>("[data-heading-slug]") ?? [])].find((node) => node.dataset.headingSlug === name);
+    if (heading) { heading.scrollIntoView({ block: "start" }); setFragmentError(undefined); }
+    else setFragmentError(`Section “${name}” was not found in this document`);
+  };
+  useEffect(() => {
+    setFragmentError(undefined);
+    if (fragment && !parseCodeLineFragment(fragment)) scrollToFragment(fragment);
+  }, [fragment, visibleText, baseKey]);
+  const openFile = onOpenFile ?? ((target: FileTarget) => {
+    const store = useRuntimeStore.getState();
+    store.openResolvedFile(store.selectedAgentId, target);
+  });
+  const renderReference: RenderReference = (key, children, image = false, alt, linkProps, imageProps) => {
+    const reference = references.get(key);
+    const entry = reference?.value;
+    if (!entry) return children;
+    if (entry.kind === "anchor") return <a {...linkProps} href={`#${prefix}${entry.fragment}`} onClick={(event) => { event.preventDefault(); scrollToFragment(entry.fragment); onFragmentChange?.(entry.fragment); }}>{children}</a>;
+    if (entry.kind === "web") return children;
+    const result = results.get(key);
+    if (entry.kind === "error") return <span title={entry.message}>{reference?.raw}</span>;
+    if (result?.status === "unresolved") {
+      // Non-workspace host paths (e.g. /Applications/Docker.app) degrade quietly
+      // without exposing internal resolver reason codes in user-facing tooltips.
+      if (result.reason === "invalid_reference") {
+        return <span className="file-reference-unresolved" title={result.message || result.reason}>{reference?.raw}</span>;
+      }
+      const detail = result.reason && result.reason !== result.message ? `${result.reason}: ${result.message}` : result.message;
+      return <span className="file-reference-unresolved" title={detail}>{reference?.raw}</span>;
+    }
+    if (entry.kind !== "file" || result?.status !== "resolved") return <span className="file-reference-pending" title="Resolving file…">{children}</span>;
+    const target = { ...result.location, fragment: entry.fragment };
+    if (image) return <WorkspaceImage {...imageProps} workspaceId={target.workspaceId} executionRootId={target.executionRootId} path={target.path} alt={alt} />;
+    return <a {...linkProps} href={filePreviewUrl(target, target.fragment)} onClick={(event) => {
+      if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+      event.preventDefault(); openFile(target);
+    }}>{children}</a>;
+  };
   const safeCitations = Array.from(
     new Map(
       (citations ?? [])
@@ -296,44 +249,17 @@ function MarkdownContentView({ text, citations, compact = false }: MarkdownConte
     ).values(),
   );
   return (
-    <div className={`markdown-content${compact ? " compact" : ""}`}>
-      <ReactMarkdown
-        remarkPlugins={[remarkGfm, remarkWorkspaceAutolink, remarkCodeSpanAutolink]}
-        urlTransform={markdownUrlTransform}
-        components={{
-          a: ({ children, href, ...props }) => {
-            if (href && parseWorkspaceImageRef(href)) {
-              return <WorkspaceFileLink href={href}>{children}</WorkspaceFileLink>;
-            }
-            // Invalid workspace:// URLs should not render as clickable links
-            if (href?.startsWith("workspace://")) {
-              return <>{children}</>;
-            }
-            return (
-              <a {...props} href={href} rel="noreferrer" target="_blank">
-                {children}
-              </a>
-            );
-          },
-          img: ({ src, alt, ...props }) => {
-            const workspaceRef = parseWorkspaceImageRef(src);
-            if (!workspaceRef) {
-              return <img {...props} src={src} alt={alt ?? ""} />;
-            }
-            return (
-              <WorkspaceImage
-                {...props}
-                workspaceId={workspaceRef.workspaceId}
-                path={workspaceRef.path}
-                alt={alt ?? workspaceRef.path}
-                title={src}
-              />
-            );
-          },
-        }}
-      >
-        {stripOpenAiCitationSentinels(text)}
-      </ReactMarkdown>
+    <div ref={container} className={`markdown-content${compact ? " compact" : ""}`}>
+      {fragmentError ? <p role="status" className="inspector-muted">{fragmentError}</p> : null}
+      <MarkdownReferenceContext.Provider value={renderReference}>
+        <ReactMarkdown
+          remarkPlugins={[remarkHolonGfm, [remarkFileReferences, { base, prefix }], remarkHolonMath]}
+          rehypePlugins={[rehypeHolonKatex]}
+          components={markdownComponents}
+        >
+          {visibleText}
+        </ReactMarkdown>
+      </MarkdownReferenceContext.Provider>
       {safeCitations.length > 0 ? (
         <section className="markdown-sources" aria-label="Sources">
           <strong>Sources</strong>

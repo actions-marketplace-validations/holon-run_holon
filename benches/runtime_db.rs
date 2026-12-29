@@ -14,6 +14,9 @@ use holon::{
 use serde::Serialize;
 use tempfile::TempDir;
 
+#[path = "support/reader_reuse.rs"]
+mod reader_reuse;
+
 const AGENT_ID: &str = "benchmark-agent";
 const DEFAULT_SAMPLES: usize = 10;
 const WARMUP_SAMPLES: usize = 1;
@@ -27,6 +30,8 @@ struct BenchmarkArtifact {
     environment: Environment,
     config: BenchmarkConfig,
     results: Vec<BenchmarkResult>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    reader_reuse: Vec<serde_json::Value>,
 }
 
 #[derive(Serialize)]
@@ -88,14 +93,22 @@ fn main() -> Result<()> {
 
     let filter = benchmark_filter();
     let results = run_benchmarks(samples, &filter)?;
+    let mut reader_reuse = if benchmark_selected(&filter, "projection.agent_list.reader_reuse") {
+        reader_reuse::run(samples)?
+    } else {
+        Vec::new()
+    };
+    if benchmark_selected(&filter, "runtime_db.reader_coverage") {
+        reader_reuse.extend(reader_reuse::run_coverage(samples)?);
+    }
     anyhow::ensure!(
-        !results.is_empty(),
+        !results.is_empty() || !reader_reuse.is_empty(),
         "HOLON_BENCH_FILTER selected no workloads"
     );
     let artifact = BenchmarkArtifact {
         schema_version: "holon.performance.v0",
         benchmark_suite: "runtime_db",
-        workload_version: "v1",
+        workload_version: "v2",
         started_at: Utc::now().to_rfc3339(),
         environment: environment(),
         config: BenchmarkConfig {
@@ -107,6 +120,7 @@ fn main() -> Result<()> {
             concurrency: 1,
         },
         results,
+        reader_reuse,
     };
 
     println!("{}", serde_json::to_string_pretty(&artifact)?);
@@ -145,7 +159,7 @@ fn run_benchmarks(samples: usize, filter: &[String]) -> Result<Vec<BenchmarkResu
     let runtime_db = RuntimeDb::open_and_migrate(&projection_db, &projection_lock)?;
     let storage = AppStorage::new_for_agent(&projection_root, AGENT_ID, runtime_db)?;
     let agent = AgentState::new(AGENT_ID);
-    storage.write_agent(&agent)?;
+    storage.write_agent_for_fixture(&agent)?;
     for index in 0..100 {
         storage.append_event(&AuditEvent::legacy(
             format!("benchmark_event_{index}"),

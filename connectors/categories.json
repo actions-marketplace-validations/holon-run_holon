@@ -1,0 +1,235 @@
+{
+  "schema": 1,
+  "displayOrder": [
+    "notion",
+    "slack",
+    "todoist-mcp",
+    "readwise-mcp",
+    "playwright-mcp",
+    "chrome-devtools-mcp",
+    "context7-mcp",
+    "deepwiki-mcp",
+    "agentinbox-github-mcp",
+    "agentinbox-telegram-mcp",
+    "agentinbox-feishu-mcp",
+    "agentinbox-email-mcp",
+    "agentinbox-gitea-mcp",
+    "agentinbox-wecom-mcp",
+    "weibo",
+    "grafana-mcp",
+    "microsandbox-mcp",
+    "matrix",
+    "okx-mcp",
+    "bybit-public",
+    "bitget-public",
+    "kraken-public",
+    "kucoin-public",
+    "upbit-public",
+    "crypto-com-mcp",
+    "coingecko",
+    "defillama",
+    "defillama-prices",
+    "defillama-yields",
+    "etherscan-mcp",
+    "ethereum-jsonrpc",
+    "blockscout",
+    "mempool-space",
+    "dexscreener",
+    "coinapi",
+    "helius",
+    "moralis",
+    "chainbase",
+    "nodit",
+    "goldrush-mcp",
+    "lifi-mcp",
+    "hive-mcp",
+    "near-jsonrpc",
+    "billing"
+  ],
+  "categories": [
+    {
+      "slug": "finance",
+      "labels": {
+        "en": "Finance & Markets",
+        "zh-CN": "金融行情"
+      }
+    },
+    {
+      "slug": "blockchain",
+      "labels": {
+        "en": "Blockchain",
+        "zh-CN": "区块链"
+      }
+    },
+    {
+      "slug": "developer-tools",
+      "labels": {
+        "en": "Developer Tools",
+        "zh-CN": "开发工具"
+      }
+    },
+    {
+      "slug": "communication",
+      "labels": {
+        "en": "Communication",
+        "zh-CN": "通讯协作"
+      }
+    },
+    {
+      "slug": "productivity",
+      "labels": {
+        "en": "Productivity",
+        "zh-CN": "办公效率"
+      }
+    },
+    {
+      "slug": "business",
+      "labels": {
+        "en": "Business",
+        "zh-CN": "商业服务"
+      }
+    }
+  ],
+  "defaults": {
+    "agentinbox-email-mcp": [
+      "communication"
+    ],
+    "agentinbox-feishu-mcp": [
+      "communication",
+      "productivity"
+    ],
+    "agentinbox-gitea-mcp": [
+      "developer-tools"
+    ],
+    "agentinbox-github-mcp": [
+      "developer-tools"
+    ],
+    "agentinbox-telegram-mcp": [
+      "communication"
+    ],
+    "agentinbox-wecom-mcp": [
+      "communication"
+    ],
+    "billing": [
+      "business"
+    ],
+    "bitget-public": [
+      "finance"
+    ],
+    "blockscout": [
+      "blockchain"
+    ],
+    "bybit-public": [
+      "finance"
+    ],
+    "chainbase": [
+      "blockchain"
+    ],
+    "chrome-devtools-mcp": [
+      "developer-tools"
+    ],
+    "coinapi": [
+      "finance"
+    ],
+    "coingecko": [
+      "finance"
+    ],
+    "context7-mcp": [
+      "developer-tools"
+    ],
+    "defillama": [
+      "finance",
+      "blockchain"
+    ],
+    "defillama-prices": [
+      "finance"
+    ],
+    "defillama-yields": [
+      "finance",
+      "blockchain"
+    ],
+    "dexscreener": [
+      "finance",
+      "blockchain"
+    ],
+    "goldrush-mcp": [
+      "blockchain"
+    ],
+    "helius": [
+      "blockchain"
+    ],
+    "kraken-public": [
+      "finance"
+    ],
+    "kucoin-public": [
+      "finance"
+    ],
+    "matrix": [
+      "communication"
+    ],
+    "mempool-space": [
+      "blockchain"
+    ],
+    "moralis": [
+      "blockchain"
+    ],
+    "nodit": [
+      "blockchain"
+    ],
+    "notion": [
+      "productivity"
+    ],
+    "playwright-mcp": [
+      "developer-tools"
+    ],
+    "slack": [
+      "communication",
+      "productivity"
+    ],
+    "upbit-public": [
+      "finance"
+    ],
+    "crypto-com-mcp": [
+      "finance"
+    ],
+    "deepwiki-mcp": [
+      "developer-tools"
+    ],
+    "etherscan-mcp": [
+      "blockchain"
+    ],
+    "ethereum-jsonrpc": [
+      "blockchain"
+    ],
+    "fxtwitter": [
+      "communication"
+    ],
+    "hive-mcp": [
+      "blockchain"
+    ],
+    "lifi-mcp": [
+      "blockchain"
+    ],
+    "near-jsonrpc": [
+      "blockchain"
+    ],
+    "okx-mcp": [
+      "blockchain"
+    ],
+    "todoist-mcp": [
+      "productivity"
+    ],
+    "grafana-mcp": [
+      "developer-tools"
+    ],
+    "microsandbox-mcp": [
+      "developer-tools"
+    ],
+    "weibo": [
+      "communication"
+    ],
+    "readwise-mcp": [
+      "productivity"
+    ]
+  }
+}

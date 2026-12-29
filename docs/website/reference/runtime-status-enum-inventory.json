@@ -10,7 +10,7 @@
         "asleep",
         "stopped"
       ],
-      "source": "src/types.rs"
+      "source": "crates/holon-domain/src/agent.rs"
     },
     {
       "name": "WorkItemState",
@@ -19,7 +19,7 @@
         "completing",
         "completed"
       ],
-      "source": "src/domain/work_item.rs"
+      "source": "crates/holon-domain/src/work_item.rs"
     },
     {
       "name": "WorkItemPlanStatus",
@@ -28,7 +28,7 @@
         "ready",
         "needs_input"
       ],
-      "source": "src/domain/work_item.rs"
+      "source": "crates/holon-domain/src/work_item.rs"
     },
     {
       "name": "WorkItemReadiness",
@@ -40,7 +40,7 @@
         "completing",
         "completed"
       ],
-      "source": "src/domain/work_item.rs"
+      "source": "crates/holon-domain/src/work_item.rs"
     },
     {
       "name": "TaskStatus",
@@ -53,7 +53,7 @@
         "cancelled",
         "interrupted"
       ],
-      "source": "src/types.rs"
+      "source": "crates/holon-domain/src/task.rs"
     },
     {
       "name": "WaitConditionStatus",
@@ -64,16 +64,17 @@
         "cancelled",
         "expired"
       ],
-      "source": "src/types.rs"
+      "source": "crates/holon-domain/src/wake.rs"
     },
     {
       "name": "TimerStatus",
       "serialized_values": [
         "active",
+        "paused",
         "completed",
         "cancelled"
       ],
-      "source": "src/types.rs"
+      "source": "crates/holon-domain/src/wake.rs"
     },
     {
       "name": "QueueEntryStatus",
@@ -85,9 +86,10 @@
         "aborted",
         "dropped",
         "quarantined",
-        "interrupted"
+        "interrupted",
+        "withdrawn"
       ],
-      "source": "src/types.rs"
+      "source": "crates/holon-domain/src/message.rs"
     },
     {
       "name": "ToolResultStatus",
@@ -96,7 +98,7 @@
         "success",
         "error"
       ],
-      "source": "src/tool/spec.rs"
+      "source": "crates/holon-tools/src/tool/spec.rs"
     }
   ],
   "source_of_truth": "typed Rust enums deriving schemars::JsonSchema",

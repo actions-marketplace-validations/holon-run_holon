@@ -1,0 +1,2 @@
+"NSLocalNetworkUsageDescription" = "连接你在本地网络中选择的 Holon runtime。";
+"NSCameraUsageDescription" = "扫描 Holon 配对码，或拍摄照片作为 Agent 消息附件。仅在你选择发送时上传照片。";

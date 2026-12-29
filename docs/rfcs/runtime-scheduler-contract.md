@@ -26,6 +26,14 @@ This RFC does not propose a large rewrite as the first step. It defines the
 contract Holon should converge toward and the tests that should guard the
 existing implementation while it is refactored.
 
+Local pinned-context over-budget failure uses the existing canonical
+`WorkItemOutcome::Failed` / paused readiness boundary, not a new retry timer or
+provider incident. The typed failure is committed with queue/turn settlement.
+Only a changed source revision or configured context budget may automatically
+reconsider that pause, with a typed canonical readiness recheck and independent
+wait/blocker checks. See the
+[context budget stop contract](./context-candidate-budget-planner.md#8-over-budget-failure).
+
 ## Target Admission Protocol
 
 [Agent Activation, Settlement, and Dispatch](./agent-activation-settlement-and-dispatch.md)
@@ -347,6 +355,33 @@ struct SchedulerState {
 The important point is not this exact struct. The important point is that the
 scheduler decision can be derived from one explicit projection.
 
+### Live-run authority and stale projection recovery
+
+`AgentState.status` and `AgentState.current_run_id` are durable scheduler
+projections. They do not, by themselves, prove that the current runtime still
+owns a live provider/tool execution.
+
+Within one runtime process, a run still owns execution when the projected run
+id has a matching `CurrentRunAbortHandle`. Cancellation requests termination
+but does not prove that execution has exited, so a cancelled matching handle
+remains authoritative cancellation evidence until the owning execution clears
+it. The runtime must reconcile a projection that claims a running turn but
+lacks that ownership evidence at wake-hint submission, pending-system-tick
+evaluation, and run-loop polling:
+
+- `Stopped` remains authoritative and is never repaired into a runnable state;
+- only a missing handle permits deterministic recovery to `AwakeIdle` with
+  `current_run_id` cleared;
+- a non-empty mismatched handle is an invariant violation and fails closed;
+- recovery preserves queued messages, pending wake hints, waits, work items,
+  and tasks, then re-evaluates the original scheduling signal in the same
+  runtime call;
+- the projection repair and its audit evidence commit atomically.
+
+This recovery is ownership-based, not time-based. A wall-clock stale-run
+timeout could terminate a legitimate long provider request or tool wait and is
+therefore not part of the scheduler contract.
+
 ## Scheduler Decisions
 
 The scheduler should produce one explicit decision at each boundary:
@@ -445,6 +480,11 @@ Invariants:
 - task completion should be persisted before the corresponding model-reentry
   task result is queued.
 
+The Task rules in `holon-domain` evaluate status progression, rejoin generation,
+and exact result wait evidence from supplied records. The runtime reads the
+authoritative records and commits task status, result admission, and wait
+changes through its existing transaction.
+
 Recommended implementation boundary:
 
 - all task lifecycle writes should go through one `TaskTransition` reducer;
@@ -452,6 +492,12 @@ Recommended implementation boundary:
   hand-roll `append_task + active_task_ids + status` updates.
 
 ## WorkItem Contract
+
+The WorkItem projection in `holon-domain` derives readiness, candidate class,
+and queue order from a WorkItem, its active WaitConditions and Trigger
+deliveries, and the current and yielded facts supplied by the caller. The
+runtime owns those snapshots, resource admission for materialized queue
+views, and all scheduling transitions and effects.
 
 WorkItem scheduling should use readiness:
 
@@ -481,6 +527,31 @@ Turn-end work-item commits should only run for a real turn boundary. Reducing a
 non-model-reentry message should not accidentally rewrite a work item's blocker
 state.
 
+## Message Processing Failures
+
+The processing error records the intended queue disposition, not a commit
+receipt. The queue transition and its settlement audit establish the actual
+status and reason. If evidence or terminal persistence fails, reconcile the
+durable claim, turn, queue and receipts on restart; neither a log nor the
+storage error's `retryable` flag proves consumption or authorizes replay.
+
+- Ordinary operator and agent inputs default to `Aborted` unless an existing
+  specialized disposition applies. Use the retained message ID to check the
+  source, original receipt, tool executions and external effects. Do not resend
+  on missing evidence.
+- A matching active task-result claim establishes identity, not permission
+  to replay a failed turn. An ordinary BUSY still defaults to `Aborted`.
+  When startup closes that failed source, `InterruptedReplaySourceFinal`
+  closes the obligation without asserting `ModelDelivered`.
+- Stale-claim bootstrap repair and recovery of independently pending results
+  remain separate protocols. The latter requires an eligible owner, generation,
+  source and wait binding where applicable, an unconsumed result and remaining
+  budget. Queueing a `task_result_recovery` wake does not charge it; admission
+  charges once per new recovery root. `Interrupted` alone grants no permission.
+- A returned tool with unresolved result persistence stays on its dedicated
+  reconciliation path. Check its execution ID and external effects; never run
+  the tool again to repair the record.
+
 ## Work Queue Tick Contract
 
 Work queue ticks are runtime-generated messages used to make runnable work
@@ -496,9 +567,25 @@ work_queue:queued_available:<work_item_id>:<work_item_generation>
 wake_hint:<waiting_intent_id_or_source>:<trigger_generation>
 ```
 
+Queued notifications also need a no-progress guard because execution generations
+advance even when the WorkItem itself does not change. A WorkItem revision and
+the latest external input or terminal task result define a retry episode; task
+start/status messages, provider rounds, tool activity, and scheduler generation
+changes do not reset it. Retries back off for one, five, then thirty minutes
+(capped at thirty minutes), and the idle loop wakes at the next retry deadline.
+Queued items in backoff or stalled episodes are excluded before candidate
+selection so they cannot block later runnable work. After five no-progress
+attempts, the scheduler records an Info-visible stalled event and waits for a new
+external signal or WorkItem revision before reactivating the item. Explicit
+WaitFor state continues to take precedence over queued notifications.
+
+Attempt detection scans the most recent 512 messages. This is a bounded
+approximation: at high message volume, older ticks can age out of the window.
+
 The current heuristic of scanning recent messages, briefs, tool executions, and
-events is useful as a guardrail, but the scheduler contract should move toward
-explicit idempotency keys.
+events remains useful for other scheduler paths; it must not treat arbitrary tool
+activity as WorkItem progress. The scheduler contract should continue moving
+toward explicit idempotency keys.
 
 Invariants:
 
@@ -961,6 +1048,26 @@ The controlled diagnostic surface reports the original queue and canonical
 facts, the evidence used for classification, and any proposed typed commands.
 It does not provide a handwritten SQL repair path and does not overwrite or
 delete the source facts used to explain recovery.
+
+The same bootstrap boundary also owns turn recovery. A started `TurnRecord`
+cannot continue executing in a replacement daemon process. Before any runtime
+activation or externally reachable server starts, bootstrap recovery must
+atomically:
+
+- reconcile orphaned `Dequeued` claims under the existing compare-and-set
+  rules;
+- terminalize every persisted turn that still lacks a terminal record as
+  `interrupted`, with the matching typed no-brief reason;
+- distinguish replay-superseded sources, orphaned-claim sources, and other
+  daemon-restart orphans through stable audit reason classes;
+- preserve already terminal turns and replacement-turn provenance unchanged.
+
+Queue recovery and turn terminalization commit or roll back together. The
+operation is idempotent: only non-terminal turns are eligible, and successful
+recovery does not create another message replay beyond the existing
+message-level recovery contract. Conversation history, prompt construction,
+and active-turn admission must therefore observe no old-process turn as
+active once startup recovery completes.
 
 ### Task-To-WorkItem Association Becomes First-Class
 

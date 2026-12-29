@@ -5,14 +5,17 @@ on:
     branches: [main]
     paths:
       - "models.dev/**"
-      - "src/model_catalog.rs"
-      - "src/model_catalog/snapshot.rs"
-      - "src/model_catalog/models_dev/**"
-      - "src/provider/registry/providers.rs"
-      - "tests/models_dev_adapter.rs"
-      - "tests/fixtures/models_dev/**"
+      - "crates/holon-runtime/src/model_catalog.rs"
+      - "crates/holon-model-catalog/**"
+      - "crates/holon-domain/**"
+      - "crates/holon-system/src/resource_material.rs"
+      - "crates/holon-config/src/models.rs"
+      - "crates/holon-runtime/src/context/**"
+      - "crates/holon-runtime/src/provider/registry/providers.rs"
+      - "tests/cli_exit_codes.rs"
       - ".github/workflows/models-dev-validate.yml"
       - "Cargo.toml"
+      - "build.rs"
 
 permissions:
   contents: read
@@ -20,9 +23,20 @@ permissions:
 jobs:
   validate:
     name: Validate models.dev mapping and artifact
+
+    # Compile under the 16 GB runner budget; see docs/implementation-decisions/ci-rust-memory-budget.md.
     runs-on: ubuntu-latest
     env:
+      # Preserve the root integration and binary build profile.
+      HOLON_LIB_TEST_SHARD: c
       RUSTFLAGS: -D warnings
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
+      CARGO_PROFILE_DEV_CODEGEN_UNITS: "1"
+      CARGO_PROFILE_TEST_DEBUG: "line-tables-only"
+      CARGO_PROFILE_TEST_CODEGEN_UNITS: "1"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
+      CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@v4
 
@@ -40,10 +54,15 @@ jobs:
       - name: Validate checked-in artifact (if present)
         run: |
           if [ -f models.dev/snapshot.json ] && [ -f models.dev/artifact.json ]; then
-            cargo run --locked -- models-dev validate --input-dir models.dev
+            cargo run --locked -- models-dev validate --input-dir models.dev --supplement-path crates/holon-model-catalog/data/supplemental_catalog.json
           else
             echo "No checked-in snapshot/artifact; skipping validate."
           fi
 
       - name: Run models.dev tests
-        run: cargo test --locked models_dev
+        run: |
+          cargo test --locked --manifest-path crates/holon-model-catalog/Cargo.toml
+          cargo test --locked --test cli_exit_codes models_dev_refresh
+
+      - name: Check reviewed route metadata and runtime budget policies (offline)
+        run: cargo run --locked -- models-dev coverage --check

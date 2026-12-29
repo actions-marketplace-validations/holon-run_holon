@@ -9,10 +9,10 @@ status: draft
 > **Supersession note:** The draft
 > [Unified Agent Identity, Relations, And Message Delivery](./agent-identity-relations-and-message-delivery.md)
 > RFC preserves bounded delegation while replacing the combined `SpawnAgent`
-> product surface with `CreateAgent` and result-bearing `InvokeAgent`; reliable
-> message delivery remains an internal runtime contract in the first release.
-> `InvokeAgent(target = new_subagent)` is the canonical bounded delegation
-> entrypoint.
+> product surface with `CreateAgent`, `SendAgentMessage`, and `InvokeAgent`.
+> `InvokeAgent(target = existing_agent)` returns a message-arrival wait handle;
+> `InvokeAgent(target = new_subagent)` remains the canonical result-bearing
+> bounded delegation entrypoint.
 
 ## Summary
 
@@ -170,8 +170,9 @@ metadata:
 
 The `TaskHandle` returned by
 `InvokeAgent(target=new_subagent, initial_message=...)` identifies only the
-`ActorInvocation`. `TaskStatus` and `TaskOutput` report that invocation's
-lifecycle and result. They may include references to the delegated child and
+`ActorInvocation`. `TaskStatus` reports that invocation's lifecycle; terminal
+results arrive through `WaitFor(wake=task_result, resource=<task_id>,
+delivery=...)` and re-entry. These may include references to the delegated child and
 its supervision relation, but the task is not itself `child_supervision`:
 
 - `child_agent_id` is the delegated private context

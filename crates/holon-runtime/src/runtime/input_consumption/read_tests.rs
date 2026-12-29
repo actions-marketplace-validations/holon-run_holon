@@ -1,0 +1,1669 @@
+use super::*;
+use crate::context::inputs::ContextHistoryMessage;
+use crate::runtime::tests::support::LifecycleHarness;
+
+impl RuntimeHandle {
+    // Some fence fixtures deliberately mutate rows within the observed snapshot.
+    fn with_idle_fixture_write<T>(
+        &self,
+        fixture: impl FnOnce(&IdleRead<'_, '_>) -> Result<T>,
+    ) -> Result<T> {
+        self.inner
+            .runtime_db
+            .transaction_once(|tx| fixture(&IdleRead::new(self, tx, None)?))
+    }
+}
+
+fn message() -> MessageEnvelope {
+    MessageEnvelope::new(
+        "default",
+        MessageKind::OperatorPrompt,
+        MessageOrigin::Operator {
+            actor_id: None,
+            actor_display_name: None,
+        },
+        AuthorityClass::OperatorInstruction,
+        Priority::Normal,
+        MessageBody::Text {
+            text: "qualified idle Queue".into(),
+        },
+    )
+}
+
+#[tokio::test]
+async fn idle_read_does_not_wait_for_shared_writer() -> Result<()> {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let harness = LifecycleHarness::new();
+    let runtime = harness.runtime();
+    runtime.await_initial_resources().await;
+    let _refresh = runtime.hold_resource_refresh_for_test().await?;
+    let message = message();
+    runtime.enqueue(message.clone()).await?;
+    let state = runtime
+        .begin_mutation()
+        .await?
+        .capture_published_root()?
+        .state
+        .clone();
+
+    std::thread::scope(|scope| -> Result<()> {
+        let (held_tx, held_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let writer = scope.spawn(move || {
+            runtime.inner.runtime_db.transaction(|_| {
+                held_tx.send(())?;
+                release_rx.recv()?;
+                Ok(())
+            })
+        });
+        held_rx.recv_timeout(Duration::from_secs(5))?;
+        scope.spawn(move || {
+            let result = runtime.with_idle_read(Some(&state), |read| {
+                let entry = read
+                    .queue(&message.id)?
+                    .context("qualified Queue missing")?;
+                anyhow::ensure!(entry.status == QueueEntryStatus::Queued);
+                Ok(())
+            });
+            let _ = done_tx.send(result);
+        });
+        // The receive deadline only bounds failure. The writer releases after
+        // the observation completes (or times out), not after a fixed sleep.
+        let before_writer_release = done_rx.recv_timeout(Duration::from_secs(5));
+        release_tx.send(())?;
+        writer.join().expect("writer thread panicked")?;
+        before_writer_release.context("idle observation stalled behind the shared writer")?
+    })
+}
+
+#[tokio::test]
+async fn idle_selection_snapshot_shares_original_bodies_and_only_admits_slots() -> Result<()> {
+    let harness = LifecycleHarness::new();
+    let runtime = harness.runtime();
+    runtime.await_initial_resources().await;
+    let _refresh = runtime.hold_resource_refresh_for_test().await?;
+    for _ in 0..8 {
+        runtime.enqueue(message()).await?;
+    }
+    let mutation = runtime.begin_mutation().await?;
+    let root = mutation.capture_published_root()?;
+    let (state, messages, _) = mutation.idle_selection_snapshot()?;
+    assert!(Arc::ptr_eq(&state, &root.state));
+    assert_eq!(messages.len(), 8);
+    for (selected, original) in messages.iter().zip(mutation.queue.shared_messages()) {
+        assert!(Arc::ptr_eq(selected, original));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn idle_read_reuses_cached_families_and_fences_scope_drift() -> Result<()> {
+    let harness = LifecycleHarness::new();
+    let runtime = harness.runtime();
+    runtime.await_initial_resources().await;
+    let _refresh = runtime.hold_resource_refresh_for_test().await?;
+    let message = message();
+    runtime.enqueue(message.clone()).await?;
+    let (_, pending) = pending_fixture(&harness).await?;
+    runtime
+        .with_idle_fixture_write(|read| {
+            // case=queue_family
+            let selected = read
+                .queue(&message.id)?
+                .context("case=queue_family: qualified Queue missing")?;
+            assert_eq!(
+                selected.status,
+                QueueEntryStatus::Queued,
+                "case=queue_family"
+            );
+
+            // case=inputs_and_tasks_reuse
+            let mut request = read.input_request();
+            request.insert_admitted_root(Family::Message, &message.id)?;
+            for entry in &pending {
+                request.insert_admitted_root(Family::Message, &entry.record.message_id)?;
+            }
+            let inputs = read.inputs(&request)?;
+            assert!(
+                inputs
+                    .lookup(&Key::new(Family::Message, &message.id))?
+                    .is_some(),
+                "case=inputs_and_tasks_reuse"
+            );
+            let key = TaskKey::new(
+                TaskFamily::ResultSettlement,
+                &pending[0].record.result_identity,
+            );
+            let tasks = read.tasks(key.clone())?;
+            for _ in 0..INPUT_BATCH_SCAN {
+                assert!(
+                    Arc::ptr_eq(&inputs, &read.inputs(&request)?),
+                    "case=inputs_and_tasks_reuse"
+                );
+                let row = read
+                    .fact(Family::Message, &pending[0].record.message_id)?
+                    .context("case=inputs_and_tasks_reuse: qualified Message missing")?;
+                assert!(
+                    Arc::ptr_eq(
+                        &row,
+                        inputs
+                            .lookup(&Key::new(Family::Message, &pending[0].record.message_id))?
+                            .context("case=inputs_and_tasks_reuse: selected Message missing")?,
+                    ),
+                    "case=inputs_and_tasks_reuse"
+                );
+                assert!(
+                    Arc::ptr_eq(&tasks, &read.tasks(key.clone())?),
+                    "case=inputs_and_tasks_reuse"
+                );
+            }
+
+            // case=scope_drift_fences_all_cached_families
+            read.tx.execute(
+                "UPDATE agent_states SET control_revision=control_revision+1 WHERE agent_id=?1",
+                [&read.scope.agent_id],
+            )?;
+            let expected = "context scope changed after its validated read";
+            assert_eq!(
+                read.queue(&message.id)
+                    .expect_err("case=scope_drift_queue: changed scope must reject")
+                    .to_string(),
+                expected
+            );
+            assert_eq!(
+                read.inputs(&request)
+                    .expect_err("case=scope_drift_inputs: changed scope must reject")
+                    .to_string(),
+                expected
+            );
+            assert_eq!(
+                read.fact(Family::Message, &pending[0].record.message_id)
+                    .expect_err("case=scope_drift_fact: changed scope must reject")
+                    .to_string(),
+                expected
+            );
+            let error = read
+                .tasks(key)
+                .expect_err("case=scope_drift_tasks: changed scope must reject");
+            assert_eq!(error.to_string(), expected);
+            Err::<(), _>(error)
+        })
+        .expect_err("changed scope must invalidate every cached family");
+    Ok(())
+}
+
+#[tokio::test]
+async fn idle_shared_message_keeps_original_body_and_capture_until_last_holder() -> Result<()> {
+    let harness = LifecycleHarness::new();
+    let runtime = harness.runtime();
+    runtime.await_initial_resources().await;
+    let _refresh = runtime.hold_resource_refresh_for_test().await?;
+    let mut source = message();
+    source.body = MessageBody::Json {
+        value: serde_json::json!({"items": vec![false; 2048]}),
+    };
+    runtime.enqueue(source.clone()).await?;
+    let selected = runtime.with_idle_fixture_write(|read| {
+        let original = read
+            .with_message(&source.id, |message| Ok(message as *const MessageEnvelope))?
+            .context("qualified Message missing")?;
+        let selected = read
+            .shared_message(&source.id)?
+            .context("Message missing")?;
+        assert_eq!(&*selected as *const MessageEnvelope, original);
+        for _ in 0..8 {
+            let again = read
+                .shared_message(&source.id)?
+                .context("Message missing")?;
+            assert!(Arc::ptr_eq(&selected.fact, &again.fact));
+            assert!(Arc::ptr_eq(&selected._capture, &again._capture));
+        }
+        read.tx.execute(
+            "UPDATE agent_states SET control_revision=control_revision+1 WHERE agent_id=?1",
+            [&read.scope.agent_id],
+        )?;
+        assert_eq!(
+            read.shared_message(&source.id).unwrap_err().to_string(),
+            "context scope changed after its validated read"
+        );
+        Ok(selected)
+    })?;
+    let weak = Arc::downgrade(&selected._capture);
+    let last = selected.clone();
+    drop(selected);
+    assert_eq!(last.body, source.body);
+    assert!(weak.upgrade().is_some());
+    drop(last);
+    assert!(weak.upgrade().is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn idle_shared_turn_retains_original_capture_and_owning_and_scope_fences() -> Result<()> {
+    let harness = LifecycleHarness::new();
+    let runtime = harness.runtime();
+    runtime.await_initial_resources().await;
+    let _refresh = runtime.hold_resource_refresh_for_test().await?;
+    let scope = crate::runtime::resident_input_evidence::InputEvidenceScope {
+        agent_id: "default".into(),
+        identity_incarnation: runtime.inner.identity_incarnation,
+    };
+    let turn = TurnRecord::new("default", "idle-shared-turn", 1);
+    let prepared = crate::runtime_db::prepared_input_evidence::PreparedInputEvidence::turn(
+        scope,
+        "idle-shared-turn-writer".into(),
+        runtime.now(),
+        turn.clone(),
+    )?;
+    runtime
+        .runtime_db()
+        .evidence()
+        .commit_prepared_input_evidence(&prepared)?;
+    let selected = runtime.with_idle_fixture_write(|read| {
+        let selected = read.shared_turn(&turn.turn_id)?.context("Turn missing")?;
+        let Fact::Turn(original) = &selected.fact.record else {
+            bail!("Turn has another family");
+        };
+        assert_eq!(
+            &*selected as *const TurnRecord,
+            original as *const TurnRecord
+        );
+        for _ in 0..8 {
+            let again = read.shared_turn(&turn.turn_id)?.context("Turn missing")?;
+            assert!(Arc::ptr_eq(&selected.fact, &again.fact));
+            assert!(Arc::ptr_eq(&selected._capture, &again._capture));
+        }
+        read.tx.execute(
+            "UPDATE agent_states SET control_revision=control_revision+1 WHERE agent_id=?1",
+            [&read.scope.agent_id],
+        )?;
+        assert_eq!(
+            read.shared_turn(&turn.turn_id).unwrap_err().to_string(),
+            "context scope changed after its validated read"
+        );
+        Ok(selected)
+    })?;
+    let weak = Arc::downgrade(&selected._capture);
+    let last = selected.clone();
+    drop(selected);
+    assert_eq!(*last, turn);
+    assert!(weak.upgrade().is_some());
+    drop(last);
+    assert!(weak.upgrade().is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn idle_pending_preview_matches_prompt_reply_dedup_without_truncation() -> Result<()> {
+    let harness = LifecycleHarness::new();
+    let (_, mut pending) = pending_fixture(&harness).await?;
+    let limit = crate::runtime_db::task_result_settlement::TASK_RESULT_SETTLEMENT_ADMISSION_LIMIT;
+    let reply = message();
+    let shared_reply = ContextHistoryMessage::owned(reply.clone())?;
+    for entry in &mut pending {
+        let mut message = (**entry.message.as_ref().unwrap()).clone();
+        message.task_id = Some(entry.record.task_id.clone());
+        message.metadata = Some(serde_json::json!({
+            "task_id": entry.record.task_id,
+            "task_kind": crate::types::AGENT_MESSAGE_WAIT_TASK_KIND,
+            "task_status": "completed",
+            "task_detail": {
+                "reply_content_source": "original_message", "message_id": reply.id,
+            },
+        }));
+        entry.message = Some(ContextHistoryMessage::owned(message)?);
+        entry.reply = Some(shared_reply.clone());
+    }
+    for anchor in [message(), reply] {
+        for count in [0, 1, 2, limit + 1] {
+            let entries = pending
+                .iter()
+                .cycle()
+                .take(count)
+                .cloned()
+                .enumerate()
+                .map(|(index, mut entry)| {
+                    entry.record.result_identity = format!("preview-result-{index}");
+                    entry
+                })
+                .collect::<Vec<_>>();
+            let previews = entries
+                .iter()
+                .map(|entry| {
+                    crate::context::pending_task_result_preview(
+                        &entry.record,
+                        entry.message.as_deref(),
+                        entry.reply.as_deref(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let rendered =
+                crate::context::render_pending_task_results_from_snapshot(&entries, &anchor)
+                    .unwrap_or_default();
+            assert_eq!(
+                crate::context::pending_task_results_preview_bytes(previews.iter(), &anchor),
+                rendered.len()
+            );
+            assert_eq!(
+                crate::context::pending_task_results_preview_measure(previews.iter(), &anchor),
+                (rendered.len(), rendered.chars().count())
+            );
+            assert_eq!(rendered.matches("- result_identity:").count(), count);
+            let expected_replies =
+                usize::from(count > 0 && anchor.id != entries[0].reply.as_ref().unwrap().id);
+            assert_eq!(
+                rendered.matches("received_agent_message:").count(),
+                expected_replies
+            );
+            assert!(!rendered.contains("omitted_results"));
+            let mut duplicates = previews.iter().collect::<Vec<_>>();
+            duplicates.extend(previews.iter());
+            assert_eq!(
+                crate::context::render_pending_task_result_previews(
+                    duplicates.into_iter(),
+                    &anchor
+                )
+                .unwrap_or_default(),
+                rendered
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn pending_fixture(
+    harness: &LifecycleHarness,
+) -> Result<(String, Vec<crate::context::PendingTaskResult>)> {
+    pending_fixture_count(harness, 2).await
+}
+
+async fn pending_fixture_count(
+    harness: &LifecycleHarness,
+    count: usize,
+) -> Result<(String, Vec<crate::context::PendingTaskResult>)> {
+    use crate::types::{
+        AdmissionContext, MessageDeliverySurface, TaskKind, TaskRecord, TaskStatus,
+        WorkItemPlanStatus,
+    };
+    let runtime = harness.runtime();
+    let owner = runtime
+        .create_work_item(
+            "idle read coverage".into(),
+            Some(WorkItemPlanStatus::Ready),
+            None,
+            Vec::new(),
+        )
+        .await?;
+    let mut pending = Vec::new();
+    for index in 0..count {
+        let task_id = format!("idle-read-result-{index}");
+        let mut message = MessageEnvelope::new(
+            "default",
+            MessageKind::TaskResult,
+            MessageOrigin::Task {
+                task_id: task_id.clone(),
+            },
+            AuthorityClass::RuntimeInstruction,
+            Priority::Normal,
+            MessageBody::Text {
+                text: format!("结果 {index}\n{}", "é".repeat(128)),
+            },
+        )
+        .with_admission(
+            MessageDeliverySurface::TaskRejoin,
+            AdmissionContext::RuntimeOwned,
+        );
+        message.created_at = harness.now();
+        message.work_item_id = Some(owner.id.clone());
+        message.metadata = Some(serde_json::json!({
+            "task_id": task_id, "task_kind": "command_task", "task_status": "completed",
+            "task_result_id": message.id, "work_item_id": owner.id,
+        }));
+        let task = TaskRecord {
+            id: task_id.clone(),
+            agent_id: "default".into(),
+            kind: TaskKind::CommandTask,
+            status: TaskStatus::Completed,
+            created_at: harness.now(),
+            updated_at: harness.now(),
+            parent_message_id: Some(message.id.clone()),
+            work_item_id: Some(owner.id.clone()),
+            summary: None,
+            recovery: None,
+            detail: Some(serde_json::json!({
+                "rejoin_obligation_id": task_id, "rejoin_generation": 1,
+                "parent_turn_id": "idle-read-parent", "terminal_reentry": true,
+            })),
+        };
+        message.task_id = Some(task_id.clone());
+        message
+            .metadata
+            .as_mut()
+            .context("fixture metadata missing")?["task_detail"] =
+            serde_json::to_value(&task.detail)?;
+        runtime
+            .commit_terminal_task_result(&task, "task_completed", &message)
+            .await?;
+        let record = runtime
+            .runtime_db()
+            .task_result_settlements()
+            .latest_for_message(&message.id)?
+            .context("fixture Result missing")?;
+        let message = runtime
+            .storage()
+            .read_message_by_id(&message.id)?
+            .context("fixture Message missing")?;
+        pending.push(crate::context::PendingTaskResult {
+            record,
+            message: Some(ContextHistoryMessage::owned(message)?),
+            reply: None,
+        });
+    }
+    Ok((owner.id, pending))
+}
+
+#[tokio::test]
+async fn idle_result_candidates_only_prepare_requested_originals() -> Result<()> {
+    let harness = LifecycleHarness::new();
+    let runtime = harness.runtime();
+    runtime.await_initial_resources().await;
+    let _refresh = runtime.hold_resource_refresh_for_test().await?;
+    let (_, pending) = pending_fixture(&harness).await?;
+    runtime
+        .with_idle_fixture_write(|read| {
+            assert!(read.task_reads.borrow().is_empty());
+            let selected = read.qualify_result(&pending[0].record)?;
+            assert_eq!(&*selected, &pending[0].record);
+            let unselected = TaskKey::new(
+                TaskFamily::ResultSettlement,
+                &pending[1].record.result_identity,
+            );
+            assert!(!read.task_reads.borrow().contains_key(&unselected));
+            assert!(selected._capture.lookup(&unselected).is_err());
+            assert!(selected
+                ._capture
+                .lookup(&TaskKey::new(TaskFamily::Task, &pending[1].record.task_id))
+                .is_err());
+            assert!(!selected._capture.coverage.active_complete);
+            assert!(!selected._capture.coverage.unsettled_complete);
+            let mut forged = pending[1].record.clone();
+            forged.task_id.push('!');
+            let error = read.qualify_result(&forged).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "idle selected Result changed within read cut"
+            );
+            assert_eq!(
+                &*read.qualify_result(&pending[1].record)?,
+                &pending[1].record
+            );
+            read.tx.execute(
+                "UPDATE agent_states SET control_revision=control_revision+1 WHERE agent_id=?1",
+                [&read.scope.agent_id],
+            )?;
+            let error = read
+                .same_turn_candidate_ids("idle-read-parent", harness.now())
+                .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "context scope changed after its validated read"
+            );
+            Err::<(), _>(error)
+        })
+        .expect_err("changed scope must invalidate candidate discovery");
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_result_discovery_only_materializes_consumed_originals() -> Result<()> {
+    let harness = LifecycleHarness::new();
+    let runtime = harness.runtime();
+    runtime.await_initial_resources().await;
+    let _refresh = runtime.hold_resource_refresh_for_test().await?;
+    let (_, pending) = pending_fixture_count(&harness, 34).await?;
+    let cutoff = harness.now();
+    let expected = runtime
+        .runtime_db()
+        .task_result_settlements()
+        .same_turn_candidates("default", "idle-read-parent", cutoff, 32)?;
+    assert_eq!(expected.len(), 32);
+    runtime.with_idle_read(None, |read| {
+        let ids = read.same_turn_candidate_ids("idle-read-parent", cutoff)?;
+        assert_eq!(
+            ids,
+            expected
+                .iter()
+                .map(|record| record.result_identity.clone())
+                .collect::<Vec<_>>()
+        );
+        assert!(read.task_reads.borrow().is_empty());
+        for (id, original) in ids.iter().zip(&expected).take(8) {
+            let selected = read
+                .same_turn_candidate(id, "idle-read-parent", cutoff)?
+                .context("live candidate missing")?;
+            assert_eq!(&*selected, original);
+            assert!(!selected._capture.coverage.active_complete);
+            assert!(!selected._capture.coverage.unsettled_complete);
+            for unselected in &expected[8..] {
+                assert!(selected
+                    ._capture
+                    .lookup(&TaskKey::new(
+                        TaskFamily::ResultSettlement,
+                        &unselected.result_identity
+                    ))
+                    .is_err());
+                assert!(selected
+                    ._capture
+                    .lookup(&TaskKey::new(TaskFamily::Task, &unselected.task_id))
+                    .is_err());
+            }
+        }
+        for unselected in pending
+            .iter()
+            .filter(|entry| !ids[..8].contains(&entry.record.result_identity))
+        {
+            assert!(!read.task_reads.borrow().contains_key(&TaskKey::new(
+                TaskFamily::ResultSettlement,
+                &unselected.record.result_identity
+            )));
+        }
+        assert!(read
+            .same_turn_candidate("forged-result", "idle-read-parent", cutoff)?
+            .is_none());
+        assert!(read
+            .same_turn_candidate(&ids[0], "another-parent", cutoff)?
+            .is_none());
+        assert!(read
+            .same_turn_candidate(
+                &ids[0],
+                "idle-read-parent",
+                expected[0].created_at - chrono::Duration::nanoseconds(1)
+            )?
+            .is_none());
+        Ok(())
+    })?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn idle_recovery_predicates_share_work_and_one_task_capture() -> Result<()> {
+    let harness = LifecycleHarness::new();
+    let runtime = harness.runtime();
+    runtime.await_initial_resources().await;
+    let _refresh = runtime.hold_resource_refresh_for_test().await?;
+    let (owner, pending) = pending_fixture_count(&harness, 9).await?;
+    let selected = &pending[..8];
+
+    // case=bounded_prepare_excludes_unselected
+    runtime.with_idle_read(None, |read| {
+        let changes: i64 = read
+            .tx
+            .query_row("SELECT total_changes()", [], |row| row.get(0))?;
+        read.prepare_result_sources(
+            selected
+                .iter()
+                .map(|entry| entry.record.result_identity.as_str()),
+        )?;
+        let first = read
+            .record(&selected[0].record.result_identity)?
+            .context("case=bounded_prepare: first selected Result missing")?;
+        for entry in selected {
+            let record = read
+                .record(&entry.record.result_identity)?
+                .context("case=bounded_prepare: selected Result missing")?;
+            assert!(
+                Arc::ptr_eq(&first._capture, &record._capture),
+                "case=bounded_prepare"
+            );
+        }
+        assert!(
+            !read.task_reads.borrow().contains_key(&TaskKey::new(
+                TaskFamily::ResultSettlement,
+                &pending[8].record.result_identity,
+            )),
+            "case=bounded_prepare: unselected result must not be preloaded"
+        );
+        assert_eq!(
+            read.tx
+                .query_row("SELECT total_changes()", [], |row| row.get::<_, i64>(0))?,
+            changes,
+            "case=bounded_prepare"
+        );
+        Ok(())
+    })?;
+
+    runtime
+        .with_idle_fixture_write(|read| {
+            let changes: i64 = read
+                .tx
+                .query_row("SELECT total_changes()", [], |row| row.get(0))?;
+
+            // case=unsettled_and_shared_capture
+            let records = read.unsettled(Some(&owner))?;
+            assert_eq!(records.len(), pending.len(), "case=unsettled_and_shared");
+            read.prepare_result_sources(
+                records.iter().map(|record| record.result_identity.as_str()),
+            )?;
+            let keys: Vec<_> = pending
+                .iter()
+                .map(|entry| {
+                    TaskKey::new(TaskFamily::ResultSettlement, &entry.record.result_identity)
+                })
+                .collect();
+            let tasks = read.tasks(keys[0].clone())?;
+            let work = read
+                .with_work(&owner, |value| {
+                    assert_eq!(value.id, owner);
+                    Ok(value as *const WorkItemRecord as usize)
+                })?
+                .context("case=unsettled_and_shared: Work missing")?;
+            assert!(
+                !read.sender_has_wait("no-original-reply")?,
+                "case=unsettled_and_shared"
+            );
+            read.validate_task_observation(tasks.revision)?;
+            let snapshot = read.recovery_snapshot("normal-idle-input")?;
+            for _ in 0..INPUT_BATCH_SCAN {
+                read.prepare_result_sources(
+                    pending
+                        .iter()
+                        .map(|entry| entry.record.result_identity.as_str()),
+                )?;
+                read.validate_task_observation(tasks.revision)?;
+                assert_eq!(
+                    read.with_work(&owner, |value| Ok(value as *const WorkItemRecord as usize))?,
+                    Some(work),
+                    "case=unsettled_and_shared"
+                );
+                for (key, entry) in keys.iter().zip(&pending) {
+                    let captured = read.tasks(key.clone())?;
+                    assert!(Arc::ptr_eq(&tasks, &captured), "case=unsettled_and_shared");
+                    let row = read
+                        .record(&key.id)?
+                        .context("case=unsettled_and_shared: Result missing")?;
+                    assert_eq!(&*row, &entry.record, "case=unsettled_and_shared");
+                    assert!(
+                        Arc::ptr_eq(
+                            &row.fact,
+                            captured
+                                .lookup(key)?
+                                .context("case=unsettled_and_shared: qualified Result missing")?,
+                        ),
+                        "case=unsettled_and_shared"
+                    );
+                    assert!(
+                        Arc::ptr_eq(&tasks, &row._capture),
+                        "case=unsettled_and_shared"
+                    );
+                }
+                let filtered =
+                    read.filter_recovery_candidates(&snapshot, &records, harness.now())?;
+                assert_eq!(filtered.len(), records.len(), "case=filter_candidates");
+                for (candidate, original) in filtered.iter().zip(&records) {
+                    assert_eq!(&**candidate, &**original, "case=filter_candidates");
+                    assert!(
+                        Arc::ptr_eq(&candidate.fact, &original.fact),
+                        "case=filter_candidates"
+                    );
+                    assert!(
+                        Arc::ptr_eq(&candidate._capture, &original._capture),
+                        "case=filter_candidates"
+                    );
+                }
+            }
+            let mut forged = (*records[0]).clone();
+            forged.task_status = "forged".into();
+            assert!(
+                read.qualify_result(&forged).is_err(),
+                "case=forged_result_rejected"
+            );
+            assert_eq!(
+                read.tx
+                    .query_row("SELECT total_changes()", [], |row| row.get::<_, i64>(0))?,
+                changes,
+                "case=zero_db_writes: read predicates must not publish coverage"
+            );
+
+            // case=scope_drift_invalidates_recovery_predicates
+            read.tx.execute(
+                "UPDATE agent_states SET control_revision=control_revision+1 WHERE agent_id=?1",
+                [&read.scope.agent_id],
+            )?;
+            let error = read
+                .validate_task_observation(tasks.revision)
+                .expect_err("case=scope_drift: validate_task_observation must fail");
+            assert_eq!(
+                error.to_string(),
+                "context scope changed after its validated read"
+            );
+            assert!(
+                read.prepare_result_sources(
+                    pending
+                        .iter()
+                        .map(|entry| entry.record.result_identity.as_str()),
+                )
+                .is_err(),
+                "case=scope_drift"
+            );
+            assert!(
+                read.with_work(&owner, |_| Ok(())).is_err(),
+                "case=scope_drift"
+            );
+            Err::<(), _>(error)
+        })
+        .expect_err("changed scope must invalidate recovery predicates");
+    Ok(())
+}
+
+#[tokio::test]
+async fn idle_pending_capacity_trials_reuse_borrowed_projection() -> Result<()> {
+    let harness = LifecycleHarness::new();
+    let runtime = harness.runtime();
+    runtime.await_initial_resources().await;
+    let _refresh = runtime.hold_resource_refresh_for_test().await?;
+    let (_, pending) = pending_fixture(&harness).await?;
+    let records = pending
+        .iter()
+        .map(|entry| entry.record.clone())
+        .collect::<Vec<_>>();
+    let anchor = message();
+    let expected = crate::context::render_pending_task_results_from_snapshot(&pending, &anchor)
+        .context("pending render missing")?
+        .len();
+    runtime.with_idle_read(None, |read| {
+        assert_eq!(read.pending_bytes(&anchor, &records)?, expected);
+        for _ in 0..INPUT_BATCH_SCAN {
+            assert_eq!(read.pending_bytes(&anchor, &records)?, expected);
+        }
+        for record in &records {
+            let original = read
+                .record(&record.result_identity)?
+                .context("Result missing")?;
+            let previews = read.pending_previews.borrow();
+            let cached = &previews[&record.result_identity].original;
+            assert!(Arc::ptr_eq(&original.fact, &cached.fact));
+            assert!(Arc::ptr_eq(&original._capture, &cached._capture));
+        }
+        let mut changed = records.clone();
+        changed[0].task_status = "failed".into();
+        assert_eq!(
+            read.pending_bytes(&anchor, &changed)
+                .unwrap_err()
+                .to_string(),
+            "idle pending Result changed within read cut"
+        );
+        Ok(())
+    })
+}
+
+#[tokio::test]
+async fn idle_pending_canonical_comparison_rejects_every_field_change() -> Result<()> {
+    use crate::domain::execution_protocol::TaskRejoinSource;
+    use crate::runtime_db::task_result_settlement::{
+        TaskResultSettlementDisposition as Disposition, TaskResultSettlementState as State,
+    };
+    let harness = LifecycleHarness::new();
+    let runtime = harness.runtime();
+    runtime.await_initial_resources().await;
+    let _refresh = runtime.hold_resource_refresh_for_test().await?;
+    let (_, pending) = pending_fixture(&harness).await?;
+    let original = &pending[0].record;
+    let changes: &[(&str, fn(&mut TaskResultSettlementRecord))] = &[
+        ("result_identity", |r| r.result_identity.push('!')),
+        ("agent_id", |r| r.agent_id.push('!')),
+        ("task_id", |r| r.task_id.push('!')),
+        ("message_id", |r| r.message_id.push('!')),
+        ("work_item_id", |r| {
+            r.work_item_id.get_or_insert_default().push('!')
+        }),
+        ("rejoin_generation", |r| r.rejoin_generation += 1),
+        ("source", |r| match &mut r.source {
+            TaskRejoinSource::ParentTurn { parent_turn_id } => parent_turn_id.push('!'),
+            TaskRejoinSource::CommandCreation {
+                command_creation_id,
+            } => command_creation_id.push('!'),
+        }),
+        ("task_status", |r| r.task_status.push('!')),
+        ("state", |r| {
+            r.state = if r.state == State::PersistedPending {
+                State::CallerAdmitted
+            } else {
+                State::PersistedPending
+            }
+        }),
+        ("activation_id", |r| {
+            r.activation_id.get_or_insert_default().push('!')
+        }),
+        ("disposition", |r| {
+            r.disposition = if r.disposition.is_some() {
+                None
+            } else {
+                Some(Disposition::ModelDelivered)
+            }
+        }),
+        ("created_at", |r| {
+            r.created_at += chrono::Duration::seconds(1)
+        }),
+        ("updated_at", |r| {
+            r.updated_at += chrono::Duration::seconds(1)
+        }),
+        ("admitted_at", |r| {
+            r.admitted_at =
+                Some(r.admitted_at.unwrap_or(r.created_at) + chrono::Duration::seconds(1))
+        }),
+        ("settled_at", |r| {
+            r.settled_at = Some(r.settled_at.unwrap_or(r.created_at) + chrono::Duration::seconds(1))
+        }),
+        ("deferred_reason", |r| {
+            r.deferred_reason.get_or_insert_default().push('!')
+        }),
+        ("deferred_at", |r| {
+            r.deferred_at =
+                Some(r.deferred_at.unwrap_or(r.created_at) + chrono::Duration::seconds(1))
+        }),
+        ("next_recheck_at", |r| {
+            r.next_recheck_at =
+                Some(r.next_recheck_at.unwrap_or(r.created_at) + chrono::Duration::seconds(1))
+        }),
+        ("recovery_epoch", |r| r.recovery_epoch += 1),
+        ("recovery_attempts", |r| r.recovery_attempts += 1),
+        ("last_recovery_root_attempt_id", |r| {
+            r.last_recovery_root_attempt_id
+                .get_or_insert_default()
+                .push('!')
+        }),
+        ("last_recovery_admitted_at", |r| {
+            r.last_recovery_admitted_at = Some(
+                r.last_recovery_admitted_at.unwrap_or(r.created_at) + chrono::Duration::seconds(1),
+            )
+        }),
+        ("recovery_paused_at", |r| {
+            r.recovery_paused_at =
+                Some(r.recovery_paused_at.unwrap_or(r.created_at) + chrono::Duration::seconds(1))
+        }),
+        ("recovery_diagnostic_at", |r| {
+            r.recovery_diagnostic_at = Some(
+                r.recovery_diagnostic_at.unwrap_or(r.created_at) + chrono::Duration::seconds(1),
+            )
+        }),
+    ];
+    assert!(same_pending_result(original, original));
+    for (field, mutate) in changes {
+        let mut changed = original.clone();
+        mutate(&mut changed);
+        assert!(
+            !same_pending_result(original, &changed),
+            "accepted changed {field}"
+        );
+    }
+    let mut presentation = original.clone();
+    presentation.source_projection = Some(IdleInputBatchItem {
+        message_id: "trial-source".into(),
+        source_ref: "message:trial-source".into(),
+        rendered: "trial presentation".into(),
+    });
+    presentation.reply_projection = presentation.source_projection.clone();
+    assert!(same_pending_result(original, &presentation));
+    let anchor = message();
+    runtime.with_idle_read(None, |read| {
+        for (field, mutate) in changes {
+            let mut changed = original.clone();
+            mutate(&mut changed);
+            assert!(
+                read.pending_measure_with_projected_candidate(
+                    &anchor,
+                    &[] as &[TaskResultSettlementRecord],
+                    &changed,
+                    presentation.source_projection.as_ref().unwrap(),
+                    presentation.reply_projection.as_ref(),
+                )
+                .is_err(),
+                "projection trial accepted changed {field}"
+            );
+        }
+        Ok(())
+    })
+}
+
+#[tokio::test]
+async fn idle_projection_trials_borrow_candidates_without_retaining_trial_projections() -> Result<()>
+{
+    let harness = LifecycleHarness::new();
+    let runtime = harness.runtime();
+    runtime.await_initial_resources().await;
+    let _refresh = runtime.hold_resource_refresh_for_test().await?;
+    let (_, pending) = pending_fixture(&harness).await?;
+    let candidate = &pending[0].record;
+    let mut prior = pending[1].record.clone();
+    let reply = IdleInputBatchItem {
+        message_id: "shared-trial-reply".into(),
+        source_ref: "message:shared-trial-reply".into(),
+        rendered: "共享回复 é\n".into(),
+    };
+    prior.source_projection = Some(IdleInputBatchItem {
+        message_id: prior.message_id.clone(),
+        source_ref: format!("message:{}", prior.message_id),
+        rendered: "already selected\n".into(),
+    });
+    prior.reply_projection = Some(reply.clone());
+    let records = [prior.clone(), prior];
+    let mut source = IdleInputBatchItem {
+        message_id: candidate.message_id.clone(),
+        source_ref: format!("message:{}", candidate.message_id),
+        rendered: String::new(),
+    };
+    let anchor = message();
+    runtime.with_idle_read(None, |read| {
+        read.pending_measure(&anchor, &records)?;
+        // Warm only the canonical carrier/facts, never a candidate preview.
+        read.pending_measure_with_projected_candidate(
+            &anchor,
+            &records,
+            candidate,
+            &source,
+            Some(&reply),
+        )?;
+        for rendered in ["", "é", "你好\n", "changed presentation é\n"] {
+            source.rendered = rendered.into();
+            for trial_reply in [None, Some(&reply), Some(&source)] {
+                let mut owned = candidate.clone();
+                owned.source_projection = Some(source.clone());
+                owned.reply_projection = trial_reply.cloned();
+                let expected = records
+                    .iter()
+                    .chain(std::iter::once(&owned))
+                    .map(|record| crate::context::pending_task_result_preview(record, None, None))
+                    .collect::<Vec<_>>();
+                let text =
+                    crate::context::render_pending_task_result_previews(expected.iter(), &anchor)
+                        .context("trial render missing")?;
+                let measured = read.pending_measure_with_projected_candidate(
+                    &anchor,
+                    &records,
+                    candidate,
+                    &source,
+                    trial_reply,
+                )?;
+                assert_eq!(
+                    measured,
+                    (
+                        text.len(),
+                        crate::context::estimate_text_tokens(&format!(
+                            "## pending_task_results\n{text}\n\n"
+                        )),
+                    )
+                );
+                if rendered.is_empty() && trial_reply.is_none() {
+                    let trial = read.pending_preview_with_projections(
+                        candidate,
+                        Some(&source),
+                        trial_reply,
+                    )?;
+                    assert_eq!(
+                        crate::context::render_pending_task_result_previews(
+                            std::iter::once(&trial),
+                            &anchor,
+                        ),
+                        crate::context::render_pending_task_result_previews(
+                            std::iter::once(expected.last().context("expected candidate missing")?),
+                            &anchor,
+                        ),
+                    );
+                }
+                assert!(!read
+                    .pending_previews
+                    .borrow()
+                    .contains_key(&candidate.result_identity));
+                assert!(read
+                    .record(&candidate.result_identity)?
+                    .context("canonical candidate missing")?
+                    .source_projection
+                    .is_none());
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn idle_pending_projection_revision_binds_both_complete_presentations() -> Result<()> {
+    let source = IdleInputBatchItem {
+        message_id: "source".into(),
+        source_ref: "message:source".into(),
+        rendered: "共享 é\n{\"body\":\"[]\"}".repeat(1024),
+    };
+    let mut reply = source.clone();
+    reply.message_id = "reply".into();
+    let digest = pending_projections_digest(Some(&source), Some(&reply))?;
+    assert_eq!(
+        digest,
+        pending_projections_digest(Some(&source.clone()), Some(&reply.clone()))?
+    );
+    for field in 0..3 {
+        let mut changed = reply.clone();
+        match field {
+            0 => changed.message_id.push('x'),
+            1 => changed.source_ref.push('x'),
+            _ => changed.rendered.push('界'),
+        }
+        assert_ne!(
+            digest,
+            pending_projections_digest(Some(&source), Some(&changed))?
+        );
+    }
+    assert_ne!(
+        digest,
+        pending_projections_digest(Some(&reply), Some(&source))?
+    );
+    assert_ne!(
+        pending_projections_digest(None, Some(&source))?,
+        pending_projections_digest(Some(&source), None)?
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn idle_pending_text_reuses_previews_and_requalifies_changed_projections() -> Result<()> {
+    let harness = LifecycleHarness::new();
+    let runtime = harness.runtime();
+    runtime.await_initial_resources().await;
+    let _refresh = runtime.hold_resource_refresh_for_test().await?;
+    let (_, pending) = pending_fixture(&harness).await?;
+    let records = pending
+        .iter()
+        .map(|entry| entry.record.clone())
+        .collect::<Vec<_>>();
+    let anchor = message();
+    runtime.with_idle_read(None, |read| {
+        let expected = read.pending_text(&anchor, &records)?;
+        let expected_tokens = expected.as_ref().map_or(0, |text| {
+            crate::context::estimate_text_tokens(&format!("## pending_task_results\n{text}\n\n"))
+        });
+        let expected_measure = (expected.as_ref().map_or(0, String::len), expected_tokens);
+        assert_eq!(read.pending_measure(&anchor, &records)?, expected_measure);
+        let current = "current é\n你好";
+        let budget = projection::InputBudget {
+            tokens: crate::context::estimate_text_tokens(&format!(
+                "## current_input\n{current}\n\n"
+            )) + expected_tokens,
+            bytes: usize::MAX,
+        };
+        for tokens in [budget.tokens - 1, budget.tokens, budget.tokens + 1] {
+            let budget = projection::InputBudget { tokens, ..budget };
+            assert_eq!(
+                budget.fits_idle_tokens(current, expected_tokens),
+                budget.fits_idle(current, expected.as_deref())
+            );
+        }
+        for _ in 0..INPUT_BATCH_SCAN {
+            assert_eq!(read.pending_measure(&anchor, &records)?, expected_measure);
+            assert_eq!(read.pending_text(&anchor, &records)?, expected);
+        }
+        let mut changed = records.clone();
+        let source = pending[0]
+            .message
+            .as_deref()
+            .context("fixture source missing")?;
+        changed[0].source_projection = Some(
+            super::super::projection::project_item(source, usize::MAX, usize::MAX)?
+                .context("fixture projection missing")?,
+        );
+        let projected = read.pending_text(&anchor, &changed)?;
+        changed[0]
+            .source_projection
+            .as_mut()
+            .unwrap()
+            .rendered
+            .push_str("changed projection");
+        let revised = read.pending_text(&anchor, &changed)?;
+        assert_ne!(
+            revised, projected,
+            "a changed projection must invalidate the preview"
+        );
+        assert!(revised.unwrap().contains("changed projection"));
+        changed[0].task_status = "unqualified-status".into();
+        assert_eq!(
+            read.pending_text(&anchor, &changed)
+                .unwrap_err()
+                .to_string(),
+            "idle pending Result changed within read cut"
+        );
+        Ok(())
+    })
+}
+
+#[tokio::test]
+async fn queue_head_starvation_uses_qualified_queue_age_and_rate_limit() -> Result<()> {
+    let harness = LifecycleHarness::new();
+    let runtime = harness.runtime();
+    runtime.await_initial_resources().await;
+    let _refresh = runtime.hold_resource_refresh_for_test().await?;
+    let message = message();
+    runtime.enqueue(message.clone()).await?;
+    let entry = runtime
+        .with_idle_read(None, |read| read.queue(&message.id))?
+        .context("qualified Queue missing")?;
+    let advisory = AuditEvent::legacy(
+        "scheduling_advisory",
+        serde_json::json!({
+            "kind": "unrelated_advisory",
+            "evidence": ["message_id=another-head"],
+            "details": vec![false; 65_537],
+        }),
+    );
+    runtime.inner.storage.append_event(&advisory)?;
+    let events = runtime.inner.storage.read_recent_events(64)?;
+    let actual = events
+        .iter()
+        .find(|event| event.data["kind"] == "unrelated_advisory")
+        .context("full advisory body missing")?;
+    assert_eq!(actual.data, advisory.data);
+    let executor = crate::runtime::scheduler_executor::SchedulerDecisionExecutor::new(runtime);
+    let bus = crate::storage::EventBus::new(8);
+    runtime.storage().enable_event_bus(bus.clone())?;
+    let mut notifications = bus.subscribe();
+    let count = || -> Result<usize> {
+        Ok(runtime
+            .inner
+            .storage
+            .read_recent_events(64)?
+            .iter()
+            .filter(|event| {
+                event.kind == "scheduling_advisory" && event.data["kind"] == "queue_head_starved"
+            })
+            .count())
+    };
+    let append_if_due = || async {
+        let event = executor.pending_queue_head_starved_advisory_if_due(&entry, 1)?;
+        if let Some(event) = event {
+            runtime.append_original_audit_event(event).await?;
+        }
+        Ok::<(), anyhow::Error>(())
+    };
+    harness
+        .clock()
+        .advance(std::time::Duration::from_millis(10 * 60 * 1000 - 1));
+    append_if_due().await?;
+    assert_eq!(count()?, 0);
+    harness.clock().advance(std::time::Duration::from_millis(1));
+    append_if_due().await?;
+    assert_eq!(count()?, 1);
+    append_if_due().await?;
+    assert_eq!(count()?, 1);
+    let event = notifications.try_recv()?;
+    let scope = crate::runtime::resident_input_evidence::InputEvidenceScope {
+        agent_id: "default".into(),
+        identity_incarnation: runtime.inner.identity_incarnation,
+    };
+    event
+        .qualified
+        .as_ref()
+        .context("starvation advisory lost original Current ACK")?
+        .validate(&scope, &runtime.inner.input_evidence_budget)?;
+    assert!(notifications.try_recv().is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn idle_source_task_loan_checks_raw_sql_cut_and_actual_phase() -> Result<()> {
+    let harness = LifecycleHarness::new();
+    let runtime = harness.runtime();
+    runtime.await_initial_resources().await;
+    let _refresh = runtime.hold_resource_refresh_for_test().await?;
+    let (owner, _) = pending_fixture(&harness).await?;
+    runtime.with_idle_fixture_write(|read| {
+        let records = read.unsettled(Some(&owner))?;
+        let record = &records[0];
+        read.shared_message(&record.message_id)?.context("Message missing")?;
+        let capture = read.tasks(TaskKey::new(TaskFamily::ResultSettlement, &record.result_identity))?;
+        let fact = capture.lookup(&TaskKey::new(TaskFamily::Task, &record.task_id))?
+            .context("qualified Task missing")?;
+        let matches = || crate::runtime_db::task_snapshot::qualified_task_source_matches_tx(
+            read.tx, &read.scope, fact,
+        );
+        assert!(matches()?);
+        {
+            let mut connection = rusqlite::Connection::open_in_memory()?;
+            let other_cut = connection.transaction()?;
+            let resolve = |_family, _id: &str| Ok(None);
+            let resolve_task = |_id: &str| Ok(Some(results::TaskResultTaskLoan::new(
+                &other_cut, fact.clone(), capture.clone(),
+            )));
+            let resolver = results::TaskResultSourceResolver::with_scope_read(
+                read.tx, &read.scope, &read.scope_read, &resolve,
+            )?.with_task_source(&resolve_task);
+            assert!(read.source_read.with_resolver(&resolver)?
+                .reply_source_consumed(record).is_err());
+        }
+        assert!(matches()?);
+        // SQL-only fields are part of the complete qualification witness too.
+        let correlation: Option<String> = read.tx.query_row(
+            "SELECT correlation_id FROM tasks WHERE task_id=?1", [&record.task_id],
+            |row| row.get(0),
+        )?;
+        read.tx.execute("UPDATE tasks SET correlation_id='changed' WHERE task_id=?1", [&record.task_id])?;
+        assert!(!matches()?);
+        read.tx.execute(
+            "UPDATE tasks SET correlation_id=?2 WHERE task_id=?1",
+            params![record.task_id, correlation],
+        )?;
+        assert!(matches()?);
+        read.tx.execute(
+            "UPDATE tasks SET payload_json=json_set(payload_json,'$.summary','changed') WHERE task_id=?1",
+            [&record.task_id],
+        )?;
+        assert!(!matches()?);
+        Ok(())
+    })
+}
+
+#[tokio::test]
+async fn idle_source_reader_preserves_canonical_task_and_scope_checks() -> Result<()> {
+    let harness = LifecycleHarness::new();
+    let runtime = harness.runtime();
+    runtime.await_initial_resources().await;
+    let _refresh = runtime.hold_resource_refresh_for_test().await?;
+    let (owner, pending) = pending_fixture(&harness).await?;
+    runtime.with_idle_fixture_write(|read| {
+        let records = read.unsettled(Some(&owner))?;
+        assert_eq!(records.len(), pending.len());
+        read.prepare_result_sources(records.iter().map(|record| record.result_identity.as_str()))?;
+        let record = &records[0];
+        assert!(read.source_matches(record, false)?);
+        assert!(!read.source_matches(record, true)?);
+        let mut forged = (**record).clone();
+        forged.agent_id = "another-agent".into();
+        assert_eq!(
+            read.source_matches(&forged, false).unwrap_err().to_string(),
+            "task result source reader belongs to another read cut"
+        );
+        // A qualified Result is not a cached verdict about its durable Task.
+        assert_eq!(
+            read.tx.execute(
+                "UPDATE tasks SET payload_json=json_set(payload_json,'$.status','running')
+                 WHERE task_id=?1",
+                [&record.task_id],
+            )?,
+            1
+        );
+        assert!(!read.source_matches(record, false)?);
+        read.tx.execute(
+            "UPDATE agent_states SET control_revision=control_revision+1 WHERE agent_id=?1",
+            [&read.scope.agent_id],
+        )?;
+        assert_eq!(
+            read.source_matches(record, false).unwrap_err().to_string(),
+            "context scope changed after its validated read"
+        );
+        Ok(())
+    })
+}
+
+#[tokio::test]
+async fn idle_reply_messages_share_one_capture_without_expanding_selection() -> Result<()> {
+    let harness = LifecycleHarness::new();
+    let runtime = harness.runtime();
+    runtime.await_initial_resources().await;
+    let _refresh = runtime.hold_resource_refresh_for_test().await?;
+    let (owner, _) = pending_fixture_count(&harness, 9).await?;
+    runtime.with_idle_read(None, |read| {
+        let records = read.unsettled(Some(&owner))?;
+        assert_eq!(records.len(), 9);
+        let selected = &records[..8];
+        let changes: u64 = read
+            .tx
+            .query_row("SELECT total_changes()", [], |row| row.get(0))?;
+        read.prepare_reply_source_work(selected)?;
+        assert_eq!(read.input_reads.borrow().len(), 1);
+        let first = read
+            .shared_message(&selected[0].message_id)?
+            .context("first selected Message missing")?;
+        for record in selected {
+            let message = read
+                .shared_message(&record.message_id)?
+                .context("selected Message missing")?;
+            assert!(Arc::ptr_eq(&first._capture, &message._capture));
+            assert_eq!(message.id, record.message_id);
+        }
+        assert!(!first._capture.records.iter().any(|row| {
+            row.locator.key.family == Family::Message && row.locator.key.id == records[8].message_id
+        }));
+        for _ in 0..8 {
+            read.prepare_reply_source_work(selected)?;
+            read.prepare_reply_source_work_records(selected.iter().map(|record| &**record))?;
+        }
+        assert_eq!(
+            read.tx
+                .query_row("SELECT total_changes()", [], |row| row.get::<_, u64>(0))?,
+            changes
+        );
+        Ok(())
+    })?;
+    runtime
+        .with_idle_fixture_write(|read| {
+            let records = read.unsettled(Some(&owner))?;
+            let selected = &records[..8];
+            read.prepare_reply_source_work(selected)?;
+            read.tx.execute(
+                "UPDATE agent_states SET control_revision=control_revision+1 WHERE agent_id=?1",
+                [&read.scope.agent_id],
+            )?;
+            let error = read.prepare_reply_source_work(selected).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "context scope changed after its validated read"
+            );
+            Err::<(), _>(error)
+        })
+        .expect_err("changed scope must invalidate the batch and roll back");
+    Ok(())
+}
+
+#[tokio::test]
+async fn idle_reply_work_batch_preserves_exact_relations_and_scope() -> Result<()> {
+    let harness = LifecycleHarness::new();
+    let runtime = harness.runtime();
+    runtime.await_initial_resources().await;
+    let _refresh = runtime.hold_resource_refresh_for_test().await?;
+    let (owner, pending) = pending_fixture(&harness).await?;
+    runtime.with_idle_fixture_write(|read| {
+        let records = read.unsettled(Some(&owner))?;
+        let reply = &pending[0].record.message_id;
+        let capture = |tasks: BTreeSet<String>| {
+            let mut capture = WorkCaptureRequest::current();
+            capture.include_live = false;
+            capture.nonopen_limit = 0;
+            capture.required_task_ids = tasks;
+            capture.required_trigger_message_ids.insert(reply.clone());
+            capture
+        };
+        let tasks: BTreeSet<_> = records
+            .iter()
+            .map(|record| record.task_id.clone())
+            .collect();
+        let changes: u64 = read
+            .tx
+            .query_row("SELECT total_changes()", [], |row| row.get(0))?;
+        read.prepare_reply_work(capture(tasks.clone()))?;
+        for _ in 0..INPUT_BATCH_SCAN {
+            for task in &tasks {
+                assert!(read.reply_work_covers(task, reply)?);
+            }
+            assert!(!read.reply_work_covers("unselected-task", reply)?);
+            assert!(!read.reply_work_covers(tasks.first().unwrap(), "unselected-reply")?);
+        }
+        for task in &tasks {
+            read.prepare_reply_work(capture(BTreeSet::from([task.clone()])))?;
+        }
+        assert_eq!(
+            read.tx
+                .query_row("SELECT total_changes()", [], |row| row.get::<_, u64>(0))?,
+            changes
+        );
+        assert!(!read.reply_work_covers(tasks.first().unwrap(), reply)?);
+        assert!(read.reply_work_covers(tasks.last().unwrap(), reply)?);
+        read.tx.execute(
+            "UPDATE agent_states SET control_revision=control_revision+1 WHERE agent_id=?1",
+            [&read.scope.agent_id],
+        )?;
+        assert_eq!(
+            read.reply_work_covers(tasks.last().unwrap(), reply)
+                .unwrap_err()
+                .to_string(),
+            "context scope changed after its validated read"
+        );
+        Ok(())
+    })
+}
+
+#[tokio::test]
+async fn idle_pending_selected_views_borrow_canonical_results_and_projection_sidecars() -> Result<()>
+{
+    let harness = LifecycleHarness::new();
+    let runtime = harness.runtime();
+    runtime.await_initial_resources().await;
+    let _refresh = runtime.hold_resource_refresh_for_test().await?;
+    let (owner, pending) = pending_fixture(&harness).await?;
+    let anchor = message();
+    let reply_id = "selected-shared-reply".to_owned();
+    let mut projections = BTreeMap::new();
+    let mut selected = BTreeSet::new();
+    let mut reply_sources = BTreeMap::new();
+    let mut owning = Vec::new();
+    for entry in &pending {
+        let record = &entry.record;
+        selected.insert(record.result_identity.clone());
+        reply_sources.insert(record.result_identity.clone(), reply_id.clone());
+        projections.insert(
+            record.message_id.clone(),
+            IdleInputBatchItem {
+                message_id: record.message_id.clone(),
+                source_ref: format!("message:{}", record.message_id),
+                rendered: format!("selected {} é\n", record.result_identity),
+            },
+        );
+    }
+    projections.insert(
+        reply_id.clone(),
+        IdleInputBatchItem {
+            message_id: reply_id.clone(),
+            source_ref: format!("message:{reply_id}"),
+            rendered: "共享回复 é\n".into(),
+        },
+    );
+    for entry in &pending {
+        let mut record = entry.record.clone();
+        record.source_projection = projections.get(&record.message_id).cloned();
+        record.reply_projection = projections.get(&reply_id).cloned();
+        owning.push(record);
+    }
+    runtime.with_idle_read(None, |read| {
+        let records = read.unsettled(Some(&owner))?;
+        assert_eq!(records.len(), 2);
+        let expected = read.pending_measure_views(
+            &anchor,
+            records.iter().map(|record| {
+                owning
+                    .iter()
+                    .find(|expected| expected.result_identity == record.result_identity)
+                    .expect("owning comparison missing")
+                    .into()
+            }),
+        )?;
+        for _ in 0..INPUT_BATCH_SCAN {
+            let views = records.iter().map(|record| {
+                let view = selected_pending_result(record, &selected, &projections, &reply_sources);
+                assert!(std::ptr::eq(view.record, &**record));
+                assert!(std::ptr::eq(
+                    view.source_projection.unwrap(),
+                    &projections[&record.message_id],
+                ));
+                assert!(std::ptr::eq(
+                    view.reply_projection.unwrap(),
+                    &projections[&reply_id],
+                ));
+                view
+            });
+            assert_eq!(read.pending_measure_views(&anchor, views)?, expected);
+        }
+        for record in &records {
+            assert!(record.source_projection.is_none());
+            assert!(record.reply_projection.is_none());
+            let unselected =
+                selected_pending_result(record, &BTreeSet::new(), &projections, &reply_sources);
+            assert!(unselected.source_projection.is_none());
+            assert!(unselected.reply_projection.is_none());
+            let mut legacy = (**record).clone();
+            legacy.state = results::TaskResultSettlementState::CallerAdmitted;
+            let view = selected_pending_result(&legacy, &selected, &projections, &reply_sources);
+            assert!(
+                view.source_projection.is_none(),
+                "legacy None must remain None"
+            );
+            assert!(
+                view.reply_projection.is_none(),
+                "legacy None must remain None"
+            );
+            legacy.source_projection = owning[0].source_projection.clone();
+            let view = selected_pending_result(&legacy, &selected, &projections, &reply_sources);
+            assert!(std::ptr::eq(
+                view.source_projection.unwrap(),
+                legacy.source_projection.as_ref().unwrap(),
+            ));
+        }
+        Ok(())
+    })
+}
+
+#[tokio::test]
+async fn idle_pending_capacity_borrows_admitted_and_one_candidate() -> Result<()> {
+    let harness = LifecycleHarness::new();
+    let runtime = harness.runtime();
+    runtime.await_initial_resources().await;
+    let _refresh = runtime.hold_resource_refresh_for_test().await?;
+    let (owner, _) = pending_fixture(&harness).await?;
+    let anchor = message();
+    runtime.with_idle_read(None, |read| {
+        let records = read.unsettled(Some(&owner))?;
+        assert_eq!(records.len(), 2);
+        let expected = read.pending_measure(&anchor, &records)?;
+        for _ in 0..INPUT_BATCH_SCAN {
+            assert_eq!(
+                read.pending_measure_with_candidate(&anchor, &records[..1], Some(&records[1]))?,
+                expected
+            );
+            assert_eq!(
+                read.pending_measure_with_candidate(&anchor, &records, Some(&records[0]))?,
+                expected,
+                "a repeated candidate must retain original deduplication"
+            );
+        }
+        let mut changed = (*records[1]).clone();
+        changed.task_status.push('!');
+        assert_eq!(
+            read.pending_measure_with_candidate(&anchor, &records[..1], Some(&changed))
+                .unwrap_err()
+                .to_string(),
+            "idle pending Result changed within read cut"
+        );
+        Ok(())
+    })
+}
+
+#[tokio::test]
+async fn idle_queue_read_returns_absence_but_rejects_unowned_and_foreign_rows() -> Result<()> {
+    let harness = LifecycleHarness::new();
+    let runtime = harness.runtime();
+    runtime.await_initial_resources().await;
+    let _refresh = runtime.hold_resource_refresh_for_test().await?;
+    let message = message();
+    runtime.enqueue(message.clone()).await?;
+    assert!(runtime
+        .with_idle_read(None, |read| read.queue("no-such-address"))?
+        .is_none());
+    runtime.runtime_db().transaction(|tx| {
+        assert_eq!(
+            tx.execute(
+                "UPDATE queue_entries SET identity_incarnation=identity_incarnation+1
+                 WHERE message_id=?1 AND identity_incarnation>0",
+                [&message.id],
+            )?,
+            1
+        );
+        Ok(())
+    })?;
+    let error = runtime
+        .with_idle_read(None, |read| read.queue(&message.id))
+        .err()
+        .context("foreign Queue generation was accepted")?;
+    assert_eq!(error.to_string(), "Current body generation differs");
+    runtime.runtime_db().transaction(|tx| {
+        tx.execute(
+            "UPDATE queue_entries SET identity_incarnation=NULL,current_read_revision=NULL WHERE message_id=?1",
+            [&message.id],
+        )?;
+        Ok(())
+    })?;
+    let error = runtime
+        .with_idle_read(None, |read| read.queue(&message.id))
+        .err()
+        .context("unowned Queue row was accepted")?;
+    assert_eq!(
+        error.to_string(),
+        "Current body needs original writer preparation"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn idle_queue_read_preserves_proven_absence_and_rejects_incarnation_drift() -> Result<()> {
+    let harness = LifecycleHarness::new();
+    let runtime = harness.runtime();
+    runtime.await_initial_resources().await;
+    let _refresh = runtime.hold_resource_refresh_for_test().await?;
+    // Establish the canonical Current namespace before inserting its negative fact.
+    runtime.enqueue(message()).await?;
+    runtime.runtime_db().transaction(|tx| {
+        tx.execute(
+            "INSERT INTO current_read_prune_tombstones VALUES(?1,'queue',?2,1)",
+            params!["default", "proven-absent"],
+        )?;
+        Ok(())
+    })?;
+    assert!(runtime
+        .with_idle_read(None, |read| read.queue("proven-absent"))?
+        .is_none());
+    runtime.runtime_db().transaction(|tx| {
+        tx.execute(
+            "UPDATE agent_identities SET payload_json=json_set(payload_json,'$.incarnation',?2) WHERE agent_id=?1",
+            params!["default", runtime.inner.identity_incarnation + 1],
+        )?;
+        Ok(())
+    })?;
+    assert!(runtime
+        .with_idle_read(None, |read| read.queue("proven-absent"))
+        .is_err());
+    Ok(())
+}
+
+#[test]
+fn cjk_budget_admission_uses_weighted_tokens_not_chars_div_4() -> Result<()> {
+    let cjk = "中文内容测试".repeat(20); // 120 CJK chars => 168 weighted tokens (vs 30 under chars/4)
+    let exact_tokens =
+        crate::context::estimate_text_tokens(&format!("## current_input\n{cjk}\n\n"));
+    assert!(
+        exact_tokens > 160,
+        "CJK weighted tokens should reflect 1.4 tok/char, got {exact_tokens}"
+    );
+    let tight = projection::InputBudget {
+        tokens: exact_tokens - 1,
+        bytes: usize::MAX,
+    };
+    assert!(!tight.fits("current_input", &cjk));
+    assert!(!tight.fits_idle(&cjk, None));
+
+    let exact = projection::InputBudget {
+        tokens: exact_tokens,
+        bytes: usize::MAX,
+    };
+    assert!(exact.fits("current_input", &cjk));
+    assert!(exact.fits_idle(&cjk, None));
+
+    let mut msg = message();
+    msg.body = MessageBody::Text { text: cjk };
+    msg.authority_class = AuthorityClass::OperatorInstruction;
+    let full = projection::project_item(&msg, usize::MAX, usize::MAX)?
+        .context("full projection missing")?;
+    let msg_tokens = crate::context::estimate_text_tokens(&full.rendered);
+    // Under chars/4, a CJK message of ~120 chars + short metadata would fit in ~50 tokens;
+    // under the weighted estimator it must be rejected at msg_tokens - 1 and admitted at msg_tokens.
+    assert!(projection::project_item(&msg, msg_tokens - 1, usize::MAX)?.is_none());
+    assert_eq!(
+        projection::project_item(&msg, msg_tokens, usize::MAX)?,
+        Some(full)
+    );
+    Ok(())
+}

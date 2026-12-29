@@ -4,8 +4,9 @@ import {
   type APIRequestContext,
   type BrowserContext,
   type Page,
-  type TestInfo,
 } from "@playwright/test";
+
+import { sessionFor } from "./test-session";
 
 interface FixtureAbortRequest {
   agentId: string;
@@ -14,11 +15,6 @@ interface FixtureAbortRequest {
 
 interface FixtureState {
   abortRequests: FixtureAbortRequest[];
-}
-
-function sessionFor(testInfo: TestInfo): string {
-  const testCase = testInfo.testId.replace(/[^a-zA-Z0-9_-]/g, "-");
-  return `${testInfo.workerIndex}-${testInfo.repeatEachIndex}-${testInfo.retry}-${testCase}`;
 }
 
 function controlPath(session: string, path: string): string {
@@ -62,12 +58,11 @@ function envelope(
     id: `${agentId}-event-${eventSeq}`,
     event_seq: eventSeq,
     event_log_epoch: "e2e-epoch",
-    contract_version: 2,
     ts: `2026-08-25T00:00:${String(eventSeq).padStart(2, "0")}Z`,
     agent_id: agentId,
     type,
     payload_schema: `holon.runtime_event.${type}`,
-    payload_schema_version: 1,
+    projection_effect: "display_invalidation",
     payload,
   };
 }
@@ -115,6 +110,7 @@ test("composer swaps the send button for a turn-scoped stop while a run is activ
   await appendEvent(request, session, envelope(agentId, 1, "message_processing_started", {
     run_id: "run-e2e-1",
   }));
+  await page.getByRole("button", { name: "Refresh agent detail", exact: true }).click();
   await expect(stopButton).toBeVisible();
   await expect(sendButton).toHaveCount(0);
 
@@ -143,6 +139,7 @@ test("composer swaps the send button for a turn-scoped stop while a run is activ
   // The turn ends: the composer returns to the send button even though the
   // draft stays empty.
   await appendEvent(request, session, envelope(agentId, 2, "turn_terminal", {}));
+  await page.getByRole("button", { name: "Refresh agent detail", exact: true }).click();
   await expect(sendButton).toBeVisible();
   await expect(stopButton).toHaveCount(0);
 });
@@ -169,6 +166,7 @@ test("stop-turn conflicts converge without surfacing an error", async ({
   await appendEvent(request, session, envelope(agentId, 1, "message_processing_started", {
     run_id: "run-e2e-2",
   }));
+  await page.getByRole("button", { name: "Refresh agent detail", exact: true }).click();
   const stopButton = page.locator("form.composer").getByRole("button", { name: "Stop this turn", exact: true });
   await expect(stopButton).toBeVisible();
 

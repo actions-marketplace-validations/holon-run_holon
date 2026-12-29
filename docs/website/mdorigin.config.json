@@ -1,40 +1,77 @@
 {
   "siteTitle": "Holon",
-  "siteDescription": "A local workbench for agents doing continuous work with explicit waits, wakes, state, and trust boundaries.",
+  "siteDescription": "Build and manage your own always-on AI team with Holon, an open-source, self-hosted workbench powered by an event-driven Rust agent runtime.",
   "siteUrl": "https://holon.run",
   "locales": [
     {
       "code": "en",
+      "label": "English",
       "default": true
     },
     {
       "code": "zh-CN",
       "label": "中文",
-      "siteDescription": "为持续工作的 Agent 提供的本地工作台：显式等待与唤醒、状态持久化、清晰的信任边界。",
+    "siteDescription": "用 Holon 组建和管理自己的常驻 AI 团队。开源工作台可自部署在电脑或服务器上，底层采用事件驱动的 Rust Agent 运行时。",
       "topNav": [
         {
           "label": "开始",
           "href": "/zh-CN/getting-started/"
         },
         {
-          "label": "概念",
-          "href": "/zh-CN/concepts/"
+          "label": "Agent 模板",
+          "href": "/zh-CN/templates/"
         },
         {
-          "label": "指南",
+          "label": "连接器",
+          "href": "/zh-CN/connectors/"
+        },
+        {
+          "label": "文档",
           "href": "/zh-CN/guides/"
         },
         {
-          "label": "参考",
-          "href": "/zh-CN/reference/"
+          "label": "博客",
+          "href": "/zh-CN/blog/"
+        }
+      ],
+      "footerNav": [
+        {
+          "label": "隐私政策",
+          "href": "/zh-CN/privacy"
+        },
+        {
+          "label": "社区交流",
+          "href": "https://groups.google.com/g/holon-pioneers"
+        },
+        {
+          "label": "官方 X (@holonrun)",
+          "href": "https://x.com/holonrun"
+        },
+        {
+          "label": "GitHub",
+          "href": "https://github.com/holon-run/holon"
+        },
+        {
+          "label": "问题反馈",
+          "href": "https://github.com/holon-run/holon/issues"
+        },
+        {
+          "label": "版本发布",
+          "href": "https://github.com/holon-run/holon/releases"
         }
       ]
     }
   ],
-  "favicon": "/favicon.svg",
-  "socialImage": "/assets/logo.png",
+  "localeDetection": {
+    "enabled": true,
+    "redirect": "root"
+  },
+  "llmsTxt": true,
+  "favicon": "/assets/holon-mark.png",
+  "socialImage": "/assets/social-card.png",
+  "stylesheet": "./assets/site.css",
   "logo": {
-    "src": "/assets/logo.png",
+    "src": "/assets/holon-mark.webp",
     "alt": "Holon"
   },
   "topNav": [
@@ -43,19 +80,35 @@
       "href": "/getting-started/"
     },
     {
-      "label": "Concepts",
-      "href": "/concepts/"
+      "label": "Agent Templates",
+      "href": "/templates/"
     },
     {
-      "label": "Guides",
+      "label": "Connectors",
+      "href": "/connectors/"
+    },
+    {
+      "label": "Docs",
       "href": "/guides/"
     },
     {
-      "label": "Reference",
-      "href": "/reference/"
+      "label": "Blog",
+      "href": "/blog/"
     }
   ],
   "footerNav": [
+    {
+      "label": "Privacy",
+      "href": "/privacy"
+    },
+    {
+      "label": "Community",
+      "href": "https://groups.google.com/g/holon-pioneers"
+    },
+    {
+      "label": "X (@holonrun)",
+      "href": "https://x.com/holonrun"
+    },
     {
       "label": "GitHub",
       "href": "https://github.com/holon-run/holon"
@@ -69,12 +122,16 @@
       "href": "https://github.com/holon-run/holon/releases"
     }
   ],
-  "footerText": "Holon is an early-stage headless runtime project. Runtime clarity comes before UI convenience.",
   "socialLinks": [
     {
       "icon": "github",
       "label": "GitHub",
       "href": "https://github.com/holon-run/holon"
+    },
+    {
+      "icon": "x",
+      "label": "X",
+      "href": "https://x.com/holonrun"
     }
   ],
   "editLink": {

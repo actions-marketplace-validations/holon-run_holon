@@ -3,15 +3,26 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "mdorigin dev --root .. --config ../mdorigin.config.json",
-    "build:index": "mdorigin build index --root .. --config ../mdorigin.config.json",
-    "build:search": "mdorigin build search --root .. --config ../mdorigin.config.json --out ./dist/search",
-    "build:cloudflare": "mdorigin build cloudflare --root .. --config ../mdorigin.config.json --search ./dist/search --out ../dist/cloudflare",
-    "build": "npm run build:index && npm run build:search && npm run build:cloudflare",
-    "deploy": "wrangler deploy --config ../wrangler.jsonc"
+    "sync:generated": "python3 sync-generated-pages.py",
+    "prepare:content": "npm run sync:generated && python3 build-template-catalog.py && python3 build-connector-catalog.py && node build-docs-navigation.mjs",
+    "check:connectors": "python3 test-build-connector-catalog.py && node check-connector-bundle.mjs",
+    "dev": "npm run prepare:content && mdorigin dev --root ./dist/content --config ./dist/content/mdorigin.config.mjs",
+    "build:index": "mdorigin build index --root ./dist/content --config ./dist/content/mdorigin.config.mjs",
+    "build:search": "mdorigin build search --root ./dist/content --config ./dist/content/mdorigin.config.mjs --out ./dist/search",
+    "build:cloudflare": "node rewrite-asset-host.mjs && mdorigin build cloudflare --root ./dist/content --config ./dist/content/mdorigin.config.mjs --search ./dist/search --binary-mode external --out ./dist/cloudflare && node stage-referenced-assets.mjs && node check-template-bundle.mjs && node check-connector-bundle.mjs && node check-docs-layout.mjs && node rewrite-asset-host.mjs --check && node stage-referenced-assets.mjs --check",
+    "check:docs-layout": "node check-docs-layout.mjs",
+    "check:asset-host": "node rewrite-asset-host.mjs --check",
+    "check:templates": "node check-template-bundle.mjs",
+    "check:content": "python3 check-links.py --root ./dist/content",
+    "check:blog": "python3 check-blog.py",
+    "check:directories": "python3 test-check-directories.py && python3 check-directories.py --root ./dist/content",
+    "build": "npm run prepare:content && npm run build:index && npm run check:content && npm run check:blog && npm run check:directories && npm run build:search && npm run build:cloudflare",
+    "deploy": "wrangler deploy --config ../wrangler.jsonc",
+    "deploy:assets": "wrangler deploy --config ../wrangler.assets.jsonc"
   },
   "devDependencies": {
-    "mdorigin": "^0.5.3",
-    "wrangler": "^4.0.0"
+    "gray-matter": "^4.0.3",
+    "mdorigin": "^0.9.0",
+    "wrangler": "4.102.0"
   }
 }

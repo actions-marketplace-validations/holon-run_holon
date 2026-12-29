@@ -35,6 +35,7 @@ fn transport_display(transport: &ProviderTransportKind) -> String {
         ProviderTransportKind::OpenAiResponses => "OpenAI Responses".to_string(),
         ProviderTransportKind::OpenAiChatCompletions => "OpenAI Chat Completions".to_string(),
         ProviderTransportKind::OpenAiCodexResponses => "OpenAI Codex".to_string(),
+        ProviderTransportKind::AiEvaluationModel => "AI Evaluation Model".to_string(),
     }
 }
 
@@ -43,8 +44,9 @@ fn format_tokens(tokens: impl std::fmt::Display) -> String {
 }
 
 fn generate_models_doc() -> anyhow::Result<()> {
-    let catalog = holon::model_catalog::BuiltInModelCatalog::new();
-    let models = catalog.list();
+    let mut models = holon::model_catalog::BuiltInModelCatalog::new().list();
+    // Go entries are protocol hints, not a static membership or capability list.
+    models.retain(|m| m.model_ref.provider.as_str() != "opencode-go");
     let providers = holon::config::built_in_provider_doc_entries()?;
     let provider_accounts = providers
         .iter()
@@ -63,16 +65,24 @@ generated: auto-generated from holon source — do not edit directly
 # Supported Models
 
 Holon includes built-in configuration for **{provider_account_count} provider accounts**
-across **{endpoint_count} endpoints** and **{model_count} models**.
+across **{endpoint_count} endpoints** and **{model_count} static models**.
 
 This page is auto-generated from the Holon source code
-([`src/model_catalog.rs`](../../../src/model_catalog.rs) and
-[`src/config/mod.rs`](../../../src/config/mod.rs)).
+([`crates/holon-model-catalog/src/lib.rs`](https://github.com/holon-run/holon/blob/main/crates/holon-model-catalog/src/lib.rs) and
+[`crates/holon-config/src/builtin_providers.rs`](https://github.com/holon-run/holon/blob/main/crates/holon-config/src/builtin_providers.rs)).
 Run `cargo run --bin holon-docgen -- models > docs/website/reference/models.md` to regenerate.
 
 Note: subscription-scoped providers such as `dashscope-token-plan` and
 `dashscope-coding-plan` are intended for interactive AI coding/agent tool usage
 under the upstream service terms, not backend automation or generic scripts.
+
+OpenCode Go's standard `opencode-go/<model>` reference selects the `messages`
+endpoint. Explicit `opencode-go@default/<model>` retains legacy Chat;
+Go does not include a built-in Responses endpoint or alias.
+This preference does not certify translated model capabilities or trigger
+automatic protocol switching. Go inference requires a trusted runtime session.
+Go membership, limits and capabilities come from [runtime discovery](https://opencode.ai/inference/go/v1/models)
+and are excluded from the static table and count.
 
 ## Provider Setup
 
@@ -90,7 +100,11 @@ used in existing `provider/model` refs and config shortcuts.
 
     for entry in &providers {
         let transport_str = transport_display(&entry.transport);
-        let env_display = entry.auth_env.as_deref().unwrap_or("—");
+        let env_display = match entry.auth_env.as_deref() {
+            Some(env) if entry.credential_optional => format!("{env} (optional)"),
+            Some(env) => env.to_string(),
+            None => "—".to_string(),
+        };
 
         println!(
             "| `{provider}` | `{endpoint}` | `{legacy_provider}` | {transport} | `{url}` | `{env}` |",
@@ -108,16 +122,15 @@ used in existing `provider/model` refs and config shortcuts.
         r#"
 ## Model Catalog
 
-The table below lists every built-in model with its context window, max output tokens,
+The table below lists static models with their context windows, default output limits,
 and capabilities.
 
-| Provider | Model | Usage | Context Window | Max Output | Reasoning | Image |
+| Provider | Model | Usage | Context Window | Default Max Output | Reasoning | Image |
 |----------|-------|-------|----------------|------------|-----------|-------|
 "#
     );
 
-    let mut sorted_models: Vec<_> = models.iter().collect();
-    sorted_models.sort_by(|a, b| {
+    models.sort_by(|a, b| {
         a.model_ref
             .provider
             .as_str()
@@ -125,11 +138,12 @@ and capabilities.
             .then_with(|| a.model_ref.model.cmp(&b.model_ref.model))
     });
 
-    for m in &sorted_models {
+    for m in &models {
+        let model_ref = &m.model_ref;
+        let provider = model_ref.provider.as_str();
         println!(
             "| `{provider}` | `{model}` | `{provider}/{model}` | {ctx} | {max_out} | {reasoning} | {image} |",
-            provider = m.model_ref.provider.as_str(),
-            model = m.model_ref.model,
+            model = model_ref.model,
             ctx = m.context_window_tokens.map_or("—".to_string(), format_tokens),
             max_out = m.default_max_output_tokens.map_or("—".to_string(), format_tokens),
             reasoning = if m.capabilities.supports_reasoning { "✅" } else { "—" },

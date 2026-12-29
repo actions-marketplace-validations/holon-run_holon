@@ -28,6 +28,199 @@ This RFC builds on:
 - `agent-profile-model.md`
 - `agent-control-plane-model.md`
 
+## Inference HTTP Timeout Phases
+
+Inference routes resolve per-phase HTTP timeouts independently per field with
+the following precedence (highest to lowest):
+
+1. Process environment variables (`HOLON_PROVIDER_*`)
+2. Endpoint configuration (`providers.<id>.endpoints.<endpoint>.timeouts`)
+3. Provider configuration (`providers.<id>.timeouts`)
+4. Built-in `ProviderDefinition` timeout defaults
+5. Global defaults
+
+Each inference route owns its own HTTP client and resolves one effective
+`HttpTimeouts` snapshot per request, shared across client connection, send /
+response-headers, response-body, stream-idle, total-duration, and HTTP trace
+diagnostics. Client reuse never mixes timeout budgets across providers or
+endpoints.
+
+Request setup (DNS, connection/TLS, upload, and complete response headers) is
+separate from response-body consumption; missing headers alone do not prove a
+connection failure.
+
+### Timeout Fields And Global Defaults
+
+| Field | Global default | Phase / effect |
+| --- | ---: | --- |
+| `connect_secs` | 30 | TCP/TLS connection establishment |
+| `request_secs` | 300 | Non-streaming (`FullRequest`) and `HeadersOnly` send/headers budget; caps `FullRequest` total duration |
+| `text_headers_secs` | 90 (600 built-in for `llamacpp`) | Text streaming (`TextStream`) send-to-response-headers budget; stops once headers arrive |
+| `body_secs` | 300 | Non-streaming JSON / error response body read and parse |
+| `idle_ms` | 300000 | Streaming chunk-to-chunk idle budget, including waiting for the first chunk |
+| `total_secs` | unset | Explicit client-wide total request duration cap |
+
+### Operation Phase Matrix
+
+| Operation | Deadline mode | Send/headers budget | Body / stream budget | Effective total cap |
+| --- | --- | --- | --- | --- |
+| Anthropic Messages; OpenAI/Codex/DeepSeek text Responses SSE | `TextStream` | `text_headers_secs` (90s global; 600s built-in on `llamacpp`) | `idle_ms` (300000ms default) without a chunk, including the first chunk | `total_secs` only when explicitly set (or via `HOLON_PROVIDER_HTTP_TIMEOUT_SECS`); no implicit 300s streaming total cap |
+| Non-streaming Responses, Chat, Gemini, compaction | `FullRequest` | `request_secs` (300s default) | `body_secs` (300s default), subject to effective total cap | `min(request_secs, total_secs)` when `total_secs` is set, otherwise `request_secs` |
+| Images JSON API; Responses image generation | `HeadersOnly` | `request_secs` (300s default) | `body_secs` (Images JSON) or `idle_ms` (Responses image SSE) | `total_secs` only when explicitly set (or via `HOLON_PROVIDER_HTTP_TIMEOUT_SECS`) |
+
+Built-in provider defaults are declared explicitly on the matching
+`ProviderDefinition` and are never inferred from endpoint URLs or hostnames.
+Currently only built-in `llamacpp` declares a built-in override
+(`text_headers_secs = 600`, with no `total_secs`); cloud providers and other
+built-in local providers keep the global default matrix unless configured.
+
+Progressing text streams have no default total-duration cap. Built-in
+definitions never set `total_secs`; an explicit cap applies only when set in
+config or via `HOLON_PROVIDER_HTTP_TIMEOUT_SECS`. A headers timer for
+`TextStream` and `HeadersOnly` wraps only `send().await`, not reqwest's request
+`.timeout()`, which continues through body consumption. Do not add a second
+client read timer over the existing JSON/body and stream-idle timers.
+
+### File Configuration And Validation
+
+Both provider and endpoint entries accept an optional `timeouts` table with the
+six fields above, preserving all existing required fields and route validation.
+Omitted fields inherit from the next lower layer (no disable sentinel is
+introduced). Config files accept only representable positive integers; zero,
+invalid types, unknown fields, and out-of-range/overflowing values fail
+validation with field-identifying errors.
+
+Example (TOML incremental fragment assuming endpoint `slow` is defined):
+
+```toml
+[providers.llamacpp.timeouts]
+text_headers_secs = 600
+idle_ms = 300000
+
+[providers.llamacpp.endpoints.slow.timeouts]
+text_headers_secs = 1200
+```
+
+Equivalent JSON fragment inside `config.json`:
+
+```json
+{
+  "providers": {
+    "llamacpp": {
+      "timeouts": {
+        "text_headers_secs": 600,
+        "idle_ms": 300000
+      },
+      "endpoints": {
+        "slow": {
+          "timeouts": {
+            "text_headers_secs": 1200
+          }
+        }
+      }
+    }
+  }
+}
+```
+
+### Environment Variable Compatibility
+
+For compatibility, process environment variables remain the highest-precedence
+override, and zero, invalid, or out-of-range environment values are ignored and
+fall through to lower layers:
+
+- A positive `HOLON_PROVIDER_HTTP_TIMEOUT_SECS` overrides `request`,
+  `text_headers`, and `total` (client-wide total cap), and acts as the
+  environment fallback for `body` (`HOLON_PROVIDER_RESPONSE_BODY_TIMEOUT_SECS` >
+  `HOLON_PROVIDER_HTTP_TIMEOUT_SECS` > file/built-in/global). Explicit legacy
+  configuration therefore can still terminate a progressing stream.
+- A positive `HOLON_PROVIDER_RESPONSE_BODY_TIMEOUT_SECS` overrides `body`.
+- A positive `HOLON_PROVIDER_STREAM_IDLE_TIMEOUT_MS` independently overrides
+  `idle` for all providers and is never derived from
+  `HOLON_PROVIDER_HTTP_TIMEOUT_SECS`.
+
+HTTP traces distinguish received headers, first nonempty stream bytes, and
+subsequent byte progress, and record the effective phase budgets resolved for
+that request. Stream pings are transport progress, not semantic model output.
+JSON completion timestamps are not presented as first-byte timestamps. These
+observations do not change retry classification, attempt/source lifecycle,
+cancellation, or hot-reload behavior.
+
+Decision/evaluation, OAuth, discovery, and downloads use separate clients and
+budgets; this policy does not redefine them. Production deployment and effective
+environment configuration must be checked separately from source verification.
+Provider OAuth refresh clients preserve their prior optional legacy total cap
+(`HOLON_PROVIDER_HTTP_TIMEOUT_SECS`) without inheriting inference connection or
+per-provider file timeout budgets.
+
+## Inference Request Headers And Session Identity
+
+Provider definitions and endpoint overrides accept a `headers` object of
+**non-sensitive literal strings**. There is no environment expansion, template
+evaluation, or second credential mechanism. The local configuration file retains
+the literal values; request traces, `Debug`, and provider inspection redact them.
+Raw configuration access is not a redacted provider inspection surface.
+
+Names are normalized to lowercase and validated as HTTP header names. Duplicate
+names within one layer, ignoring case, are errors. Endpoint entries override
+provider entries by name; an empty object inherits, and removing an endpoint
+entry reveals the provider value. Each layer and the merged result allow at most
+32 entries, 4 KiB per value, and 16 KiB of combined name/value bytes. Invalid
+values, including CR/LF, fail before persistence or HTTP dispatch without echoing
+their contents.
+
+Authentication, protocol, hop-by-hop, and adapter-owned routing/session headers
+are reserved. Their centralized validation rejects conflicts rather than silently
+overwriting them. User-Agent is an ordinary overridable header. Headers apply
+only to the selected inference route, including its supported retries,
+compaction, and image paths; they are never HTTP-client defaults and do not reach
+credential refresh, model discovery, downloads, or unrelated routes. Existing
+redirect, retry, deadline, cancellation, and dispatch-guard rules remain intact.
+
+`ProviderSessionId` is separate from continuation and prompt-cache identity. The
+runtime derives it once, using domain-separated, length-delimited SHA-256 over
+the persistent installation `runtime_id` and trusted agent id/incarnation (see
+[Conversation Read Model](conversation-read-model.md)). It is opaque,
+versioned, fixed-length, HTTP-safe, and not an authentication credential. Turns,
+tool round trips, fallback, retries, compaction, and daemon restarts retain it;
+another installation or a recreated agent does not. Cloning an installation
+database also clones its installation identity. Adapters do not access storage
+to derive this context and do not infer it from prompts or cache state.
+
+All canonical `opencode-go` inference routes, including legacy aliases, require
+this explicit session context before sending HTTP. They send it as
+`x-opencode-session`, with default User-Agent `holon/<version>` unless an
+ordinary User-Agent override is configured. Go reserves its session header from
+static configuration. Session affinity assists upstream routing/caching; it
+does not replace sending conversation history or guarantee cache hits. A
+session-bound auxiliary call inherits the context; a standalone probe must not
+invent an agent session.
+
+`config providers headers set/unset` changes only the selected layer's map,
+atomically, preserving all other provider fields. It accepts only known
+providers/endpoints and materializes built-in overrides with their existing auth
+defaults. Configuration writers serialize the full read/modify/save transaction
+with a stable sidecar file lock; saves atomically replace the config file.
+Prepared model migrations reject stale snapshots under the same lock instead of
+overwriting concurrent updates. Output contains names, not values. Command-line
+literals may be visible in shell history/process arguments; this interface is not for secrets and adds
+no hot reload or automatic daemon restart.
+
+The standard Go entry `opencode-go/<model>` resolves to
+`opencode-go@messages/<model>`, including discovery-only and unknown model ids.
+A bounded DeepSeek comparison passed all 15 conversations per protocol with similar
+latency. Messages streamed; Responses used JSON and replayed history after all 25
+continuation attempts rejected `previous_response_id`. Both reported cache hits;
+cache warmth and billing were not controlled. This supports the operator's Messages
+preference when results are comparable, not a universal protocol ranking or evidence
+that every Go model supports translated Messages. Native capability evidence and route-specific
+restrictions remain unchanged. Explicit `@default` Chat, `@messages`,
+and the legacy Messages alias remain compatible; Go has no built-in Responses
+endpoint or alias. Persisted canonical routes are not
+rewritten. Explicit Go Chat references retain `@default` in compact display to
+avoid changing their meaning when reparsed. There is no protocol discovery,
+per-model automatic routing, or failure-triggered protocol switching.
+
 ## Route-Aware Model Selection Amendment
 
 Model metadata identity and executable route identity are distinct:
@@ -323,6 +516,16 @@ pub enum CredentialKind {
 - `session_token`: short-lived session or subscription credential
 - `aws_sdk`: provider auth is resolved by an SDK-specific chain
 - `none`: no credential is sent
+
+OAuth refresh failures retain their failure stage and a bounded, controlled
+diagnostic summary. Rejected token grants (HTTP 400/401/403), including expired,
+reused, or revoked refresh tokens, classify as `auth_error` and advise signing
+in again. Discovery, transport, and invalid-response failures must not be
+misclassified as rejected credentials. Refresh failures retain their existing
+fail-fast and immediate-fallback behavior; this classification does not add a
+refresh retry policy. Operator failure briefs identify the active provider/model
+and the safe refresh reason, including when only the attempt timeline survives.
+Raw upstream bodies and credential material are not used as the brief summary.
 
 This means API key is not an auth source. It is a credential kind.
 
@@ -622,6 +825,35 @@ The first-pass rule remains:
 
 Holon should not store provider endpoint settings or auth choices in agent state
 unless a later RFC defines a per-agent provider profile model.
+
+### Dedicated Model Read Endpoint
+
+`GET /api/agents/{agent_id}/model` returns the agent's model read state
+directly: the same `AgentModelState` object the full summary exposes as
+`.model`, with no `model` or `agent` wrapper. It exists so single-purpose
+consumers such as `holon agent model get` do not have to request, build, or
+transport a full `AgentSummary`.
+
+Contract:
+
+- Field set and optional-field omission are identical to the full summary's
+  `.model`, including `resolved_policy`. There is exactly one model resolution
+  semantics; the endpoint reuses the shared resolver instead of maintaining a
+  second interpretation.
+- Authentication, visibility scope, and error mapping match the other
+  per-agent read routes (`/status`, `/state`). The route is read-only and is
+  not a variant of the `/control/agents/{agent_id}/model` write surface.
+- For a loaded agent the read borrows the in-memory agent state and the
+  configuration/model catalog snapshot. It does not build a full or compact
+  summary, does not clone the whole `AgentState`, and performs no agent
+  storage I/O in steady state.
+- For an unloaded agent the read validates the identity, reads only the
+  persisted model material, and does not activate a runtime, schedule
+  anything, or write. Stopped or unloaded agents must not fabricate a running
+  active attempt; the reported state follows the same persisted
+  requested/active facts as the cold summary.
+- The read never triggers provider network probing, remote model discovery, or
+  credential refresh.
 
 ## Resolved Runtime Object
 

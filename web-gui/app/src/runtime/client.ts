@@ -1,11 +1,23 @@
+import { creationDriverFields, type AgentDriverOverride } from "./agent-creation";
 import { agentDetailFixtures } from "./fixtures";
+import { ApiClient, ApiHttpError, type ApiBinaryResponse } from "@holon/api-sdk";
+import { AGENT_AVATAR_VERSION, type AgentAvatarExpression } from "../lib/agent-avatar";
+import type { ConversationSummaryResponse } from "@holon/conversation-sdk";
 import type { components } from "./generated/openapi";
-import { briefIdForPayload, transcriptEntryIdForPayload } from "./session-reducer";
 import type {
+  AcpModelView,
   AddSkillInput,
   AgentDetail,
+  AgentLifecycleAttachment,
   AgentSummary,
   AgentControlAction,
+  AgentConnectorSummary,
+  AgentConnectorToolSummary,
+  AgentInboxSubscriptionSummary,
+  AgentInboxWebhookEnsureInput,
+  AgentInboxWebhookEnsureResult,
+  AgentInboxWebhookListResult,
+  AgentInboxWebhookRevokeResult,
   AgentDeletionResult,
   AgentDeletionStatus,
   AgentTemplateCatalogDiagnostic,
@@ -14,22 +26,51 @@ import type {
   AgentTemplateDetail,
   AgentTemplateDetailState,
   AgentTemplateRemoteSource,
+  ConnectorBindingRemoveInput,
+  ConnectorBindingUpsertInput,
+  ConnectorCatalog,
+  ConnectorDefinitionConfig,
+  ConnectorDetail,
+  ConnectorPackageInstallResult,
+  ConnectorPackageImportInput,
+  ConnectorPackageImportResult,
+  ConnectorPackageOAuthDeviceCancelResult,
+  ConnectorPackageOAuthDeviceCapabilities,
+  ConnectorPackageOAuthDeviceStartInput,
+  ConnectorPackageOAuthDeviceStartResult,
+  ConnectorPackageUninstallResult,
+  ConnectorRemoveResult,
+  ConnectorSummary,
+  ConnectorSyncRow,
+  ConnectorSwitchRequest,
+  ConnectorSwitchResult,
   CredentialProfileStatus,
   CredentialMutationResult,
   CredentialStoreState,
+  SetCredentialOptions,
+  InstalledConnectorPackage,
+  McpConfigFieldSpec,
+  McpCredentialSlotSpec,
+  McpPackageLaunchPreview,
+  McpPackageSpec,
+  McpPermission,
   CodexDeviceLoginResponse,
   DashboardMetric,
   MemorySourceContent,
+  OperatorAttention,
   RuntimeBootstrap,
   RuntimeConfigState,
   RuntimeConfigSurface,
   RuntimeConnection,
+  RuntimeLocalOnnxPresetStatus,
   RuntimeBriefRecord,
   RuntimeMessageEnvelope,
   RuntimeModelCatalog,
   RuntimeModelOption,
   RuntimeSearchOptions,
   SkillCatalogState,
+  SubagentListPageResult,
+  SubagentSummary,
   SkillDetailState,
   SkillScope,
   SkillInstallMode,
@@ -40,11 +81,15 @@ import type {
   SearchResponse,
   TaskStatusSnapshot,
   TaskSummary,
+  TaskTargetRef,
   WorkItemSummary,
   WorkspaceSummary,
   DisplayLevel,
+  FileReference,
+  ResolveFileReferencesResponse,
   WorkspaceDirectoryListing,
   WorkspaceFileContent,
+  WorkspaceFileLocation,
   WorkspaceFileMeta,
   WorkspaceFileEntry,
   WorkspacePathInfo,
@@ -72,7 +117,7 @@ interface OperatorPromptResponseDto {
   message_id?: string;
 }
 
-const DEFAULT_DEV_API_BASE = "/api";
+const SAME_ORIGIN_API_BASE = "/api";
 const DEFAULT_REQUEST_TIMEOUT_MS = 8000;
 const OPTIONAL_DETAIL_TIMEOUT_MS = 4000;
 const CONFIG_UPDATE_TIMEOUT_MS = 30_000;
@@ -85,6 +130,11 @@ const PROJECTION_READ_TIMEOUT_MS = 20_000;
 const HYDRATION_READ_TIMEOUT_MS = 15_000;
 const USER_ACTION_TIMEOUT_MS = 15_000;
 const CONTROL_MUTATION_TIMEOUT_MS = 30_000;
+// POST /models/refresh sweeps every opted-in provider serially on the server
+// (each provider discovery GET is capped at 30s) and then returns the whole
+// catalog, so remote refreshes legitimately run tens of seconds. The flat 8s
+// default aborted the sweep mid-flight while the UI reported a timeout.
+const MODEL_REFRESH_TIMEOUT_MS = 120_000;
 
 /**
  * True when the error is a client-side timeout abort (a per-class timeout
@@ -128,34 +178,7 @@ function disconnectedAgentDetail(agentId: string, error: string): AgentDetail {
     },
     source: "fixture",
     timeline: [],
-    events: [],
     error,
-  };
-}
-
-function disconnectedAgentSummary(agentId: string, error: string): AgentSummary {
-  return {
-    id: agentId,
-    badge: "!",
-    badgeTone: "muted",
-    profile: "unavailable",
-    lifecycle: "unknown",
-    focusSummary: "Runtime API unavailable",
-    workspace: "unavailable",
-    attention: "API disconnected",
-    model: "unavailable",
-    modelReasoningEffort: undefined,
-    footer: "disconnected",
-    subtitle: "Runtime API unavailable",
-    lastBrief: "",
-    lastTurnTime: "",
-    pending: 0,
-    activeTaskCount: 0,
-    waitingCount: 0,
-    posture: "disconnected",
-    postureReason: error,
-    tasks: [],
-    workItems: [],
   };
 }
 
@@ -164,36 +187,21 @@ async function fetchAgentDetail(
   fetchImpl: typeof fetch,
   headers: Record<string, string>,
   agentId: string,
-  displayLevel: DisplayLevel,
 ): Promise<AgentDetail> {
   const encodedAgentId = encodeURIComponent(agentId);
-  const [state, events, workItems] = await Promise.all([
+  const [state, conversation] = await Promise.all([
     getJson<AgentStateDto>(fetchImpl, baseUrl, `/agents/${encodedAgentId}/state`, { headers, timeoutMs: PROJECTION_READ_TIMEOUT_MS }),
-    fetchAgentEvents(baseUrl, fetchImpl, headers, agentId, { limit: 80, order: "desc", displayLevel }).catch(emptyEventPage),
-    // Return undefined on failure so projectAgent falls back to state.work_items.
-    // Returning [] would shadow the state endpoint's work_items (empty array is not nullish).
-    fetchAgentWorkItems(baseUrl, fetchImpl, headers, agentId, { limit: 50 }).catch(() => undefined),
+    getJson<ConversationSummaryResponse>(fetchImpl, baseUrl, `/agents/${encodedAgentId}/conversation?limit=50`, { headers, timeoutMs: PROJECTION_READ_TIMEOUT_MS }).catch(() => undefined),
   ]);
-  const transcriptEntriesById = await fetchTranscriptEntriesForEvents(baseUrl, fetchImpl, headers, agentId, events.events ?? []);
-  const briefRecordsById = await fetchBriefRecordsForEvents(baseUrl, fetchImpl, headers, agentId, events.events ?? []);
   const agent = projectAgent(
     { identity: state.agent?.identity ?? { agent_id: agentId } },
     state,
-    newestBriefFromEvents(events.events ?? [], briefRecordsById),
-    workItems,
   );
   return {
     agent,
     source: "http",
     timeline: [],
-    eventLogEpoch: events.event_log_epoch,
-    events: events.events ?? [],
-    briefRecordsById,
-    transcriptEntriesById,
-    eventCursorSeq: events.cursor_seq ?? undefined,
-    newestEventSeq: events.newest_seq ?? undefined,
-    oldestEventSeq: events.oldest_seq ?? undefined,
-    hasOlderEvents: events.has_older,
+    conversation,
   };
 }
 
@@ -202,15 +210,32 @@ async function fetchAgentState(
   fetchImpl: typeof fetch,
   headers: Record<string, string>,
   agentId: string,
+  signal?: AbortSignal,
 ): Promise<AgentSummary> {
   const encodedAgentId = encodeURIComponent(agentId);
   const state = await getJson<AgentStateDto>(
     fetchImpl,
     baseUrl,
     `/agents/${encodedAgentId}/state`,
-    { headers, timeoutMs: PROJECTION_READ_TIMEOUT_MS },
+    { headers, timeoutMs: PROJECTION_READ_TIMEOUT_MS, signal, cache: "no-store" },
   );
   return projectAgent({ identity: state.agent?.identity ?? { agent_id: agentId } }, state);
+}
+
+interface AgentListModelDto {
+  source?: "runtime_default" | "agent_override";
+  effective_model?: string;
+  runtime_default_model?: string;
+  active_model?: string | null;
+  override_reasoning_effort?: string | null;
+  override_service_tier?: string | null;
+  effective_service_tier?: string | null;
+}
+
+interface AgentRuntimeModelDto {
+  kind: string;
+  native?: AgentListModelDto | null;
+  acp?: AcpModelView | null;
 }
 
 interface AgentListEntryDto {
@@ -230,12 +255,13 @@ interface AgentListEntryDto {
   pending?: number;
   current_run_id?: string | null;
   waiting_reason?: unknown;
-  model?: {
-    source?: "runtime_default" | "agent_override";
-    effective_model?: string;
-    active_model?: string | null;
-    override_reasoning_effort?: string | null;
-  };
+  model?: AgentListModelDto;
+  execution_driver?: {
+    kind: "native" | "acp" | (string & {});
+    harness_profile?: string | null;
+    role?: string | null;
+  } | null;
+  runtime_model?: AgentRuntimeModelDto | null;
   active_workspace_entry?: {
     workspace_id?: string;
     workspace_alias?: string | null;
@@ -244,63 +270,57 @@ interface AgentListEntryDto {
     execution_root?: string;
     cwd?: string;
     projection_kind?: string;
-    access_mode?: string;
+    intent?: string | null;
+    exclusive?: boolean | null;
+    effective_access?: string | null;
+    access_mode?: string | null;
     projection_metadata?: {
       worktree_branch?: string;
       worktree_path?: string;
     };
   } | null;
+  attached_workspaces?: Array<{
+    workspace_id: string;
+    workspace_alias?: string | null;
+    workspace_anchor: string;
+    workspace_kind?: string | null;
+    repo_name?: string | null;
+  }>;
+  lifecycle_attachment?: AgentLifecycleAttachment;
+  direct_supervisor_agent_id?: string | null;
+  root_supervisor_agent_id?: string | null;
+  operator_attention?: OperatorAttention | null;
+  folded_subagent_count?: number;
 }
 
-type AgentStateDto = components["schemas"]["AgentStateSnapshotDto"];
+type AgentStateDto = components["schemas"]["AgentStateSnapshotDto"] & {
+  active_work_item_count?: number;
+  active_timer_count?: number;
+};
 type AgentDetailDto = components["schemas"]["AgentDetail"];
 type SlimWorkItemDto = components["schemas"]["SlimWorkItemDto"];
 type WorkItemDto = components["schemas"]["WorkItemRecord"];
 type WorkItemTransportDto = SlimWorkItemDto | WorkItemDto;
+export type BriefReadStateDto = components["schemas"]["BriefReadState"];
+type BriefReadStatesDto = components["schemas"]["BriefReadStates"];
+type MarkBriefReadResultDto = components["schemas"]["MarkBriefReadResult"];
 
 type BriefRecordDto = RuntimeBriefRecord;
 type AgentRosterSnapshotGeneratedDto = components["schemas"]["AgentRosterSnapshot"];
 
-export type EventPageResponseDto = components["schemas"]["EventsPageResponse"];
-type MeasuredEventPageResponseDto = EventPageResponseDto & { responseBytes?: number };
 export type AgentProjectionSnapshotDto = components["schemas"]["AgentProjectionSnapshot"];
 export type AgentRosterSnapshotDto = AgentRosterSnapshotGeneratedDto;
+/**
+ * Roster snapshot result carrying the runtime's projection-freshness marker:
+ * `projectionStale` is true when the runtime answered with the last good
+ * projection instead of a fresh build (`x-holon-projection-stale`).
+ */
+export interface AgentRosterSnapshotResult {
+  snapshot: AgentRosterSnapshotDto;
+  projectionStale: boolean;
+}
 type GeneratedStreamEventEnvelopeDto = components["schemas"]["StreamEventEnvelope"];
 export type StreamEventEnvelopeDto = Partial<GeneratedStreamEventEnvelopeDto>;
-type EventEnvelopeDto = StreamEventEnvelopeDto;
-
-function emptyEventPage(): EventPageResponseDto {
-  return {
-    events: [],
-    event_log_epoch: "",
-    has_older: false,
-    has_newer: false,
-    order: "desc",
-    limit: 0,
-  };
-}
-
-export interface AgentEventStreamSubscription {
-  close: () => void;
-}
-
-export interface AgentEventStreamOptions {
-  afterSeq?: number;
-  limit?: number;
-  onOpen?: () => void;
-  onActivity?: () => void;
-  onEvent: (event: StreamEventEnvelopeDto) => void;
-  onClose?: () => void;
-  onError?: (error: Error) => void;
-}
-
-export interface AgentEventPageOptions {
-  beforeSeq?: number;
-  afterSeq?: number;
-  limit?: number;
-  order?: "asc" | "desc";
-  displayLevel?: DisplayLevel;
-}
 
 interface RuntimeModelsDto {
   available_models?: Array<string | RuntimeAvailableModelDto>;
@@ -308,6 +328,8 @@ interface RuntimeModelsDto {
 }
 
 interface RuntimeAvailableModelDto {
+  parameter_contracts?: Array<{ name: string; allowed_values?: string[] }>;
+  resolved_capabilities?: { endpoint?: { accepted_parameters?: Array<{ name: string; allowed_values?: string[] }> } };
   model?: string;
   provider?: string;
   provider_family?: string;
@@ -323,6 +345,8 @@ interface RuntimeAvailableModelDto {
   policy?: {
     supported_parameters?: string[];
     reasoning_effort_options?: string[];
+    decision_capable?: boolean;
+    decision_protocol?: "jev" | "open_ai_compatible";
     capabilities?: {
       image_input?: boolean;
       image_generation?: boolean;
@@ -334,6 +358,7 @@ interface RuntimeAvailableModelDto {
 }
 
 interface ModelAvailabilityDto {
+  parameter_contracts?: Array<{ name: string; allowed_values?: string[] }>;
   model?: string;
   provider?: string;
   provider_family?: string;
@@ -344,9 +369,15 @@ interface ModelAvailabilityDto {
   unavailable_reason?: string;
   failure_kind?: string;
   failure_disposition?: "retryable" | "fail_fast";
+  resolved_capabilities?: {
+    endpoint?: { accepted_parameters?: Array<{ name: string; allowed_values?: string[] }> };
+    decision_capable?: boolean;
+  };
   policy?: {
     supported_parameters?: string[];
     reasoning_effort_options?: string[];
+    decision_capable?: boolean;
+    decision_protocol?: "jev" | "open_ai_compatible";
     capabilities?: {
       image_input?: boolean;
       image_generation?: boolean;
@@ -354,13 +385,20 @@ interface ModelAvailabilityDto {
       supports_reasoning?: boolean;
     };
   };
+  media?: {
+    view_image?: { call_selectable?: boolean };
+    generate_image?: { call_selectable?: boolean };
+  };
 }
 
 interface AgentModelStateDto {
+  runtime_default_model?: string;
   source?: "runtime_default" | "agent_override";
   effective_model?: string;
   active_model?: string | null;
   override_reasoning_effort?: string | null;
+  override_service_tier?: string | null;
+  effective_service_tier?: string | null;
 }
 
 interface AgentModelResponseDto {
@@ -402,6 +440,12 @@ interface RuntimeConfigResponseDto {
   runtime_surface?: RuntimeConfigSurfaceDto;
   results?: RuntimeConfigUpdateResultDto[];
   reload?: RuntimeConfigReloadStatusDto;
+  setup?: {
+    status: "ready" | "blocked";
+    default_model: string | null;
+    provider: string | null;
+    actions: string[];
+  };
 }
 
 interface RuntimeConfigReloadStatusDto {
@@ -412,10 +456,13 @@ interface RuntimeConfigReloadStatusDto {
 }
 
 interface RuntimeConfigSurfaceDto {
+  available_acp_harness_profiles?: string[];
+  default_acp_harness_profile?: string | null;
   model_default?: string;
   model_fallbacks?: string[];
   vision_default?: string | null;
   image_generation_default?: string | null;
+  decision?: RuntimeDecisionSurfaceDto;
   model_catalog?: string[];
   unknown_model_fallback_configured?: boolean;
   runtime_max_output_tokens?: number;
@@ -426,6 +473,58 @@ interface RuntimeConfigSurfaceDto {
   web_search?: RuntimeWebSearchSummaryDto;
   available_search_provider_kinds?: RuntimeWebSearchProviderKindSummaryDto[];
   web_search_providers?: RuntimeWebSearchProviderSummaryDto[];
+}
+
+interface RuntimeDecisionSurfaceDto {
+  enabled?: boolean;
+  model?: string | null;
+  protocol?: string | null;
+  provider?: string | null;
+  endpoint?: string | null;
+  route_provider?: string | null;
+  transport?: string | null;
+  decision_capable?: boolean;
+  credential_configured?: boolean;
+  available?: boolean;
+  unavailable_reason?: string | null;
+  local_onnx?: RuntimeDecisionLocalOnnxSurfaceDto;
+  tools?: RuntimeDecisionToolsSurfaceDto;
+}
+
+interface RuntimeDecisionLocalOnnxSurfaceDto {
+  enabled?: boolean;
+  preset?: string | null;
+  model_dir?: string | null;
+  variant?: string | null;
+  num_threads?: number | null;
+  checksum?: string | null;
+}
+
+interface RuntimeLocalOnnxPresetFileStatusDto {
+  name?: string;
+  path?: string;
+  sha256?: string;
+  present?: boolean;
+  verified?: boolean;
+}
+
+interface RuntimeLocalOnnxPresetStatusDto {
+  preset?: string;
+  directory?: string;
+  phase?: string;
+  complete?: boolean;
+  downloaded_bytes?: number;
+  bytes_total?: number | null;
+  retryable?: boolean;
+  cancellable?: boolean;
+  files?: RuntimeLocalOnnxPresetFileStatusDto[];
+}
+
+interface RuntimeDecisionToolsSurfaceDto {
+  enabled?: boolean;
+  max_calls_per_turn?: number;
+  timeout_ms?: number;
+  min_confidence_percent?: number;
 }
 
 interface RuntimeProviderSummaryDto {
@@ -441,11 +540,18 @@ interface RuntimeProviderSummaryDto {
   credential_external?: string;
   credential_configured?: boolean;
   configured_in_config?: boolean;
+  discovery?: RuntimeProviderDiscoveryDto | null;
+}
+
+interface RuntimeProviderDiscoveryDto {
+  kind?: string;
+  path?: string | null;
+  decoder?: string | null;
 }
 
 interface RuntimeConfigUpdateResultDto {
   key?: string;
-  effect?: "accepted_requires_restart" | "accepted_reload_scheduled" | "rejected";
+  effect?: NonNullable<RuntimeConfigState["results"]>[number]["effect"];
   reason?: string;
 }
 
@@ -454,6 +560,448 @@ interface CredentialProfileStatusDto {
   profile?: string;
   kind?: string;
   configured?: boolean;
+  has_material?: boolean;
+  has_username?: boolean;
+  has_password?: boolean;
+  has_oauth?: boolean;
+  field_keys?: string[];
+  header_keys?: string[];
+}
+
+function mapCredentialProfileStatus(dto: CredentialProfileStatusDto | undefined, fallbackProfile?: string, fallbackKind?: string): CredentialProfileStatus {
+  return {
+    profile: dto?.profile ?? fallbackProfile ?? "unknown",
+    kind: dto?.kind ?? fallbackKind ?? "unknown",
+    configured: dto?.configured ?? false,
+    hasMaterial: dto?.has_material ?? false,
+    hasUsername: dto?.has_username ?? false,
+    hasPassword: dto?.has_password ?? false,
+    hasOauth: dto?.has_oauth ?? false,
+    fieldKeys: dto?.field_keys ?? [],
+    headerKeys: dto?.header_keys ?? [],
+  };
+}
+
+type ConnectorDefinitionListDto = components["schemas"]["ConnectorDefinitionListResponse"];
+type ConnectorDefinitionShowDto = components["schemas"]["ConnectorDefinitionShowResponse"];
+type ConnectorDefinitionWriteDto = components["schemas"]["ConnectorDefinitionWriteResponse"];
+type ConnectorDefinitionRemoveDto = components["schemas"]["ConnectorDefinitionRemoveResponse"];
+type ConnectorSyncResponseDto = components["schemas"]["ConnectorSyncResponse"];
+type ConnectorCatalogListDto = components["schemas"]["ConnectorCatalogListResponse"];
+type ConnectorPackageInstallDto = components["schemas"]["ConnectorPackageInstallResponse"];
+type ConnectorPackageImportRequestDto = components["schemas"]["ConnectorPackageImportRequest"];
+type ConnectorPackageImportDto = components["schemas"]["ConnectorPackageImportResponse"];
+type ConnectorPackageListDto = components["schemas"]["ConnectorPackageListResponse"];
+type ConnectorPackageUninstallDto = components["schemas"]["ConnectorPackageUninstallResponse"];
+type ConnectorPackageSwitchRequestDto = components["schemas"]["ConnectorPackageSwitchRequest"];
+type ConnectorPackageSwitchDto = components["schemas"]["ConnectorPackageSwitchResponse"];
+type ConnectorPackageOAuthDeviceCapabilitiesDto =
+  components["schemas"]["ConnectorPackageOAuthDeviceCapabilitiesResponse"];
+type ConnectorPackageOAuthDeviceStartRequestDto =
+  components["schemas"]["ConnectorPackageOAuthDeviceStartRequest"];
+type ConnectorPackageOAuthDeviceStartResponseDto =
+  components["schemas"]["ConnectorPackageOAuthDeviceStartResponse"];
+type ConnectorPackageOAuthDeviceCancelResponseDto =
+  components["schemas"]["ConnectorPackageOAuthDeviceCancelResponse"];
+type ConnectorBindingWriteDto = components["schemas"]["ConnectorBindingWriteResponse"];
+type ConnectorBindingRemoveDto = components["schemas"]["ConnectorBindingRemoveResponse"];
+type AgentConnectorListDto = components["schemas"]["McpInstallationListResponse"];
+type AgentConnectorToolListDto = components["schemas"]["McpToolListResponse"];
+type InboxSubscriptionListDto = components["schemas"]["InboxMcpSubscriptionListResponse"];
+const RFC3339_TIMESTAMP_RE =
+  /^(\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(?:[Zz]|([+-])(\d{2}):(\d{2}))$/;
+
+export function parseRfc3339Timestamp(value: unknown): Date | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  const match = RFC3339_TIMESTAMP_RE.exec(trimmed);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  const offsetSign = match[8];
+  const offsetHours = match[9] ? Number(match[9]) : 0;
+  const offsetMinutes = match[10] ? Number(match[10]) : 0;
+  if (
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > 31 ||
+    hour > 23 ||
+    minute > 59 ||
+    second > 59 ||
+    offsetHours > 23 ||
+    offsetMinutes > 59
+  ) {
+    return null;
+  }
+  const calendarCheck = new Date(Date.UTC(year, month - 1, day));
+  if (
+    calendarCheck.getUTCFullYear() !== year ||
+    calendarCheck.getUTCMonth() !== month - 1 ||
+    calendarCheck.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  const milliseconds = match[7] ? Number(match[7].slice(0, 3).padEnd(3, "0")) : 0;
+  let epochMs = Date.UTC(year, month - 1, day, hour, minute, second, milliseconds);
+  if (offsetSign) {
+    const offsetMs = (offsetHours * 60 + offsetMinutes) * 60_000;
+    epochMs += offsetSign === "+" ? -offsetMs : offsetMs;
+  }
+  const parsed = new Date(epochMs);
+  return Number.isNaN(parsed.getTime()) ? null : parsed;
+}
+
+export function normalizeOptionalRfc3339Timestamp(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return parseRfc3339Timestamp(trimmed) ? trimmed : null;
+}
+
+type InboxWebhookListDto = components["schemas"]["InboxWebhookListResponse"];
+type InboxWebhookEnsureDto = components["schemas"]["InboxWebhookEnsureResponse"];
+type InboxWebhookRevokeDto = components["schemas"]["InboxWebhookRevokeResponse"];
+
+function mapConnectorSummary(dto: ConnectorDefinitionListDto["instances"][number]): ConnectorSummary {
+  return {
+    connectorId: dto.connector_id,
+    enabled: dto.enabled,
+    description: dto.description ?? null,
+    transport: dto.transport,
+    credentialProfile: dto.credential_profile ?? null,
+    envKeys: dto.env_keys ?? [],
+    minPollIntervalMs: dto.min_poll_interval_ms ?? null,
+    connectTimeoutMs: dto.connect_timeout_ms ?? null,
+    requestTimeoutMs: dto.request_timeout_ms ?? null,
+    closeTimeoutMs: dto.close_timeout_ms ?? null,
+    idleTtlSecs: dto.idle_ttl_secs ?? null,
+    hasCachedCatalog: dto.has_cached_catalog ?? false,
+    cachedToolCount: dto.cached_tool_count ?? 0,
+    cachedEventCount: dto.cached_event_count ?? 0,
+    bindingCount: dto.binding_count ?? 0,
+    ...(typeof dto.allow_launch === "boolean" ? { allowLaunch: dto.allow_launch } : {}),
+  };
+}
+
+function mapMcpConfigField(dto: {
+  name: string;
+  type: McpConfigFieldSpec["type"];
+  env: string;
+  required?: boolean;
+  values?: string[];
+  default?: string | null;
+}): McpConfigFieldSpec {
+  return {
+    name: dto.name,
+    type: dto.type,
+    env: dto.env,
+    required: dto.required ?? false,
+    ...(dto.values && dto.values.length > 0 ? { values: dto.values } : {}),
+    ...(dto.default !== undefined && dto.default !== null ? { default: dto.default } : {}),
+  };
+}
+
+function mapMcpCredentialSlot(dto: {
+  name: string;
+  sensitive: boolean;
+  env: string;
+  required?: boolean;
+}): McpCredentialSlotSpec {
+  return {
+    name: dto.name,
+    sensitive: dto.sensitive,
+    env: dto.env,
+    required: dto.required ?? true,
+  };
+}
+
+function mapMcpPackageSpec(dto: {
+  transport: string;
+  command: string;
+  args?: string[];
+  config?: Array<{
+    name: string;
+    type: McpConfigFieldSpec["type"];
+    env: string;
+    required?: boolean;
+    values?: string[];
+    default?: string | null;
+  }>;
+  credentials?: Array<{
+    name: string;
+    sensitive: boolean;
+    env: string;
+    required?: boolean;
+  }>;
+  permissions?: McpPermission[];
+}): McpPackageSpec {
+  return {
+    transport: dto.transport,
+    command: dto.command,
+    args: dto.args ?? [],
+    config: (dto.config ?? []).map(mapMcpConfigField),
+    credentials: (dto.credentials ?? []).map(mapMcpCredentialSlot),
+    permissions: dto.permissions ?? [],
+  };
+}
+
+function mapMcpLaunchPreview(dto: {
+  source: string;
+  package_id: string;
+  version: string;
+  origin: string;
+  command: string;
+  args?: string[];
+  config_mappings?: Array<{
+    name: string;
+    type: McpConfigFieldSpec["type"];
+    env: string;
+    required: boolean;
+    configured: boolean;
+    effective_value?: string | null;
+  }>;
+  credential_mappings?: Array<{
+    name: string;
+    env: string;
+    required: boolean;
+    credential_profile?: string | null;
+  }>;
+  permissions?: McpPermission[];
+  allow_launch: boolean;
+  execution_warning: string;
+}): McpPackageLaunchPreview {
+  return {
+    source: dto.source,
+    packageId: dto.package_id,
+    version: dto.version,
+    origin: dto.origin,
+    command: dto.command,
+    args: dto.args ?? [],
+    configMappings: (dto.config_mappings ?? []).map((item) => ({
+      name: item.name,
+      type: item.type,
+      env: item.env,
+      required: item.required,
+      configured: item.configured,
+      effectiveValue: item.effective_value ?? null,
+    })),
+    credentialMappings: (dto.credential_mappings ?? []).map((item) => ({
+      name: item.name,
+      env: item.env,
+      required: item.required,
+      credentialProfile: item.credential_profile ?? null,
+    })),
+    permissions: dto.permissions ?? [],
+    allowLaunch: dto.allow_launch,
+    executionWarning: dto.execution_warning,
+  };
+}
+
+function mapConnectorSyncRows(dto: ConnectorSyncResponseDto): ConnectorSyncRow[] {
+  return (dto.instances ?? []).map((row) => ({
+    connectorId: row.connector_id,
+    synced: row.synced,
+    ...(row.skipped_operations ? { skippedOperations: row.skipped_operations } : {}),
+    ...(row.error ? { error: { code: row.error.code, message: row.error.message } } : {}),
+  }));
+}
+
+function mapHttpAuth(auth: NonNullable<ConnectorPackageSwitchDto["from_http"]>) {
+  return { target: auth.target, authType: auth.auth_type, headers: auth.headers };
+}
+
+function mapInstalledConnectorPackage(
+  dto: ConnectorPackageListDto["packages"][number],
+): InstalledConnectorPackage {
+  return {
+    source: dto.source === "custom" ? "custom" : "official",
+    id: dto.id,
+    version: dto.version,
+    name: dto.name,
+    summary: dto.summary,
+    protocol: dto.protocol,
+    ...(dto.transport ? { transport: dto.transport } : {}),
+    baseUrl: dto.base_url,
+    ...(dto.api_schema ? { apiSchema: dto.api_schema } : {}),
+    authType: dto.auth_type,
+    ...(dto.http_auth ? { httpAuth: mapHttpAuth(dto.http_auth) } : {}),
+    capabilities: dto.capabilities ?? [],
+    ...(dto.mcp ? { mcp: mapMcpPackageSpec(dto.mcp) } : {}),
+    ...(dto.remote_mcp
+      ? {
+          remoteMcp: {
+            transport: dto.remote_mcp.transport,
+            permissions: dto.remote_mcp.permissions ?? [],
+          },
+        }
+      : {}),
+    files: dto.files,
+    installedAt: normalizeOptionalRfc3339Timestamp(dto.installed_at) ?? dto.installed_at ?? null,
+    lockError: dto.lock_error ?? null,
+  };
+}
+
+function mapConnectorCatalog(dto: ConnectorCatalogListDto): ConnectorCatalog {
+  return {
+    origin: dto.origin,
+    ...(dto.upgrade_notice ? { upgradeNotice: dto.upgrade_notice } : {}),
+    connectors: (dto.connectors ?? []).map((connector) => ({
+      id: connector.id,
+      name: connector.name,
+      summary: connector.summary,
+      ...(connector.icon_url ? { iconUrl: connector.icon_url } : {}),
+      ...(connector.categories?.length ? { categories: connector.categories } : {}),
+      latestVersion: connector.latest_version,
+      versions: (connector.versions ?? []).map((version) => ({
+        version: version.version,
+        protocol: version.protocol,
+        baseUrl: version.base_url,
+        ...(version.api_schema ? { apiSchema: version.api_schema } : {}),
+        authType: version.auth_type,
+        ...(version.http_auth ? { httpAuth: mapHttpAuth(version.http_auth) } : {}),
+        capabilities: version.capabilities ?? [],
+        ...(version.transport ? { transport: version.transport } : {}),
+        ...(version.command ? { command: version.command } : {}),
+        ...(version.args ? { args: version.args } : {}),
+        ...(version.config ? { config: version.config.map(mapMcpConfigField) } : {}),
+        ...(version.credentials
+          ? { credentials: version.credentials.map(mapMcpCredentialSlot) }
+          : {}),
+        ...(version.permissions ? { permissions: version.permissions } : {}),
+        ...(version.methods?.length ? { methods: version.methods } : {}),
+        operations: (version.operations ?? []).map((operation) => ({
+          method: operation.method,
+          path: operation.path,
+          operationId: operation.operation_id,
+        })),
+      })),
+    })),
+  };
+}
+
+function connectorSwitchRequestDto(request: ConnectorSwitchRequest): ConnectorPackageSwitchRequestDto {
+  return {
+    to: request.to ?? null,
+    latest: request.latest ?? false,
+    confirm: request.confirm ?? false,
+    confirm_target: request.confirmTarget ?? null,
+    confirm_auth: request.confirmAuth ?? null,
+    credential: request.credential ?? null,
+    allow_operations: request.allowOperations ?? [],
+    config: request.config ?? null,
+    confirm_command: request.confirmCommand ?? null,
+    confirm_args: request.confirmArgs ?? null,
+    confirm_permissions: request.confirmPermissions ?? [],
+    confirm_credentials: request.confirmCredentials ?? false,
+    confirm_bindings: request.confirmBindings ?? [],
+  };
+}
+
+function mapConnectorSwitchOperation(dto: {
+  method: string;
+  path: string;
+  parameters?: unknown;
+  request_body?: unknown;
+}) {
+  return {
+    method: dto.method,
+    path: dto.path,
+    parameters: dto.parameters,
+    requestBody: dto.request_body,
+  };
+}
+
+function mapConnectorPackageSwitch(dto: ConnectorPackageSwitchDto): ConnectorSwitchResult {
+  return {
+    committed: dto.committed,
+    diff: {
+      connectorId: dto.connector_id,
+      fromVersion: dto.from_version,
+      toVersion: dto.to_version,
+      targetChange: dto.target_change ?? null,
+      authChange: dto.auth_change ?? null,
+      ...(dto.schema_change
+        ? {
+            schemaChange: {
+              fromFile: dto.schema_change.from_file ?? null,
+              fromSha256: dto.schema_change.from_sha256 ?? null,
+              toFile: dto.schema_change.to_file ?? null,
+              toSha256: dto.schema_change.to_sha256 ?? null,
+            },
+          }
+        : {}),
+      ...(dto.tools_unknown ? { toolsUnknown: true } : {}),
+      ...(dto.from_http ? { fromHttp: mapHttpAuth(dto.from_http) } : {}),
+      ...(dto.to_http ? { toHttp: mapHttpAuth(dto.to_http) } : {}),
+      commandChange: dto.command_change
+        ? {
+            fromCommand: dto.command_change.from_command,
+            fromArgs: dto.command_change.from_args ?? [],
+            toCommand: dto.command_change.to_command,
+            toArgs: dto.command_change.to_args ?? [],
+          }
+        : null,
+      permissionsChange: dto.permissions_change
+        ? {
+            from: dto.permissions_change.from ?? [],
+            to: dto.permissions_change.to ?? [],
+            added: dto.permissions_change.added ?? [],
+            removed: dto.permissions_change.removed ?? [],
+          }
+        : null,
+      credentialSlotsChange: dto.credential_slots_change
+        ? {
+            from: dto.credential_slots_change.from ?? [],
+            to: dto.credential_slots_change.to ?? [],
+            added: dto.credential_slots_change.added ?? [],
+            removed: dto.credential_slots_change.removed ?? [],
+            mappingChanged: dto.credential_slots_change.mapping_changed ?? false,
+          }
+        : null,
+      configChange: dto.config_change
+        ? {
+            added: dto.config_change.added ?? [],
+            removed: dto.config_change.removed ?? [],
+            changed: dto.config_change.changed ?? [],
+          }
+        : null,
+      operationsAdded: (dto.operations_added ?? []).map(mapConnectorSwitchOperation),
+      operationsRemoved: (dto.operations_removed ?? []).map(mapConnectorSwitchOperation),
+      operationsChanged: (dto.operations_changed ?? []).map((change) => ({
+        operationId: change.operation_id,
+        fields: change.fields ?? [],
+        from: change.from ? mapConnectorSwitchOperation(change.from) : null,
+        to: change.to ? mapConnectorSwitchOperation(change.to) : null,
+      })),
+      newlyCoveredOperations: dto.newly_covered_operations ?? [],
+      grantsBecomingInert: dto.grants_becoming_inert ?? [],
+      bindings: (dto.bindings ?? []).map((binding) => ({
+        agentId: binding.agent_id,
+        tools: binding.tools ?? [],
+        wildcard: binding.wildcard,
+      })),
+    },
+    confirmationsRequired: dto.confirmations_required
+      ? {
+          target: dto.confirmations_required.target,
+          auth: dto.confirmations_required.auth,
+          credential: dto.confirmations_required.credential,
+          allowOperations: dto.confirmations_required.allow_operations ?? [],
+          ...(dto.confirmations_required.command ? { command: true } : {}),
+          ...(dto.confirmations_required.permissions?.length
+            ? { permissions: dto.confirmations_required.permissions }
+            : {}),
+          ...(dto.confirmations_required.credentials ? { credentials: true } : {}),
+          ...(dto.confirmations_required.bindings?.length
+            ? { bindings: dto.confirmations_required.bindings }
+            : {}),
+        }
+      : null,
+  };
 }
 
 interface CredentialListResponseDto {
@@ -496,6 +1044,7 @@ interface RuntimeWebSearchProviderSummaryDto {
   id?: string;
   kind?: string;
   base_url?: string;
+  engine_id?: string;
   credential_profile?: string;
   credential_configured?: boolean;
 }
@@ -506,7 +1055,7 @@ interface RuntimeWebSearchProviderKindSummaryDto {
 }
 
 interface RuntimeWebSearchProviderCapabilitiesDto {
-  auth?: "none" | "api_key" | "native_provider" | "self_hosted";
+  auth?: "none" | "api_key" | "api_key_optional" | "native_provider" | "self_hosted";
   cost_class?: "free" | "self_hosted" | "paid" | "provider_metered";
   quality_hint?: "html_fallback" | "keyword" | "semantic" | "research" | "native";
   supports_domain_filter?: boolean;
@@ -536,8 +1085,8 @@ interface SearchResponseDto {
 }
 
 interface SearchResultItemDto {
-  type?: "message";
-  result_type?: "message";
+  type?: string;
+  result_type?: string;
   agent_id?: string;
   source_ref?: string;
   title?: string;
@@ -552,6 +1101,7 @@ interface SearchResultItemDto {
   };
   locator?: {
     evidence_id?: string;
+    source_ref?: string;
     message_id?: string;
     turn_id?: string;
     task_id?: string;
@@ -690,6 +1240,7 @@ interface JobDto {
   phase?: string;
   summary?: string;
   error?: string | null;
+  result?: { reload_generation?: number } | null;
 }
 
 interface WorkspaceDirectoryEntryDto {
@@ -704,6 +1255,10 @@ interface WorkspaceDirectoryListingDto {
   type: string;
   path: string;
   workspace_id: string;
+  execution_root_id: string;
+  absolute_path: string;
+  kind: "directory";
+  root_kind: string;
   entries: WorkspaceDirectoryEntryDto[];
 }
 
@@ -711,6 +1266,10 @@ interface WorkspaceFileContentDto {
   type: string;
   path: string;
   workspace_id: string;
+  execution_root_id: string;
+  absolute_path: string;
+  kind: "file";
+  root_kind: string;
   size: number;
   mime_type: string;
   truncated: boolean;
@@ -728,12 +1287,33 @@ interface WorkspaceFileMetaDto {
   type: string;
   path: string;
   workspace_id: string;
+  execution_root_id: string;
+  absolute_path: string;
+  kind: "file";
+  root_kind: string;
   size: number;
   mime_type: string;
   truncated: boolean;
   modified?: number;
   line_count?: number;
   total_size?: number;
+}
+
+interface ResolveFileReferencesResponseDto {
+  results: Array<
+    | {
+        status: "resolved";
+        location: {
+          workspace_id: string;
+          execution_root_id: string;
+          path: string;
+          absolute_path: string;
+          kind: "file" | "directory";
+          root_kind: string;
+        };
+      }
+    | { status: "unresolved"; reason: string; message: string }
+  >;
 }
 
 interface ToolExecutionArtifactContentDto {
@@ -762,11 +1342,10 @@ export interface WorkspaceFileUrlOptions {
  */
 export function buildWorkspaceFileUrl(
   baseUrl: string | undefined,
-  workspaceId: string,
-  path: string,
-  executionRootId?: string,
+  location: WorkspaceFileLocation,
   options?: WorkspaceFileUrlOptions,
 ): string {
+  const { workspaceId, path, executionRootId } = location;
   const encodedPath = path.split("/").map(encodeURIComponent).join("/");
   const params = new URLSearchParams();
   if (options?.download) params.set("download", "true");
@@ -790,6 +1369,10 @@ function projectDirectoryListing(response: WorkspaceDirectoryListingDto): Worksp
     type: "directory",
     path: response.path,
     workspaceId: response.workspace_id,
+    executionRootId: response.execution_root_id,
+    absolutePath: response.absolute_path,
+    kind: response.kind,
+    rootKind: response.root_kind,
     entries: (response.entries ?? []).map(projectDirectoryEntry),
   };
 }
@@ -799,6 +1382,10 @@ function projectFileMeta(response: WorkspaceFileMetaDto): WorkspaceFileMeta {
     type: "file",
     path: response.path,
     workspaceId: response.workspace_id,
+    executionRootId: response.execution_root_id,
+    absolutePath: response.absolute_path,
+    kind: response.kind,
+    rootKind: response.root_kind,
     size: response.size,
     mimeType: response.mime_type,
     truncated: response.truncated,
@@ -808,10 +1395,17 @@ function projectFileMeta(response: WorkspaceFileMetaDto): WorkspaceFileMeta {
   };
 }
 
+/** Shared base for the main client, conversation streams, and file links. */
+export function resolveRuntimeApiBase(
+  config: Pick<RuntimeClientOptions, "mode" | "baseUrl">,
+): string | undefined {
+  const connectionMode = config.mode ?? (config.baseUrl ? "remote" : "local");
+  return connectionMode === "local" ? SAME_ORIGIN_API_BASE : normalizeBaseUrl(config.baseUrl);
+}
+
 export function createRuntimeClient(options: RuntimeClientOptions = {}) {
   const connectionMode = options.mode ?? (options.baseUrl ? "remote" : "local");
-  const defaultBaseUrl = connectionMode === "local" ? DEFAULT_DEV_API_BASE : undefined;
-  const baseUrl = normalizeBaseUrl(options.baseUrl ?? import.meta.env.VITE_HOLON_API_BASE ?? defaultBaseUrl);
+  const baseUrl = resolveRuntimeApiBase(options);
   const rawFetchImpl = options.fetchImpl ?? fetch;
   const fetchImpl = ((input: RequestInfo | URL, init?: RequestInit) =>
     rawFetchImpl(input, { ...init, credentials: "include" })) as typeof fetch;
@@ -819,6 +1413,46 @@ export function createRuntimeClient(options: RuntimeClientOptions = {}) {
   const hasToken = Boolean(options.token?.trim());
 
   return {
+    async getAgentAvatar(
+      agentId: string,
+      options: {
+        version?: string;
+        expression?: AgentAvatarExpression;
+        size?: 32 | 64 | 128 | 256 | 512;
+        signal?: AbortSignal;
+      } = {},
+    ): Promise<ApiBinaryResponse> {
+      if (!baseUrl) throw new Error("Agent avatars require a runtime connection.");
+      const query = new URLSearchParams({
+        version: options.version ?? AGENT_AVATAR_VERSION,
+        expression: options.expression ?? "neutral",
+        format: "png",
+        size: String(options.size ?? 128),
+      });
+      const path = `/agents/${encodeURIComponent(agentId)}/avatar?${query}`;
+      const controller = new AbortController();
+      const timeout = globalThis.setTimeout(() => controller.abort(), DEFAULT_REQUEST_TIMEOUT_MS);
+      const transport = new ApiClient({
+        baseUrl: new URL(`${baseUrl}/`, globalThis.location?.href ?? "http://localhost/"),
+        fetch: fetchImpl,
+        headers: requestHeaders,
+      });
+      try {
+        return await transport.requestBinary(path.slice(1), {
+          headers: { Accept: "image/png" },
+          signal: options.signal ? AbortSignal.any([controller.signal, options.signal]) : controller.signal,
+        });
+      } catch (error) {
+        if (error instanceof ApiHttpError) {
+          throw await httpRequestError("GET", path, {
+            status: error.status, headers: error.headers, json: async () => error.body,
+          });
+        }
+        throw error;
+      } finally {
+        globalThis.clearTimeout(timeout);
+      }
+    },
     async getBootstrap(): Promise<RuntimeBootstrap> {
       if (!baseUrl) {
         return buildDisconnectedBootstrap(undefined, "Holon API base URL is not configured.", connectionMode, hasToken);
@@ -832,7 +1466,47 @@ export function createRuntimeClient(options: RuntimeClientOptions = {}) {
         return buildDisconnectedBootstrap(baseUrl, message, connectionMode, hasToken, isAuthRequiredError(error));
       }
     },
-    async getCurrentUser(): Promise<CurrentUser | null> {
+    async getBriefReadStates(): Promise<BriefReadStatesDto> {
+      if (!baseUrl) {
+        throw new Error("Brief read state requires a runtime connection.");
+      }
+      return getJson<BriefReadStatesDto>(
+        fetchImpl,
+        baseUrl,
+        "/agents/brief-read-states",
+        { headers: requestHeaders, timeoutMs: PROJECTION_READ_TIMEOUT_MS },
+      );
+    },
+    async markBriefRead(agentId: string, readThroughEventSeq: number): Promise<MarkBriefReadResultDto> {
+      if (!baseUrl) {
+        throw new Error("Brief read state requires a runtime connection.");
+      }
+      return postJson<MarkBriefReadResultDto>(
+        fetchImpl,
+        baseUrl,
+        `/agents/${encodeURIComponent(agentId)}/brief-read-cursor`,
+        { read_through_event_seq: readThroughEventSeq },
+        requestHeaders,
+        { timeoutMs: USER_ACTION_TIMEOUT_MS },
+      );
+    },
+    // Fire-and-forget variant for page teardown: `keepalive` lets the browser
+    // deliver the POST after the page goes away, so the quiet-window debounce
+    // cannot lose an already-read boundary to a reload or close (#3851).
+    markBriefReadKeepalive(agentId: string, readThroughEventSeq: number): void {
+      if (!baseUrl) return;
+      void fetchImpl(`${baseUrl}/agents/${encodeURIComponent(agentId)}/brief-read-cursor`, {
+        method: "POST",
+        headers: {
+          Accept: "application/json",
+          "Content-Type": "application/json",
+          ...requestHeaders,
+        },
+        body: JSON.stringify({ read_through_event_seq: readThroughEventSeq }),
+        keepalive: true,
+      }).catch(() => undefined);
+    },
+    async getCurrentUser(options: { strict?: boolean } = {}): Promise<CurrentUser | null> {
       if (!baseUrl) {
         return null;
       }
@@ -846,59 +1520,130 @@ export function createRuntimeClient(options: RuntimeClientOptions = {}) {
           displayName: payload.display_name?.trim() ? payload.display_name : undefined,
           authMethod: payload.auth_method ?? "unknown",
         };
-      } catch {
+      } catch (error) {
+        if (options.strict) throw error;
         // The current user is advisory metadata for message attribution; auth
         // or connectivity failures leave it unset rather than failing the app.
         return null;
       }
     },
-    async getAgentDetail(agentId: string, displayLevel: DisplayLevel = "info"): Promise<AgentDetail> {
+    async getAgentDetail(agentId: string, _displayLevel: DisplayLevel = "info"): Promise<AgentDetail> {
       if (!baseUrl) {
         return disconnectedAgentDetail(agentId, "Holon API base URL is not configured.");
       }
 
       try {
-        return await fetchAgentDetail(baseUrl, fetchImpl, requestHeaders, agentId, displayLevel);
+        return await fetchAgentDetail(baseUrl, fetchImpl, requestHeaders, agentId);
       } catch (error) {
         if (isProjectionBusyError(error)) throw error;
         const message = error instanceof Error ? error.message : String(error);
         return disconnectedAgentDetail(agentId, message);
       }
     },
-    async getAgentState(agentId: string): Promise<AgentSummary> {
+    async getAgentState(agentId: string, signal?: AbortSignal): Promise<AgentSummary> {
       if (!baseUrl) {
-        return disconnectedAgentSummary(agentId, "Holon API base URL is not configured.");
+        throw new Error("Agent state requires a runtime connection.");
       }
-      try {
-        return await fetchAgentState(baseUrl, fetchImpl, requestHeaders, agentId);
-      } catch (error) {
-        if (isProjectionBusyError(error)) throw error;
-        const message = error instanceof Error ? error.message : String(error);
-        return disconnectedAgentSummary(agentId, message);
-      }
+      // Failures propagate instead of returning a synthetic disconnected
+      // summary: a fabricated summary would overwrite the last-known-good
+      // roster row and detail agent held in the store.
+      return fetchAgentState(baseUrl, fetchImpl, requestHeaders, agentId, signal);
     },
-    async getAgentWorkItems(agentId: string, options: { limit?: number } = {}): Promise<WorkItemSummary[]> {
+    async getAgentIdentity(agentId: string, signal?: AbortSignal): Promise<AgentDetailDto> {
+      if (!baseUrl) throw new Error("Agent identity requires a runtime connection.");
+      return getJson<AgentDetailDto>(
+        fetchImpl, baseUrl, `/control/agents/${encodeURIComponent(agentId)}/detail`,
+        { headers: requestHeaders, timeoutMs: PROJECTION_READ_TIMEOUT_MS, signal, cache: "no-store" },
+      );
+    },
+    async listAgentSubagents(
+      agentId: string,
+      options: { filter?: "folded" | "active" | "all"; limit?: number; cursor?: string; signal?: AbortSignal } = {},
+    ): Promise<SubagentListPageResult> {
+      if (!baseUrl) {
+        return { subagents: [], nextCursor: null, limit: options.limit ?? 20 };
+      }
+      const params = new URLSearchParams();
+      if (options.filter) params.set("filter", options.filter);
+      if (options.limit !== undefined) params.set("limit", String(options.limit));
+      if (options.cursor) params.set("cursor", options.cursor);
+      const query = params.toString();
+      const response = await getJson<components["schemas"]["SubagentListPage"]>(
+        fetchImpl,
+        baseUrl,
+        `/agents/${encodeURIComponent(agentId)}/subagents${query ? `?${query}` : ""}`,
+        { headers: requestHeaders, timeoutMs: PROJECTION_READ_TIMEOUT_MS, signal: options.signal, cache: "no-store" },
+      );
+      const subagents: SubagentSummary[] = (response.subagents ?? []).map((item) => ({
+        agentId: item.identity.agent_id,
+        name: item.identity.name ?? undefined,
+        canRename: item.identity.can_rename,
+        incarnation: item.identity.incarnation,
+        directSupervisorAgentId: item.direct_supervisor_agent_id ?? null,
+        status: item.status,
+        posture: item.scheduling_posture.posture,
+        postureReason: item.scheduling_posture.reason,
+        updatedAt: item.updated_at,
+        latestBriefPreview: item.latest_brief?.preview || undefined,
+      }));
+      return {
+        subagents,
+        nextCursor: response.next_cursor ?? null,
+        limit: response.limit,
+      };
+    },
+    async getAgentWorkItems(agentId: string, options: { limit?: number; status?: "all" | "active" | "terminal"; signal?: AbortSignal; incarnation?: number } = {}): Promise<WorkItemSummary[]> {
       if (!baseUrl) {
         return [];
       }
       const workItems = await fetchAgentWorkItems(baseUrl, fetchImpl, requestHeaders, agentId, options);
       return projectWorkItems(workItems);
     },
-    async getAgentWorkItem(agentId: string, workItemId: string): Promise<WorkItemSummary | undefined> {
+    async getAgentWorkItem(
+      agentId: string,
+      workItemId: string,
+      options: { incarnation?: number; signal?: AbortSignal } = {},
+    ): Promise<WorkItemSummary | undefined> {
       if (!baseUrl || !workItemId) {
         return undefined;
       }
-      const workItem = await fetchAgentWorkItem(baseUrl, fetchImpl, requestHeaders, agentId, workItemId);
+      const workItem = await fetchAgentWorkItem(baseUrl, fetchImpl, requestHeaders, agentId, workItemId, options);
       return projectWorkItem(workItem);
     },
-    async getAgentEvents(
-      agentId: string,
-      options: AgentEventPageOptions = {},
-    ): Promise<MeasuredEventPageResponseDto> {
+    async getAgentTimers(agentId: string, options: { status?: "active" | "terminal"; limit?: number; incarnation?: number; signal?: AbortSignal } = {}): Promise<components["schemas"]["TimerRecord"][]> {
       if (!baseUrl) {
-        return emptyEventPage();
+        return [];
       }
-      return fetchAgentEvents(baseUrl, fetchImpl, requestHeaders, agentId, options);
+      const limit = options.limit ?? 50;
+      const status = options.status ?? "active";
+      return getJson<components["schemas"]["TimerRecord"][]>(
+        fetchImpl,
+        baseUrl,
+        `/agents/${encodeURIComponent(agentId)}/timers?status=${status}&limit=${encodeURIComponent(limit)}`,
+        { timeoutMs: OPTIONAL_DETAIL_TIMEOUT_MS, ...identityFencedGetOptions(requestHeaders, agentId, options) },
+      );
+    },
+    async editAgentTimerContent(agentId: string, timerId: string, patch: components["schemas"]["TimerContentPatch"]): Promise<components["schemas"]["TimerRecord"]> {
+      if (!baseUrl) throw new Error("Timer control requires a runtime connection.");
+      return patchJson<components["schemas"]["TimerRecord"]>(
+        fetchImpl,
+        baseUrl,
+        `/control/agents/${encodeURIComponent(agentId)}/timers/${encodeURIComponent(timerId)}`,
+        patch,
+        requestHeaders,
+      );
+    },
+    async controlAgentTimer(agentId: string, timerId: string, action: "pause" | "resume" | "cancel"): Promise<components["schemas"]["TimerRecord"]> {
+      if (!baseUrl) {
+        throw new Error("Timer control requires a runtime connection.");
+      }
+      return postJson<components["schemas"]["TimerRecord"]>(
+        fetchImpl,
+        baseUrl,
+        `/control/agents/${encodeURIComponent(agentId)}/timers/${encodeURIComponent(timerId)}/${action}`,
+        {},
+        requestHeaders,
+      );
     },
     async getAgentProjectionSnapshot(agentId: string): Promise<AgentProjectionSnapshotDto | null> {
       if (!baseUrl) {
@@ -912,16 +1657,20 @@ export function createRuntimeClient(options: RuntimeClientOptions = {}) {
       );
     },
     /** Authoritative roster snapshot owned by the embedded daemon contract. */
-    async getAgentRosterSnapshot(): Promise<AgentRosterSnapshotDto> {
+    async getAgentRosterSnapshot(): Promise<AgentRosterSnapshotResult> {
       if (!baseUrl) {
         throw new Error("The authoritative roster snapshot requires a runtime connection.");
       }
-      return getJson<AgentRosterSnapshotDto>(
+      const { value, responseHeaders } = await getJsonWithResponseBytes<AgentRosterSnapshotDto>(
         fetchImpl,
         baseUrl,
         "/agents/snapshot",
         { headers: requestHeaders, timeoutMs: PROJECTION_READ_TIMEOUT_MS },
       );
+      return {
+        snapshot: value,
+        projectionStale: responseHeaders.get("x-holon-projection-stale") === "true",
+      };
     },
     async getAgentMessagesBatch(agentId: string, messageIds: string[]): Promise<AgentMessagesBatchGetResponseDto> {
       if (!baseUrl || !messageIds.length) {
@@ -955,7 +1704,11 @@ export function createRuntimeClient(options: RuntimeClientOptions = {}) {
       }
       return fetchBriefRecordsById(baseUrl, fetchImpl, requestHeaders, agentId, briefIds);
     },
-    async getToolExecution(agentId: string, toolExecutionId: string): Promise<RuntimeToolExecutionRecord> {
+    async getToolExecution(
+      agentId: string,
+      toolExecutionId: string,
+      options: { incarnation?: number; signal?: AbortSignal } = {},
+    ): Promise<RuntimeToolExecutionRecord> {
       if (!baseUrl) {
         throw new Error("Holon API base URL is not configured.");
       }
@@ -963,10 +1716,14 @@ export function createRuntimeClient(options: RuntimeClientOptions = {}) {
         fetchImpl,
         baseUrl,
         `/agents/${encodeURIComponent(agentId)}/tool-executions/${encodeURIComponent(toolExecutionId)}`,
-        { headers: requestHeaders },
+        identityFencedGetOptions(requestHeaders, agentId, options),
       );
     },
-    async getTaskOutput(agentId: string, taskId: string): Promise<RuntimeTaskOutputResult> {
+    async getTaskOutput(
+      agentId: string,
+      taskId: string,
+      options: { incarnation?: number; signal?: AbortSignal } = {},
+    ): Promise<RuntimeTaskOutputResult> {
       if (!baseUrl) {
         throw new Error("Holon API base URL is not configured.");
       }
@@ -974,10 +1731,14 @@ export function createRuntimeClient(options: RuntimeClientOptions = {}) {
         fetchImpl,
         baseUrl,
         `/agents/${encodeURIComponent(agentId)}/tasks/${encodeURIComponent(taskId)}/output?block=false`,
-        { timeoutMs: OPTIONAL_DETAIL_TIMEOUT_MS, headers: requestHeaders },
+        { timeoutMs: OPTIONAL_DETAIL_TIMEOUT_MS, ...identityFencedGetOptions(requestHeaders, agentId, options) },
       );
     },
-    async getTaskStatus(agentId: string, taskId: string): Promise<TaskStatusSnapshot> {
+    async getTaskStatus(
+      agentId: string,
+      taskId: string,
+      options: { incarnation?: number; signal?: AbortSignal } = {},
+    ): Promise<TaskStatusSnapshot> {
       if (!baseUrl) {
         throw new Error("Holon API base URL is not configured.");
       }
@@ -985,8 +1746,19 @@ export function createRuntimeClient(options: RuntimeClientOptions = {}) {
         fetchImpl,
         baseUrl,
         `/agents/${encodeURIComponent(agentId)}/tasks/${encodeURIComponent(taskId)}`,
-        { timeoutMs: OPTIONAL_DETAIL_TIMEOUT_MS, headers: requestHeaders },
+        { timeoutMs: OPTIONAL_DETAIL_TIMEOUT_MS, ...identityFencedGetOptions(requestHeaders, agentId, options) },
       );
+    },
+    async getAgentRecentTasks(
+      agentId: string,
+      options: { incarnation?: number; signal?: AbortSignal } = {},
+    ): Promise<TaskSummary[]> {
+      if (!baseUrl) throw new Error("Task history requires a runtime connection.");
+      const tasks = await getJson<NonNullable<AgentStateDto["tasks"]>>(
+        fetchImpl, baseUrl, `/agents/${encodeURIComponent(agentId)}/tasks?status=terminal&limit=20`,
+        { timeoutMs: OPTIONAL_DETAIL_TIMEOUT_MS, ...identityFencedGetOptions(requestHeaders, agentId, options) },
+      );
+      return projectTasks(tasks).slice(0, 20);
     },
     async getModels(): Promise<RuntimeModelCatalog> {
       if (!baseUrl) {
@@ -1008,6 +1780,7 @@ export function createRuntimeClient(options: RuntimeClientOptions = {}) {
         "/models/refresh",
         {},
         requestHeaders,
+        { timeoutMs: MODEL_REFRESH_TIMEOUT_MS },
       );
       return {
         source: "http",
@@ -1101,15 +1874,26 @@ export function createRuntimeClient(options: RuntimeClientOptions = {}) {
       }
       return jobId;
     },
-    async createAgentFromTemplate(agentId: string, template: string): Promise<void> {
+    async createAgentFromTemplate(
+      agentId: string,
+      template?: string,
+      name?: string,
+      initialResponseLanguage?: string,
+      driver?: AgentDriverOverride,
+    ): Promise<import("./agent-creation").AgentCreateResponse> {
       if (!baseUrl) {
         throw new Error("Holon API base URL is not configured.");
       }
-      await postJson<unknown>(
+      return postJson<import("./agent-creation").AgentCreateResponse>(
         fetchImpl,
         baseUrl,
         `/control/agents/${encodeURIComponent(agentId)}/create`,
-        { template },
+        {
+          ...(template === undefined ? {} : { template }),
+          ...(name === undefined ? {} : { name }),
+          ...(initialResponseLanguage === undefined ? {} : { initial_response_language: initialResponseLanguage }),
+          ...creationDriverFields(driver),
+        },
         requestHeaders,
       );
     },
@@ -1205,6 +1989,64 @@ export function createRuntimeClient(options: RuntimeClientOptions = {}) {
       const response = await patchJson<RuntimeConfigResponseDto>(fetchImpl, baseUrl, "/control/runtime/config", { updates }, requestHeaders, { timeoutMs: CONFIG_UPDATE_TIMEOUT_MS });
       return projectRuntimeConfigState(response);
     },
+    async downloadLocalOnnxPreset(preset: string): Promise<RuntimeLocalOnnxPresetStatus> {
+      if (!baseUrl) {
+        throw new Error("Holon API base URL is not configured.");
+      }
+      const response = await postJson<RuntimeLocalOnnxPresetStatusDto>(
+        fetchImpl,
+        baseUrl,
+        `/control/runtime/decision/local-onnx/preset/${encodeURIComponent(preset)}`,
+        {},
+        requestHeaders,
+        { timeoutMs: CONFIG_UPDATE_TIMEOUT_MS },
+      );
+      return {
+        preset: response.preset ?? preset,
+        directory: response.directory ?? "",
+        phase: response.phase ?? (response.complete ? "complete" : "missing"),
+        complete: response.complete ?? false,
+        downloadedBytes: response.downloaded_bytes ?? 0,
+        bytesTotal: response.bytes_total ?? undefined,
+        retryable: response.retryable ?? true,
+        cancellable: response.cancellable ?? false,
+        files: (response.files ?? []).map((file) => ({
+          name: file.name ?? "",
+          path: file.path ?? "",
+          sha256: file.sha256 ?? "",
+          present: file.present ?? false,
+          verified: file.verified ?? false,
+        })),
+      };
+    },
+    async cancelLocalOnnxPreset(preset: string): Promise<RuntimeLocalOnnxPresetStatus> {
+      if (!baseUrl) {
+        throw new Error("Holon API base URL is not configured.");
+      }
+      const response = await deleteJson<RuntimeLocalOnnxPresetStatusDto>(
+        fetchImpl,
+        baseUrl,
+        `/control/runtime/decision/local-onnx/preset/${encodeURIComponent(preset)}`,
+        requestHeaders,
+      );
+      return {
+        preset: response.preset ?? preset,
+        directory: response.directory ?? "",
+        phase: response.phase ?? (response.complete ? "complete" : "missing"),
+        complete: response.complete ?? false,
+        downloadedBytes: response.downloaded_bytes ?? 0,
+        bytesTotal: response.bytes_total ?? undefined,
+        retryable: response.retryable ?? true,
+        cancellable: response.cancellable ?? false,
+        files: (response.files ?? []).map((file) => ({
+          name: file.name ?? "",
+          path: file.path ?? "",
+          sha256: file.sha256 ?? "",
+          present: file.present ?? false,
+          verified: file.verified ?? false,
+        })),
+      };
+    },
     async listCredentials(): Promise<CredentialStoreState> {
       if (!baseUrl) {
         return { profiles: [] };
@@ -1212,34 +2054,36 @@ export function createRuntimeClient(options: RuntimeClientOptions = {}) {
       try {
         const response = await getJson<CredentialListResponseDto>(fetchImpl, baseUrl, "/control/runtime/credentials", { headers: requestHeaders });
         return {
-          profiles: (response.profiles ?? []).map((p) => ({
-            profile: p.profile ?? "unknown",
-            kind: p.kind ?? "unknown",
-            configured: p.configured ?? false,
-          })),
+          profiles: (response.profiles ?? []).map((p) => mapCredentialProfileStatus(p)),
         };
       } catch (error) {
         return { profiles: [], error: error instanceof Error ? error.message : String(error) };
       }
     },
-    async setCredential(profile: string, kind: string, material: string): Promise<CredentialMutationResult> {
+    async setCredential(
+      profile: string,
+      kind: string,
+      material: string,
+      options?: SetCredentialOptions,
+    ): Promise<CredentialMutationResult> {
       if (!baseUrl) {
         throw new Error("Holon API base URL is not configured.");
       }
+      const payload: Record<string, unknown> = { kind, material };
+      if (options?.username !== undefined) payload.username = options.username;
+      if (options?.password !== undefined) payload.password = options.password;
+      if (options?.fields && Object.keys(options.fields).length > 0) payload.fields = options.fields;
+      if (options?.headers && Object.keys(options.headers).length > 0) payload.headers = options.headers;
       const response = await putJson<SetCredentialResponseDto>(
         fetchImpl,
         baseUrl,
         `/control/runtime/credentials/${encodeURIComponent(profile)}`,
-        { kind, material },
+        payload,
         requestHeaders,
         { timeoutMs: CONTROL_MUTATION_TIMEOUT_MS },
       );
       return {
-        profile: {
-          profile: response.profile?.profile ?? profile,
-          kind: response.profile?.kind ?? kind,
-          configured: response.profile?.configured ?? true,
-        },
+        profile: mapCredentialProfileStatus(response.profile, profile, kind),
         reloadGeneration: response.reload_generation ?? 0,
       };
     },
@@ -1257,6 +2101,635 @@ export function createRuntimeClient(options: RuntimeClientOptions = {}) {
       );
       return {
         reloadGeneration: response.reload_generation ?? 0,
+      };
+    },
+    async listConnectors(): Promise<ConnectorSummary[]> {
+      if (!baseUrl) {
+        return [];
+      }
+      const response = await getJson<ConnectorDefinitionListDto>(
+        fetchImpl,
+        baseUrl,
+        "/control/connectors",
+        { headers: requestHeaders, timeoutMs: USER_ACTION_TIMEOUT_MS },
+      );
+      return (response.instances ?? []).map(mapConnectorSummary);
+    },
+    async getConnector(connectorId: string): Promise<ConnectorDetail> {
+      if (!baseUrl) {
+        throw new Error("Holon API base URL is not configured.");
+      }
+      const response = await getJson<ConnectorDefinitionShowDto>(
+        fetchImpl,
+        baseUrl,
+        `/control/connectors/${encodeURIComponent(connectorId)}`,
+        { headers: requestHeaders, timeoutMs: USER_ACTION_TIMEOUT_MS },
+      );
+      return {
+        instance: mapConnectorSummary(response.instance),
+        definition: response.definition as unknown as ConnectorDefinitionConfig,
+        bindings: (response.bindings ?? []).map((binding) => ({
+          agentId: binding.agent_id,
+          tools: binding.tools ?? [],
+          events: (binding.events ?? []).map((event) => ({
+            eventName: event.event_name,
+            allowedArgumentKeys: event.allowed_argument_keys ?? [],
+            allowedArguments: event.allowed_arguments ?? {},
+            allowedDelivery: event.allowed_delivery ?? [],
+          })),
+          ...(binding.source ? { source: binding.source } : {}),
+          ...(binding.access_scope ? { accessScope: binding.access_scope } : {}),
+        })),
+        catalog: response.catalog
+          ? {
+              synced: response.catalog.synced,
+              syncedAt: response.catalog.synced_at ?? null,
+              serverName: response.catalog.server_name ?? null,
+              serverVersion: response.catalog.server_version ?? null,
+              tools: (response.catalog.tools ?? []).map((tool) => ({
+                name: tool.name,
+                description: tool.description ?? null,
+              })),
+              events: (response.catalog.events ?? []).map((event) => ({
+                name: event.name,
+                description: event.description ?? null,
+              })),
+              eventsEnumerated: response.catalog.events_enumerated,
+            }
+          : null,
+        ...(response.launch_preview
+          ? { launchPreview: mapMcpLaunchPreview(response.launch_preview) }
+          : {}),
+        ...(response.launch_preview_error
+          ? { launchPreviewError: response.launch_preview_error }
+          : {}),
+      };
+    },
+    async putConnector(
+      connectorId: string,
+      definition: ConnectorDefinitionConfig,
+    ): Promise<ConnectorSummary> {
+      if (!baseUrl) {
+        throw new Error("Holon API base URL is not configured.");
+      }
+      const response = await putJson<ConnectorDefinitionWriteDto>(
+        fetchImpl,
+        baseUrl,
+        `/control/connectors/${encodeURIComponent(connectorId)}`,
+        definition as unknown as Record<string, unknown>,
+        requestHeaders,
+        { timeoutMs: CONTROL_MUTATION_TIMEOUT_MS },
+      );
+      return mapConnectorSummary(response);
+    },
+    async setConnectorEnabled(
+      connectorId: string,
+      enabled: boolean,
+    ): Promise<ConnectorSummary> {
+      if (!baseUrl) {
+        throw new Error("Holon API base URL is not configured.");
+      }
+      const response = await putJson<ConnectorDefinitionWriteDto>(
+        fetchImpl,
+        baseUrl,
+        `/control/connectors/${encodeURIComponent(connectorId)}/enabled`,
+        { enabled },
+        requestHeaders,
+        { timeoutMs: CONTROL_MUTATION_TIMEOUT_MS },
+      );
+      return mapConnectorSummary(response);
+    },
+    async setConnectorLaunchApproval(
+      connectorId: string,
+      allowLaunch: boolean,
+    ): Promise<ConnectorSummary> {
+      if (!baseUrl) {
+        throw new Error("Holon API base URL is not configured.");
+      }
+      const response = await putJson<ConnectorDefinitionWriteDto>(
+        fetchImpl,
+        baseUrl,
+        `/control/connectors/${encodeURIComponent(connectorId)}/launch-approval`,
+        { allow_launch: allowLaunch },
+        requestHeaders,
+        { timeoutMs: CONTROL_MUTATION_TIMEOUT_MS },
+      );
+      return mapConnectorSummary(response);
+    },
+    async deleteConnector(connectorId: string): Promise<ConnectorRemoveResult> {
+      if (!baseUrl) {
+        throw new Error("Holon API base URL is not configured.");
+      }
+      const response = await deleteJson<ConnectorDefinitionRemoveDto>(
+        fetchImpl,
+        baseUrl,
+        `/control/connectors/${encodeURIComponent(connectorId)}`,
+        null,
+        requestHeaders,
+        { timeoutMs: CONTROL_MUTATION_TIMEOUT_MS },
+      );
+      return {
+        connectorId: response.connector_id,
+        removed: response.removed,
+        removedBindings: response.removed_bindings,
+      };
+    },
+    async syncConnectors(connectorId?: string): Promise<ConnectorSyncRow[]> {
+      if (!baseUrl) {
+        throw new Error("Holon API base URL is not configured.");
+      }
+      const response = await postJson<ConnectorSyncResponseDto>(
+        fetchImpl,
+        baseUrl,
+        "/control/connectors",
+        connectorId ? { connector_id: connectorId } : {},
+        requestHeaders,
+        { timeoutMs: MODEL_REFRESH_TIMEOUT_MS },
+      );
+      return mapConnectorSyncRows(response);
+    },
+    async getConnectorCatalog(id?: string): Promise<ConnectorCatalog> {
+      if (!baseUrl) {
+        throw new Error("Holon API base URL is not configured.");
+      }
+      const query = id ? `?id=${encodeURIComponent(id)}` : "";
+      const response = await getJson<ConnectorCatalogListDto>(
+        fetchImpl,
+        baseUrl,
+        `/control/connector-packages/catalog${query}`,
+        { headers: requestHeaders, timeoutMs: MODEL_REFRESH_TIMEOUT_MS },
+      );
+      return mapConnectorCatalog(response);
+    },
+    async getConnectorCatalogIcon(
+      connectorId: string,
+      options: { signal?: AbortSignal } = {},
+    ): Promise<ApiBinaryResponse> {
+      if (!baseUrl) {
+        throw new Error("Holon API base URL is not configured.");
+      }
+      const path = `/control/connector-packages/catalog/${encodeURIComponent(connectorId)}/icon`;
+      const controller = new AbortController();
+      const timeout = globalThis.setTimeout(() => controller.abort(), DEFAULT_REQUEST_TIMEOUT_MS);
+      const transport = new ApiClient({
+        baseUrl: new URL(`${baseUrl}/`, globalThis.location?.href ?? "http://localhost/"),
+        fetch: fetchImpl,
+        headers: requestHeaders,
+      });
+      try {
+        return await transport.requestBinary(path.slice(1), {
+          headers: { Accept: "image/png" },
+          signal: options.signal ? AbortSignal.any([controller.signal, options.signal]) : controller.signal,
+        });
+      } catch (error) {
+        if (error instanceof ApiHttpError) {
+          throw await httpRequestError("GET", path, {
+            status: error.status, headers: error.headers, json: async () => error.body,
+          });
+        }
+        throw error;
+      } finally {
+        globalThis.clearTimeout(timeout);
+      }
+    },
+    async installConnectorPackage(input: {
+      id: string;
+      version?: string;
+    }): Promise<ConnectorPackageInstallResult> {
+      if (!baseUrl) {
+        throw new Error("Holon API base URL is not configured.");
+      }
+      const response = await postJson<ConnectorPackageInstallDto>(
+        fetchImpl,
+        baseUrl,
+        "/control/connector-packages/install",
+        { id: input.id, version: input.version ?? null },
+        requestHeaders,
+        { timeoutMs: MODEL_REFRESH_TIMEOUT_MS },
+      );
+      return { ...mapInstalledConnectorPackage(response), outcome: response.outcome };
+    },
+    async listConnectorPackages(): Promise<InstalledConnectorPackage[]> {
+      if (!baseUrl) {
+        return [];
+      }
+      const response = await getJson<ConnectorPackageListDto>(
+        fetchImpl,
+        baseUrl,
+        "/control/connector-packages",
+        { headers: requestHeaders, timeoutMs: USER_ACTION_TIMEOUT_MS },
+      );
+      return (response.packages ?? []).map(mapInstalledConnectorPackage);
+    },
+    async importConnectorPackage(
+      input: ConnectorPackageImportInput,
+    ): Promise<ConnectorPackageImportResult> {
+      if (!baseUrl) {
+        throw new Error("Holon API base URL is not configured.");
+      }
+      const request: ConnectorPackageImportRequestDto = {
+        id: input.id,
+        version: input.version,
+        baseUrl: input.baseUrl,
+        authType: input.authType,
+        ...(input.entrance === "url" ? { url: input.url ?? null } : { document: input.document ?? null }),
+        ...(input.name ? { name: input.name } : { name: null }),
+        ...(input.summary ? { summary: input.summary } : { summary: null }),
+      };
+      const response = await postJson<ConnectorPackageImportDto>(
+        fetchImpl,
+        baseUrl,
+        "/control/connector-packages/import",
+        request,
+        requestHeaders,
+        { timeoutMs: CONTROL_MUTATION_TIMEOUT_MS },
+      );
+      return { ...mapInstalledConnectorPackage(response), outcome: response.outcome };
+    },
+    async uninstallConnectorPackage(
+      source: string,
+      id: string,
+      version: string,
+    ): Promise<ConnectorPackageUninstallResult> {
+      if (!baseUrl) {
+        throw new Error("Holon API base URL is not configured.");
+      }
+      const response = await deleteJson<ConnectorPackageUninstallDto>(
+        fetchImpl,
+        baseUrl,
+        `/control/connector-packages/${encodeURIComponent(source)}/${encodeURIComponent(id)}/${encodeURIComponent(version)}`,
+        null,
+        requestHeaders,
+        { timeoutMs: CONTROL_MUTATION_TIMEOUT_MS },
+      );
+      return {
+        source: response.source,
+        id: response.id,
+        version: response.version,
+        removed: response.removed,
+      };
+    },
+    async getConnectorPackageOAuthDeviceCapabilities(
+      source: string,
+      id: string,
+      version: string,
+      options: { signal?: AbortSignal } = {},
+    ): Promise<ConnectorPackageOAuthDeviceCapabilities> {
+      if (!baseUrl) {
+        return { supported: false };
+      }
+      const response = await getJson<ConnectorPackageOAuthDeviceCapabilitiesDto>(
+        fetchImpl,
+        baseUrl,
+        `/control/connector-packages/${encodeURIComponent(source)}/${encodeURIComponent(id)}/${encodeURIComponent(version)}/oauth/device`,
+        {
+          headers: requestHeaders,
+          timeoutMs: MODEL_REFRESH_TIMEOUT_MS,
+          signal: options.signal,
+        },
+      );
+      return {
+        supported: Boolean(response.supported),
+        issuer: response.issuer ?? null,
+        scopesSupported: response.scopes_supported ?? undefined,
+        defaultScopes: response.default_scopes ?? undefined,
+        defaultRegistrationRedirectUri: response.default_registration_redirect_uri ?? null,
+      };
+    },
+    async startConnectorPackageOAuthDeviceLogin(
+      source: string,
+      id: string,
+      version: string,
+      input: ConnectorPackageOAuthDeviceStartInput,
+    ): Promise<ConnectorPackageOAuthDeviceStartResult> {
+      if (!baseUrl) {
+        throw new Error("Holon API base URL is not configured.");
+      }
+      const request: ConnectorPackageOAuthDeviceStartRequestDto = {
+        profile: input.profile,
+        scopes: input.scopes ?? [],
+        registration_redirect_uri: input.registrationRedirectUri?.trim() || null,
+      };
+      const response = await postJson<ConnectorPackageOAuthDeviceStartResponseDto>(
+        fetchImpl,
+        baseUrl,
+        `/control/connector-packages/${encodeURIComponent(source)}/${encodeURIComponent(id)}/${encodeURIComponent(version)}/oauth/device/start`,
+        request,
+        requestHeaders,
+        { timeoutMs: MODEL_REFRESH_TIMEOUT_MS },
+      );
+      return {
+        ok: response.ok ?? false,
+        loginId: response.login_id ?? "",
+        profile: response.profile ?? input.profile,
+        verificationUri: response.verification_uri ?? "",
+        verificationUriComplete: response.verification_uri_complete ?? null,
+        userCode: response.user_code ?? "",
+        interval: response.interval ?? 5,
+        expiresAt: response.expires_at ?? "",
+        jobId: response.job?.id ?? response.login_id ?? "",
+      };
+    },
+    async cancelConnectorPackageOAuthDeviceLogin(
+      jobId: string,
+    ): Promise<ConnectorPackageOAuthDeviceCancelResult> {
+      if (!baseUrl) {
+        throw new Error("Holon API base URL is not configured.");
+      }
+      const response = await postJson<ConnectorPackageOAuthDeviceCancelResponseDto>(
+        fetchImpl,
+        baseUrl,
+        `/control/connector-packages/oauth/device/${encodeURIComponent(jobId)}/cancel`,
+        {},
+        requestHeaders,
+        { timeoutMs: CONTROL_MUTATION_TIMEOUT_MS },
+      );
+      return {
+        ok: response.ok ?? false,
+        cancelled: response.cancelled ?? false,
+        jobId: response.job?.id ?? jobId,
+        status: response.job?.status,
+        phase: response.job?.phase,
+        error: response.job?.error ?? null,
+      };
+    },
+    async upgradeConnectorPackage(
+      connectorId: string,
+      request: ConnectorSwitchRequest = {},
+    ): Promise<ConnectorSwitchResult> {
+      if (!baseUrl) {
+        throw new Error("Holon API base URL is not configured.");
+      }
+      const response = await postJson<ConnectorPackageSwitchDto>(
+        fetchImpl,
+        baseUrl,
+        `/control/connectors/${encodeURIComponent(connectorId)}/upgrade`,
+        connectorSwitchRequestDto(request),
+        requestHeaders,
+        { timeoutMs: MODEL_REFRESH_TIMEOUT_MS },
+      );
+      return mapConnectorPackageSwitch(response);
+    },
+    async rollbackConnectorPackage(
+      connectorId: string,
+      request: ConnectorSwitchRequest = {},
+    ): Promise<ConnectorSwitchResult> {
+      if (!baseUrl) {
+        throw new Error("Holon API base URL is not configured.");
+      }
+      const response = await postJson<ConnectorPackageSwitchDto>(
+        fetchImpl,
+        baseUrl,
+        `/control/connectors/${encodeURIComponent(connectorId)}/rollback`,
+        connectorSwitchRequestDto(request),
+        requestHeaders,
+        { timeoutMs: MODEL_REFRESH_TIMEOUT_MS },
+      );
+      return mapConnectorPackageSwitch(response);
+    },
+    async listAgentConnectors(agentId: string): Promise<AgentConnectorSummary[]> {
+      if (!baseUrl) {
+        return [];
+      }
+      const response = await getJson<AgentConnectorListDto>(
+        fetchImpl,
+        baseUrl,
+        `/control/agents/${encodeURIComponent(agentId)}/connectors`,
+        { headers: requestHeaders, timeoutMs: USER_ACTION_TIMEOUT_MS },
+      );
+      return (response.items ?? []).map((item) => ({
+        connectorId: item.connector_id,
+        transport: item.transport,
+        hasCredentialProfile: item.has_credential_profile,
+        grantedTools: item.granted_tools ?? [],
+        grantedEvents: item.granted_events ?? [],
+        ...(item.source ? { source: item.source } : {}),
+        ...(item.access_scope ? { accessScope: item.access_scope } : {}),
+      }));
+    },
+    async upsertAgentConnectorBinding(
+      agentId: string,
+      connectorId: string,
+      input: ConnectorBindingUpsertInput,
+    ): Promise<{ agentId: string; connectorId: string; bound: boolean }> {
+      if (!baseUrl) {
+        throw new Error("Holon API base URL is not configured.");
+      }
+      const response = await putJson<ConnectorBindingWriteDto>(
+        fetchImpl,
+        baseUrl,
+        `/control/agents/${encodeURIComponent(agentId)}/connectors/${encodeURIComponent(connectorId)}/binding`,
+        { tools: input.tools, events: input.events },
+        requestHeaders,
+        { timeoutMs: CONTROL_MUTATION_TIMEOUT_MS },
+      );
+      return {
+        agentId: response.agent_id,
+        connectorId: response.connector_id,
+        bound: response.bound,
+      };
+    },
+    async removeAgentConnectorBinding(
+      agentId: string,
+      connectorId: string,
+      input: ConnectorBindingRemoveInput = {},
+    ): Promise<{ agentId: string; connectorId: string; unbound: boolean }> {
+      if (!baseUrl) {
+        throw new Error("Holon API base URL is not configured.");
+      }
+      const response = await deleteJson<ConnectorBindingRemoveDto>(
+        fetchImpl,
+        baseUrl,
+        `/control/agents/${encodeURIComponent(agentId)}/connectors/${encodeURIComponent(connectorId)}/binding`,
+        { tools: input.tools ?? [], events: input.events ?? [] },
+        requestHeaders,
+        { timeoutMs: CONTROL_MUTATION_TIMEOUT_MS },
+      );
+      return {
+        agentId: response.agent_id,
+        connectorId: response.connector_id,
+        unbound: response.unbound,
+      };
+    },
+    async syncAgentConnector(agentId: string, connectorId: string): Promise<ConnectorSyncRow[]> {
+      if (!baseUrl) {
+        throw new Error("Holon API base URL is not configured.");
+      }
+      const response = await postJson<ConnectorSyncResponseDto>(
+        fetchImpl,
+        baseUrl,
+        `/control/agents/${encodeURIComponent(agentId)}/connectors/${encodeURIComponent(connectorId)}/sync`,
+        {},
+        requestHeaders,
+        { timeoutMs: MODEL_REFRESH_TIMEOUT_MS },
+      );
+      return mapConnectorSyncRows(response);
+    },
+    async listAgentConnectorTools(
+      agentId: string,
+      connectorId: string,
+    ): Promise<AgentConnectorToolSummary[]> {
+      if (!baseUrl) {
+        return [];
+      }
+      const response = await getJson<AgentConnectorToolListDto>(
+        fetchImpl,
+        baseUrl,
+        `/control/agents/${encodeURIComponent(agentId)}/connectors/${encodeURIComponent(connectorId)}/tools`,
+        { headers: requestHeaders, timeoutMs: CONTROL_MUTATION_TIMEOUT_MS },
+      );
+      return (response.tools ?? []).map((tool) => ({
+        name: tool.name,
+        title: tool.title ?? null,
+        description: tool.description ?? null,
+        inputSchema: tool.input_schema,
+        outputSchema: tool.output_schema,
+      }));
+    },
+    async listAgentInboxSubscriptions(agentId: string): Promise<AgentInboxSubscriptionSummary[]> {
+      if (!baseUrl) {
+        return [];
+      }
+      const response = await getJson<InboxSubscriptionListDto>(
+        fetchImpl,
+        baseUrl,
+        `/control/agents/${encodeURIComponent(agentId)}/inbox/subscriptions`,
+        { headers: requestHeaders, timeoutMs: USER_ACTION_TIMEOUT_MS },
+      );
+      return (response.items ?? []).map((item) => ({
+        bindingId: item.binding_id,
+        ownerAgentId: item.owner_agent_id,
+        connectorId: item.connector_id,
+        eventName: item.event_name,
+        deliveryMode: item.delivery_mode,
+        status: item.status,
+        stopReason: item.stop_reason ?? null,
+        generation: item.generation,
+        notifyPolicy: item.notify_policy,
+        gapDetected: item.gap_detected,
+        lastError: item.last_error ?? null,
+        remoteCheckpoint: item.remote_checkpoint ?? null,
+        createdAt: item.created_at,
+        updatedAt: item.updated_at,
+        expiresAt: item.expires_at ?? null,
+      }));
+    },
+    async listAgentInboxWebhooks(agentId: string): Promise<AgentInboxWebhookListResult> {
+      if (!baseUrl) {
+        return { agentId, callbackBaseUrlIsLoopback: false, items: [] };
+      }
+      const response = await getJson<InboxWebhookListDto>(
+        fetchImpl,
+        baseUrl,
+        `/control/agents/${encodeURIComponent(agentId)}/inbox/webhooks`,
+        { headers: requestHeaders, timeoutMs: USER_ACTION_TIMEOUT_MS },
+      );
+      return {
+        agentId: response.agent_id,
+        callbackBaseUrlIsLoopback: response.callback_base_url_is_loopback,
+        items: (response.items ?? []).map((item) => ({
+          bindingId: item.binding_id,
+          webhookName: item.webhook_name,
+          status: item.status,
+          generation: item.generation,
+          notifyPolicy: item.notify_policy,
+          quietWindowMs: item.quiet_window_ms,
+          maxHoldMs: item.max_hold_ms,
+          tokenFingerprint: item.token_fingerprint,
+          callbackBaseUrlIsLoopback: item.callback_base_url_is_loopback,
+          gapDetected: item.gap_detected,
+          lastError: item.last_error ?? null,
+          createdAt: normalizeOptionalRfc3339Timestamp(item.created_at),
+          updatedAt: normalizeOptionalRfc3339Timestamp(item.updated_at),
+        })),
+      };
+    },
+    async ensureAgentInboxWebhook(
+      agentId: string,
+      input: AgentInboxWebhookEnsureInput = {},
+    ): Promise<AgentInboxWebhookEnsureResult> {
+      if (!baseUrl) {
+        throw new Error("Holon API base URL is not configured.");
+      }
+      const payload: Record<string, unknown> = {};
+      if (input.name !== undefined && input.name !== null && input.name.trim() !== "") {
+        payload.name = input.name.trim();
+      }
+      if (input.policy !== undefined && input.policy !== null) {
+        payload.policy = input.policy;
+      }
+      if (input.quietWindowMs !== undefined && input.quietWindowMs !== null) {
+        payload.quiet_window_ms = input.quietWindowMs;
+      }
+      if (input.maxHoldMs !== undefined && input.maxHoldMs !== null) {
+        payload.max_hold_ms = input.maxHoldMs;
+      }
+      const response = await postJson<InboxWebhookEnsureDto>(
+        fetchImpl,
+        baseUrl,
+        `/control/agents/${encodeURIComponent(agentId)}/inbox/webhooks/ensure`,
+        payload,
+        requestHeaders,
+        { timeoutMs: CONTROL_MUTATION_TIMEOUT_MS },
+      );
+      return {
+        agentId: response.agent_id,
+        bindingId: response.binding_id,
+        webhookName: response.webhook_name,
+        status: response.status,
+        generation: response.generation,
+        rotated: response.rotated,
+        tokenFingerprint: response.token_fingerprint,
+        webhookUrl: response.webhook_url,
+      };
+    },
+    async rotateAgentInboxWebhook(
+      agentId: string,
+      name: string,
+    ): Promise<AgentInboxWebhookEnsureResult> {
+      if (!baseUrl) {
+        throw new Error("Holon API base URL is not configured.");
+      }
+      const response = await postJson<InboxWebhookEnsureDto>(
+        fetchImpl,
+        baseUrl,
+        `/control/agents/${encodeURIComponent(agentId)}/inbox/webhooks/rotate`,
+        { name },
+        requestHeaders,
+        { timeoutMs: CONTROL_MUTATION_TIMEOUT_MS },
+      );
+      return {
+        agentId: response.agent_id,
+        bindingId: response.binding_id,
+        webhookName: response.webhook_name,
+        status: response.status,
+        generation: response.generation,
+        rotated: response.rotated,
+        tokenFingerprint: response.token_fingerprint,
+        webhookUrl: response.webhook_url,
+      };
+    },
+    async revokeAgentInboxWebhook(
+      agentId: string,
+      name: string,
+    ): Promise<AgentInboxWebhookRevokeResult> {
+      if (!baseUrl) {
+        throw new Error("Holon API base URL is not configured.");
+      }
+      const response = await postJson<InboxWebhookRevokeDto>(
+        fetchImpl,
+        baseUrl,
+        `/control/agents/${encodeURIComponent(agentId)}/inbox/webhooks/revoke`,
+        { name },
+        requestHeaders,
+        { timeoutMs: CONTROL_MUTATION_TIMEOUT_MS },
+      );
+      return {
+        agentId: response.agent_id,
+        bindingId: response.binding_id,
+        webhookName: response.webhook_name,
+        status: response.status,
+        generation: response.generation,
       };
     },
     async startCodexDeviceLogin(providerId = "openai-codex"): Promise<CodexDeviceLoginResponse> {
@@ -1289,7 +2762,7 @@ export function createRuntimeClient(options: RuntimeClientOptions = {}) {
         agent_ids: options.agentIds,
         include_all_workspaces: options.includeAllWorkspaces,
         limit: options.limit,
-        types: ["message"],
+        types: options.types ?? ["message", "brief"],
       }, requestHeaders, { timeoutMs: USER_ACTION_TIMEOUT_MS });
       return projectSearchResponse(response);
     },
@@ -1303,18 +2776,11 @@ export function createRuntimeClient(options: RuntimeClientOptions = {}) {
       }, requestHeaders, { timeoutMs: USER_ACTION_TIMEOUT_MS });
       return projectMemorySourceContent(response);
     },
-    streamAgentEvents(agentId: string, options: AgentEventStreamOptions): AgentEventStreamSubscription | undefined {
-      if (!baseUrl) return undefined;
-      return streamAgentEvents(baseUrl, fetchImpl, requestHeaders, agentId, options);
-    },
-    streamGlobalEvents(options: AgentEventStreamOptions): AgentEventStreamSubscription | undefined {
-      if (!baseUrl) return undefined;
-      return streamGlobalEvents(baseUrl, fetchImpl, requestHeaders, options);
-    },
     async sendOperatorPrompt(
       agentId: string,
       text: string,
       attachments: OperatorPromptAttachment[] = [],
+      expectedIncarnation?: number,
     ): Promise<OperatorPromptResponse> {
       if (!baseUrl) {
         throw new Error("Holon API base URL is not configured.");
@@ -1325,6 +2791,7 @@ export function createRuntimeClient(options: RuntimeClientOptions = {}) {
         `/control/agents/${encodeURIComponent(agentId)}/prompt`,
         {
           text,
+          expected_incarnation: expectedIncarnation,
           attachments: attachments.map((attachment) => ({
             kind: attachment.kind,
             name: attachment.name,
@@ -1359,7 +2826,28 @@ export function createRuntimeClient(options: RuntimeClientOptions = {}) {
         { timeoutMs: CONTROL_MUTATION_TIMEOUT_MS },
       );
     },
-    async setAgentModel(agentId: string, model: string, reasoningEffort?: string): Promise<AgentModelStateDto | undefined> {
+    async setAgentAcpModel(agentId: string, modelId: string | null): Promise<void> {
+      if (!baseUrl) throw new Error("Holon API base URL is not configured.");
+      const request: components["schemas"]["SetAgentAcpModelRequest"] = modelId === null
+        ? { action: "clear", target: "model" }
+        : { action: "set", model_id: modelId };
+      await postJson<unknown>(fetchImpl, baseUrl, `/control/agents/${encodeURIComponent(agentId)}/acp-model`,
+        request, requestHeaders, { timeoutMs: CONTROL_MUTATION_TIMEOUT_MS });
+    },
+    async setAgentAcpThinkingLevel(agentId: string, thinkingLevel: string | null): Promise<void> {
+      if (!baseUrl) throw new Error("Holon API base URL is not configured.");
+      const request: components["schemas"]["SetAgentAcpModelRequest"] = thinkingLevel === null
+        ? { action: "clear", target: "thinking_level" }
+        : { action: "set", thinking_level: thinkingLevel };
+      await postJson<unknown>(fetchImpl, baseUrl, `/control/agents/${encodeURIComponent(agentId)}/acp-model`,
+        request, requestHeaders, { timeoutMs: CONTROL_MUTATION_TIMEOUT_MS });
+    },
+    async refreshAgentAcpModels(agentId: string): Promise<void> {
+      if (!baseUrl) throw new Error("Holon API base URL is not configured.");
+      await postJson<unknown>(fetchImpl, baseUrl, `/control/agents/${encodeURIComponent(agentId)}/acp-model/refresh`,
+        {}, requestHeaders, { timeoutMs: 25_000 });
+    },
+    async setAgentModel(agentId: string, model: string, reasoningEffort?: string, serviceTier?: string): Promise<AgentModelStateDto | undefined> {
       if (!baseUrl) {
         throw new Error("Holon API base URL is not configured.");
       }
@@ -1367,7 +2855,7 @@ export function createRuntimeClient(options: RuntimeClientOptions = {}) {
         fetchImpl,
         baseUrl,
         `/control/agents/${encodeURIComponent(agentId)}/model`,
-        { model, reasoning_effort: reasoningEffort, authority_class: "operator_instruction" },
+        { model, reasoning_effort: reasoningEffort, service_tier: serviceTier, authority_class: "operator_instruction" },
         requestHeaders,
         { timeoutMs: CONTROL_MUTATION_TIMEOUT_MS },
       );
@@ -1413,7 +2901,7 @@ export function createRuntimeClient(options: RuntimeClientOptions = {}) {
         { timeoutMs: CONTROL_MUTATION_TIMEOUT_MS },
       );
     },
-    async deleteAgent(agentId: string, cascadePrivateChildren = false): Promise<AgentDeletionResult> {
+    async deleteAgent(agentId: string, cascadeSupervisedChildren = true): Promise<AgentDeletionResult> {
       if (!baseUrl) {
         throw new Error("Holon API base URL is not configured.");
       }
@@ -1421,7 +2909,7 @@ export function createRuntimeClient(options: RuntimeClientOptions = {}) {
         fetchImpl,
         baseUrl,
         `/control/agents/${encodeURIComponent(agentId)}`,
-        { cascade_private_children: cascadePrivateChildren },
+        { cascade_supervised_children: cascadeSupervisedChildren },
         requestHeaders,
       );
       return projectDeletionResult(response);
@@ -1442,7 +2930,8 @@ export function createRuntimeClient(options: RuntimeClientOptions = {}) {
         return null;
       }
     },
-    async browseWorkspaceDir(workspaceId: string, path?: string, executionRootId?: string): Promise<WorkspaceDirectoryListing> {
+    async browseWorkspaceDir(location: WorkspaceFileLocation): Promise<WorkspaceDirectoryListing> {
+      const { workspaceId, path, executionRootId } = location;
       if (!baseUrl) {
         throw new Error("Holon API base URL is not configured.");
       }
@@ -1454,7 +2943,8 @@ export function createRuntimeClient(options: RuntimeClientOptions = {}) {
       const response = await getJson<WorkspaceDirectoryListingDto>(fetchImpl, baseUrl, `${urlPath}${query}`, { headers: requestHeaders, timeoutMs: USER_ACTION_TIMEOUT_MS });
       return projectDirectoryListing(response);
     },
-    async readWorkspaceFile(workspaceId: string, path: string, executionRootId?: string): Promise<WorkspaceFileContent> {
+    async readWorkspaceFile(location: WorkspaceFileLocation): Promise<WorkspaceFileContent> {
+      const { workspaceId, path, executionRootId } = location;
       if (!baseUrl) {
         throw new Error("Holon API base URL is not configured.");
       }
@@ -1470,6 +2960,10 @@ export function createRuntimeClient(options: RuntimeClientOptions = {}) {
         type: "file",
         path: response.path,
         workspaceId: response.workspace_id,
+        executionRootId: response.execution_root_id,
+        absolutePath: response.absolute_path,
+        kind: response.kind,
+        rootKind: response.root_kind,
         size: response.size,
         mimeType: response.mime_type,
         truncated: response.truncated,
@@ -1479,12 +2973,73 @@ export function createRuntimeClient(options: RuntimeClientOptions = {}) {
         content: response.content,
       };
     },
+    async desktopCapabilities(): Promise<{ reveal_in_finder: boolean }> {
+      if (!baseUrl) return { reveal_in_finder: false };
+      return getJson(fetchImpl, baseUrl, "/desktop/capabilities", requestHeaders);
+    },
+    async revealFileInFinder(target: WorkspaceFileLocation): Promise<void> {
+      if (!baseUrl) throw new Error("Holon API base URL is not configured.");
+      await postJson(fetchImpl, baseUrl, "/desktop/reveal", {
+        workspace_id: target.workspaceId, execution_root_id: target.executionRootId, path: target.path,
+      }, requestHeaders);
+    },
+    async resolveFileReferences(references: FileReference[]): Promise<ResolveFileReferencesResponse> {
+      if (!baseUrl) {
+        throw new Error("Holon API base URL is not configured.");
+      }
+      const response = await postJson<ResolveFileReferencesResponseDto>(
+        fetchImpl,
+        baseUrl,
+        "/file-references/resolve",
+        {
+          references: references.map((reference) => {
+            if (reference.type === "absolute_path") {
+              return { type: reference.type, absolute_path: reference.absolutePath };
+            }
+            if (reference.type === "workspace_uri") {
+              return { type: reference.type, workspace_uri: reference.workspaceUri };
+            }
+            return {
+              type: reference.type,
+              relative_path: reference.relativePath,
+              base_file: {
+                workspace_id: reference.baseFile.workspaceId,
+                execution_root_id: reference.baseFile.executionRootId,
+                path: reference.baseFile.path,
+                absolute_path: reference.baseFile.absolutePath,
+                kind: reference.baseFile.kind,
+                root_kind: reference.baseFile.rootKind,
+              },
+            };
+          }),
+        },
+        requestHeaders,
+      );
+      return {
+        results: response.results.map((result) =>
+          result.status === "unresolved"
+            ? result
+            : {
+                status: "resolved",
+                location: {
+                  workspaceId: result.location.workspace_id,
+                  executionRootId: result.location.execution_root_id,
+                  path: result.location.path,
+                  absolutePath: result.location.absolute_path,
+                  kind: result.location.kind,
+                  rootKind: result.location.root_kind,
+                },
+              },
+        ),
+      };
+    },
     /**
      * Stat an arbitrary workspace path without reading file content.
      * Files answer with metadata (`?meta=true`); directories answer with
      * their listing regardless of the meta flag.
      */
-    async fetchWorkspacePath(workspaceId: string, path: string, executionRootId?: string): Promise<WorkspacePathInfo> {
+    async fetchWorkspacePath(location: WorkspaceFileLocation): Promise<WorkspacePathInfo> {
+      const { workspaceId, path, executionRootId } = location;
       if (!baseUrl) {
         throw new Error("Holon API base URL is not configured.");
       }
@@ -1522,11 +3077,10 @@ export function createRuntimeClient(options: RuntimeClientOptions = {}) {
       };
     },
     async fetchWorkspaceFileBlob(
-      workspaceId: string,
-      path: string,
-      executionRootId?: string,
+      location: WorkspaceFileLocation,
       options?: { download?: boolean; timeoutMs?: number },
     ): Promise<Blob> {
+      const { workspaceId, path, executionRootId } = location;
       if (!baseUrl) {
         throw new Error("Holon API base URL is not configured.");
       }
@@ -1542,44 +3096,9 @@ export function createRuntimeClient(options: RuntimeClientOptions = {}) {
         { headers: requestHeaders, timeoutMs: options?.timeoutMs },
       );
     },
-    workspaceFileUrl(
-      workspaceId: string,
-      path: string,
-      executionRootId?: string,
-      urlOptions?: WorkspaceFileUrlOptions,
-    ): string {
-      return buildWorkspaceFileUrl(baseUrl, workspaceId, path, executionRootId, urlOptions);
+    workspaceFileUrl(location: WorkspaceFileLocation, urlOptions?: WorkspaceFileUrlOptions): string {
+      return buildWorkspaceFileUrl(baseUrl, location, urlOptions);
     },
-  };
-}
-
-async function fetchAgentEvents(
-  baseUrl: string,
-  fetchImpl: typeof fetch,
-  headers: Record<string, string>,
-  agentId: string,
-  options: AgentEventPageOptions,
-): Promise<MeasuredEventPageResponseDto> {
-  const query = new URLSearchParams();
-  if (options.beforeSeq != null) query.set("before_seq", String(options.beforeSeq));
-  if (options.afterSeq != null) query.set("after_seq", String(options.afterSeq));
-  if (options.limit != null) query.set("limit", String(options.limit));
-  if (options.order) query.set("order", options.order);
-  if (options.displayLevel) query.set("max_level", options.displayLevel);
-  const queryString = query.toString();
-  const path = `/agents/${encodeURIComponent(agentId)}/events${queryString ? `?${queryString}` : ""}`;
-  const { value: response, responseBytes } = await getJsonWithResponseBytes<EventPageResponseDto>(
-    fetchImpl,
-    baseUrl,
-    path,
-    { headers, timeoutMs: HYDRATION_READ_TIMEOUT_MS },
-  );
-  return {
-    ...response,
-    responseBytes,
-    events: response.events
-      .map((event) => decodeStreamEventEnvelope(event))
-      .filter((event): event is EventPageResponseDto["events"][number] => event != null),
   };
 }
 
@@ -1587,8 +3106,8 @@ async function getJsonWithResponseBytes<T>(
   fetchImpl: typeof fetch,
   baseUrl: string,
   path: string,
-  options: { timeoutMs?: number; headers?: Record<string, string> } = {},
-): Promise<{ value: T; responseBytes: number }> {
+  options: { timeoutMs?: number; headers?: Record<string, string>; cache?: RequestCache } = {},
+): Promise<{ value: T; responseBytes: number; responseHeaders: Headers }> {
   const controller = new AbortController();
   const timeout = globalThis.setTimeout(
     () => controller.abort(),
@@ -1596,6 +3115,7 @@ async function getJsonWithResponseBytes<T>(
   );
   const response = await fetchImpl(`${baseUrl}${path}`, {
     headers: { Accept: "application/json", ...options.headers },
+    cache: options.cache,
     signal: controller.signal,
   }).finally(() => globalThis.clearTimeout(timeout));
   if (!response.ok) {
@@ -1605,6 +3125,7 @@ async function getJsonWithResponseBytes<T>(
   return {
     value: JSON.parse(new TextDecoder().decode(body)) as T,
     responseBytes: body.byteLength,
+    responseHeaders: response.headers,
   };
 }
 
@@ -1613,17 +3134,50 @@ async function fetchAgentWorkItems(
   fetchImpl: typeof fetch,
   headers: Record<string, string>,
   agentId: string,
-  options: { limit?: number } = {},
+  options: { limit?: number; status?: "all" | "active" | "terminal"; signal?: AbortSignal; incarnation?: number } = {},
 ): Promise<WorkItemDto[]> {
   const query = new URLSearchParams();
   if (options.limit != null) query.set("limit", String(options.limit));
+  if (options.status != null) query.set("status", options.status);
   const queryString = query.toString();
   return getJson<WorkItemDto[]>(
     fetchImpl,
     baseUrl,
     `/agents/${encodeURIComponent(agentId)}/work-items${queryString ? `?${queryString}` : ""}`,
-    { timeoutMs: HYDRATION_READ_TIMEOUT_MS, headers },
+    {
+      timeoutMs: HYDRATION_READ_TIMEOUT_MS,
+      headers: options.incarnation === undefined ? headers
+        : { ...headers, "x-holon-expected-incarnation": String(options.incarnation) },
+      signal: options.signal, cache: "no-store",
+    },
   );
+}
+
+/**
+ * Shared identity-fence request options for per-agent detail reads. Without
+ * an expected incarnation the request stays byte-identical to legacy calls;
+ * with one, the request carries the fence header and refuses cached
+ * responses. Identity admission is server-side: the daemon compares the
+ * expected incarnation inside the data's read transaction and returns a real
+ * 409 on mismatch, so ordinary reads do not re-verify identity here.
+ */
+function identityFencedGetOptions(
+  headers: Record<string, string>,
+  agentId: string,
+  options: { incarnation?: number; signal?: AbortSignal },
+): {
+  headers: Record<string, string>;
+  signal?: AbortSignal;
+  cache?: RequestCache;
+} {
+  if (options.incarnation === undefined) {
+    return { headers, signal: options.signal };
+  }
+  return {
+    headers: { ...headers, "x-holon-expected-incarnation": String(options.incarnation) },
+    signal: options.signal,
+    cache: "no-store",
+  };
 }
 
 async function fetchAgentWorkItem(
@@ -1632,64 +3186,14 @@ async function fetchAgentWorkItem(
   headers: Record<string, string>,
   agentId: string,
   workItemId: string,
+  options: { incarnation?: number; signal?: AbortSignal } = {},
 ): Promise<WorkItemDto> {
   return getJson<WorkItemDto>(
     fetchImpl,
     baseUrl,
     `/agents/${encodeURIComponent(agentId)}/work-items/${encodeURIComponent(workItemId)}`,
-    { timeoutMs: HYDRATION_READ_TIMEOUT_MS, headers },
+    { timeoutMs: HYDRATION_READ_TIMEOUT_MS, ...identityFencedGetOptions(headers, agentId, options) },
   );
-}
-
-async function fetchTranscriptEntriesForEvents(
-  baseUrl: string,
-  fetchImpl: typeof fetch,
-  headers: Record<string, string>,
-  agentId: string,
-  events: EventEnvelopeDto[],
-): Promise<Record<string, RuntimeTranscriptEntry>> {
-  const entryIds = Array.from(
-    new Set(
-      events
-        .map((event) => transcriptEntryIdForPayload(asRecord(event.payload)))
-        .filter((entryId): entryId is string => Boolean(entryId)),
-    ),
-  );
-  if (!entryIds.length) return {};
-  const response = await postJson<AgentTranscriptEntriesBatchGetResponseDto>(
-    fetchImpl,
-    baseUrl,
-    `/agents/${encodeURIComponent(agentId)}/transcript:batchGet`,
-    { entry_ids: entryIds },
-    headers,
-    { timeoutMs: HYDRATION_READ_TIMEOUT_MS },
-  ).catch((): AgentTranscriptEntriesBatchGetResponseDto => ({ entries: [], missing_entry_ids: entryIds }));
-  return Object.fromEntries((response.entries ?? []).flatMap((entry) => (entry.id ? [[entry.id, entry]] : [])));
-}
-
-async function fetchBriefRecordsForEvents(
-  baseUrl: string,
-  fetchImpl: typeof fetch,
-  headers: Record<string, string>,
-  agentId: string,
-  events: EventEnvelopeDto[],
-): Promise<Record<string, RuntimeBriefRecord>> {
-  const briefIds = Array.from(
-    new Set(
-      events
-        .filter((event) => event.type === "brief_created")
-        .filter((event) => {
-          const payload = asRecord(event.payload);
-          return !stringValue(payload?.text);
-        })
-        .map((event) => briefIdForPayload(asRecord(event.payload)))
-        .filter((briefId): briefId is string => Boolean(briefId)),
-    ),
-  );
-  if (!briefIds.length) return {};
-  return fetchBriefRecordsById(baseUrl, fetchImpl, headers, agentId, briefIds)
-    .then((r) => r.recordsById)
-    .catch(() => ({}));
 }
 
 interface BriefFetchResult {
@@ -1718,141 +3222,6 @@ async function fetchBriefRecordsById(
   };
 }
 
-function streamAgentEvents(
-  baseUrl: string,
-  fetchImpl: typeof fetch,
-  headers: Record<string, string>,
-  agentId: string,
-  options: AgentEventStreamOptions,
-): AgentEventStreamSubscription {
-  const controller = new AbortController();
-  const encodedAgentId = encodeURIComponent(agentId);
-  const query = new URLSearchParams();
-  if (options.limit != null) query.set("limit", String(options.limit));
-  if (options.afterSeq != null) query.set("after_seq", String(options.afterSeq));
-  const queryString = query.toString();
-  const path = `/agents/${encodedAgentId}/events/stream${queryString ? `?${queryString}` : ""}`;
-
-  void readEventStream(fetchImpl, `${baseUrl}${path}`, headers, controller.signal, options);
-
-  return {
-    close: () => controller.abort(),
-  };
-}
-function streamGlobalEvents(
-  baseUrl: string,
-  fetchImpl: typeof fetch,
-  headers: Record<string, string>,
-  options: AgentEventStreamOptions,
-): AgentEventStreamSubscription {
-  const controller = new AbortController();
-  const path = "/events/stream";
-  void readEventStream(fetchImpl, `${baseUrl}${path}`, headers, controller.signal, options);
-  return {
-    close: () => controller.abort(),
-  };
-}
-
-async function readEventStream(
-  fetchImpl: typeof fetch,
-  url: string,
-  headers: Record<string, string>,
-  signal: AbortSignal,
-  options: AgentEventStreamOptions,
-): Promise<void> {
-  try {
-    const response = await fetchImpl(url, {
-      headers: { Accept: "text/event-stream", ...headers },
-      signal,
-    });
-    if (!response.ok) {
-      throw new Error(`GET ${new URL(url).pathname} failed with ${response.status}`);
-    }
-    if (!response.body) {
-      throw new Error("event stream response body is not readable");
-    }
-
-    options.onOpen?.();
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = "";
-
-    while (!signal.aborted) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      options.onActivity?.();
-      buffer += decoder.decode(value, { stream: true });
-      const frames = takeSseFrames(buffer);
-      buffer = frames.remaining;
-      for (const frame of frames.frames) {
-        options.onActivity?.();
-        const event = parseSseEventFrame(frame);
-        if (event) options.onEvent(event);
-      }
-    }
-    if (!signal.aborted) {
-      options.onClose?.();
-    }
-  } catch (error) {
-    if (!signal.aborted) {
-      options.onError?.(error instanceof Error ? error : new Error(String(error)));
-    }
-  }
-}
-
-function takeSseFrames(buffer: string): { frames: string[]; remaining: string } {
-  const frames: string[] = [];
-  let remaining = buffer;
-  while (true) {
-    const lfIndex = remaining.indexOf("\n\n");
-    const crlfIndex = remaining.indexOf("\r\n\r\n");
-    const candidates = [lfIndex, crlfIndex].filter((index) => index >= 0);
-    if (candidates.length === 0) break;
-    const index = Math.min(...candidates);
-    const delimiterLength = remaining.startsWith("\r\n\r\n", index) ? 4 : 2;
-    frames.push(remaining.slice(0, index));
-    remaining = remaining.slice(index + delimiterLength);
-  }
-  return { frames, remaining };
-}
-
-function parseSseEventFrame(frame: string): StreamEventEnvelopeDto | undefined {
-  const dataLines: string[] = [];
-  for (const line of frame.split(/\r?\n/)) {
-    if (line.startsWith(":")) continue;
-    if (line.startsWith("data:")) {
-      dataLines.push(line.slice("data:".length).trimStart());
-    }
-  }
-  if (dataLines.length === 0) return undefined;
-  return decodeStreamEventEnvelope(JSON.parse(dataLines.join("\n")));
-}
-
-function decodeStreamEventEnvelope(value: unknown): StreamEventEnvelopeDto | undefined {
-  const record = asRecord(value);
-  if (!record) return undefined;
-  const id = stringValue(record.id);
-  const eventSeq = typeof record.event_seq === "number" ? record.event_seq : undefined;
-  const timestamp = stringValue(record.ts);
-  const agentId = stringValue(record.agent_id);
-  const eventType = stringValue(record.type);
-  if (!id || eventSeq == null || !timestamp || !agentId || !eventType) return undefined;
-  return {
-    id,
-    event_seq: eventSeq,
-    event_log_epoch: stringValue(record.event_log_epoch) ?? "",
-    contract_version: typeof record.contract_version === "number" ? record.contract_version : 1,
-    ts: timestamp,
-    agent_id: agentId,
-    type: eventType,
-    payload_schema: stringValue(record.payload_schema) ?? "holon.runtime_event.legacy",
-    payload_schema_version:
-      typeof record.payload_schema_version === "number" ? record.payload_schema_version : 1,
-    provenance: record.provenance ?? {},
-    payload: record.payload,
-  };
-}
-
 async function fetchRuntimeBootstrap(
   baseUrl: string,
   fetchImpl: typeof fetch,
@@ -1861,7 +3230,7 @@ async function fetchRuntimeBootstrap(
   hasToken: boolean,
 ): Promise<RuntimeBootstrap> {
   const handshake = await getJson<{
-    auth?: { mode?: string };
+    auth?: { mode?: string; required?: boolean };
     capabilities?: string[];
   }>(fetchImpl, baseUrl, "/handshake", { headers, timeoutMs: PROJECTION_READ_TIMEOUT_MS });
   assertObserverSyncCapabilities(handshake.capabilities ?? []);
@@ -1876,6 +3245,7 @@ async function fetchRuntimeBootstrap(
     source: "http",
     baseUrl,
     hasToken,
+    controlTokenRequired: handshake.auth?.required,
     summary: `${connectionBaseLabel(baseUrl)} · ${connectionMode}${hasToken ? " · Token" : ""}`,
   };
 
@@ -1992,13 +3362,17 @@ async function getJson<T>(
   fetchImpl: typeof fetch,
   baseUrl: string,
   path: string,
-  options: { timeoutMs?: number; headers?: Record<string, string> } = {},
+  options: {
+    timeoutMs?: number; headers?: Record<string, string>; signal?: AbortSignal; cache?: RequestCache;
+  } = {},
 ): Promise<T> {
   const controller = new AbortController();
   const timeout = globalThis.setTimeout(() => controller.abort(), options.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS);
   const response = await fetchImpl(`${baseUrl}${path}`, {
     headers: { Accept: "application/json", ...options.headers },
-    signal: controller.signal,
+    // Access validation must not reuse a cached 404/410 from an older identity.
+    ...(options.cache === undefined ? {} : { cache: options.cache }),
+    signal: options.signal ? AbortSignal.any([controller.signal, options.signal]) : controller.signal,
   }).finally(() => globalThis.clearTimeout(timeout));
   if (!response.ok) {
     throw await httpRequestError("GET", path, response);
@@ -2178,6 +3552,12 @@ function projectRuntimeConfigState(response: RuntimeConfigResponseDto): RuntimeC
     configFilePath: response.config_file_path,
     changed: response.changed,
     surface: response.runtime_surface ? projectRuntimeConfigSurface(response.runtime_surface) : undefined,
+    setup: response.setup ? {
+      status: response.setup.status,
+      defaultModel: response.setup.default_model,
+      provider: response.setup.provider,
+      actions: response.setup.actions,
+    } : undefined,
     results: response.results?.map((result) => ({
       key: result.key ?? "unknown",
       effect: result.effect ?? "rejected",
@@ -2193,11 +3573,46 @@ function projectRuntimeConfigState(response: RuntimeConfigResponseDto): RuntimeC
 }
 
 function projectRuntimeConfigSurface(surface: RuntimeConfigSurfaceDto): RuntimeConfigSurface {
+  const decision = surface.decision;
+
   return {
+    availableAcpHarnessProfiles: surface.available_acp_harness_profiles ?? [],
+    defaultAcpHarnessProfile: surface.default_acp_harness_profile ?? undefined,
     modelDefault: surface.model_default ?? "",
     modelFallbacks: surface.model_fallbacks ?? [],
     visionDefault: surface.vision_default ?? undefined,
     imageGenerationDefault: surface.image_generation_default ?? undefined,
+    decision: {
+      enabled: decision?.enabled ?? false,
+      model: decision?.model ?? undefined,
+      localOnnx: {
+        enabled: decision?.local_onnx?.enabled ?? false,
+        preset: decision?.local_onnx?.preset ?? undefined,
+        modelDir: decision?.local_onnx?.model_dir ?? undefined,
+        variant: decision?.local_onnx?.variant ?? undefined,
+        numThreads: decision?.local_onnx?.num_threads ?? undefined,
+        checksum: decision?.local_onnx?.checksum ?? undefined,
+      },
+      tools: {
+        enabled: decision?.tools?.enabled ?? false,
+        maxCallsPerTurn: decision?.tools?.max_calls_per_turn ?? 4,
+        timeoutMs: decision?.tools?.timeout_ms ?? 1500,
+        minConfidencePercent: decision?.tools?.min_confidence_percent ?? 0,
+      },
+      ...(decision
+        ? {
+            protocol: decision.protocol ?? undefined,
+            provider: decision.provider ?? undefined,
+            endpoint: decision.endpoint ?? undefined,
+            routeProvider: decision.route_provider ?? undefined,
+            transport: decision.transport ?? undefined,
+            decisionCapable: decision.decision_capable ?? false,
+            credentialConfigured: decision.credential_configured ?? false,
+            available: decision.available ?? false,
+            unavailableReason: decision.unavailable_reason ?? undefined,
+          }
+        : {}),
+    },
     modelCatalog: surface.model_catalog ?? [],
     unknownModelFallbackConfigured: surface.unknown_model_fallback_configured ?? false,
     defaultToolOutputTokens: surface.default_tool_output_tokens ?? 0,
@@ -2216,6 +3631,13 @@ function projectRuntimeConfigSurface(surface: RuntimeConfigSurfaceDto): RuntimeC
       credentialExternal: provider.credential_external,
       credentialConfigured: provider.credential_configured ?? false,
       configuredInConfig: provider.configured_in_config ?? false,
+      discovery: provider.discovery
+        ? {
+            kind: provider.discovery.kind ?? "",
+            path: provider.discovery.path ?? undefined,
+            decoder: provider.discovery.decoder ?? undefined,
+          }
+        : null,
     })),
     webSearch: surface.web_search
       ? {
@@ -2247,6 +3669,7 @@ function projectRuntimeConfigSurface(surface: RuntimeConfigSurfaceDto): RuntimeC
       id: provider.id ?? "unknown",
       kind: provider.kind ?? "unknown",
       baseUrl: provider.base_url,
+      engineId: provider.engine_id,
       credentialProfile: provider.credential_profile,
       credentialConfigured: provider.credential_configured ?? false,
     })),
@@ -2274,12 +3697,12 @@ function projectSearchResponse(response: SearchResponseDto): SearchResponse {
       agentId: result.agent_id ?? "unknown-agent",
       locator: {
         evidenceId: result.locator?.evidence_id ?? result.source_ref,
-        sourceRef: result.source_ref ?? result.locator?.evidence_id,
+        sourceRef: result.source_ref ?? result.locator?.source_ref,
         messageId: result.locator?.message_id ?? result.metadata?.message_id,
         turnId: result.locator?.turn_id ?? result.metadata?.turn_id,
         taskId: result.locator?.task_id ?? result.metadata?.task_id,
         workItemId: result.locator?.work_item_id ?? result.metadata?.work_item_id,
-        eventSeq: result.locator?.event_seq ?? result.metadata?.message_seq,
+        eventSeq: result.locator?.event_seq,
       },
       createdAt: result.created_at ?? result.updated_at,
       kind: result.kind ?? "message",
@@ -2299,7 +3722,68 @@ function projectMemorySourceContent(response: MemorySourceContentDto): MemorySou
   };
 }
 
-function projectAgent(entry: AgentListEntryDto, state?: AgentStateDto, brief?: BriefRecordDto, workItemRecords?: WorkItemDto[]): AgentSummary {
+function normalizeDriver(
+  rawDriver: { kind: string; harness_profile?: string | null; role?: string | null } | null | undefined,
+  runtimeModel: AgentRuntimeModelDto | null | undefined,
+): AgentSummary["executionDriver"] {
+  if (rawDriver != null) {
+    const kind = typeof rawDriver.kind === "string" ? rawDriver.kind.trim() : "";
+    if (kind === "acp" || kind === "native") {
+      return {
+        kind,
+        harnessProfile: rawDriver.harness_profile ?? undefined,
+        role: rawDriver.role ?? undefined,
+      };
+    }
+    return { kind };
+  }
+  const runtimeKind = typeof runtimeModel?.kind === "string" ? runtimeModel.kind.trim() : "";
+  if (runtimeKind === "acp" || runtimeKind === "native") {
+    return { kind: runtimeKind };
+  }
+  if (runtimeKind) {
+    return { kind: runtimeKind };
+  }
+  return undefined;
+}
+
+function normalizedDriverProfile(driver: AgentSummary["executionDriver"]): string | undefined {
+  const profile = driver?.harnessProfile?.trim();
+  return profile ? profile : undefined;
+}
+
+function isSourceDriverCompatible(
+  sourceDriver: AgentSummary["executionDriver"],
+  effectiveDriver: AgentSummary["executionDriver"],
+): boolean {
+  if (!effectiveDriver) return !sourceDriver;
+  if (!sourceDriver) return true;
+  if (sourceDriver.kind !== effectiveDriver.kind) return false;
+  if (effectiveDriver.kind === "acp") {
+    const sourceProfile = normalizedDriverProfile(sourceDriver);
+    const effectiveProfile = normalizedDriverProfile(effectiveDriver);
+    if (sourceProfile && effectiveProfile && sourceProfile !== effectiveProfile) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function selectSourceModelGroup(
+  source: { runtime_model?: AgentRuntimeModelDto | null; model?: AgentListModelDto | null } | undefined,
+  driverKind: string | undefined,
+): AgentListModelDto | undefined {
+  if (!source) return undefined;
+  if (driverKind === "native") {
+    if (source.runtime_model?.kind === "native" && source.runtime_model.native != null) {
+      return source.runtime_model.native;
+    }
+    return source.model ?? undefined;
+  }
+  return source.model ?? undefined;
+}
+
+export function projectAgent(entry: AgentListEntryDto, state?: AgentStateDto, brief?: BriefRecordDto, workItemRecords?: WorkItemDto[]): AgentSummary {
   const id = entry.identity?.agent_id ?? state?.agent?.agent?.id ?? "unknown-agent";
   const status = state?.agent?.agent?.status ?? entry.status ?? "unknown";
   // Legacy display field: identity visibility/ownership enums left the public
@@ -2307,46 +3791,112 @@ function projectAgent(entry: AgentListEntryDto, state?: AgentStateDto, brief?: B
   const profile = "public";
   const name = entry.identity?.name ?? undefined;
   const canRename = entry.identity?.can_rename ?? undefined;
-  const incarnation = entry.identity?.incarnation ?? undefined;
+  const incarnation = entry.identity?.incarnation ?? state?.agent?.identity?.incarnation ?? undefined;
   const wsList = state?.workspace?.workspaces ?? [];
   const activeWs = wsList.find((w) => w.is_active);
   // Fallback to list entry's active_workspace_entry when state hasn't loaded yet.
   const listEntry = activeWs ? undefined : entry.active_workspace_entry;
-  const workspace = activeWs
-    ? activeWs.workspace_alias ?? activeWs.workspace_id ?? activeWs.worktree?.branch ?? "not bound"
-    : listEntry?.workspace_alias ?? listEntry?.workspace_id ?? "not bound";
   const workspaceSummary = activeWs
     ? projectWorkspaceFromInfo(activeWs)
     : listEntry
       ? projectWorkspaceFromListEntry(listEntry)
       : undefined;
-  const attachedWorkspaces = wsList.map((w) => ({
-    workspaceId: w.workspace_id,
-    name: w.workspace_alias ?? basename(w.workspace_anchor ?? w.workspace_id) ?? w.workspace_id,
-    anchor: w.workspace_anchor ?? w.workspace_id,
-    executionRootId: w.execution_root_id ?? undefined,
-    repoName: w.repo_name ?? undefined,
-  }));
+  const workspace = workspaceSummary?.name
+    ?? (activeWs ? activeWs.worktree?.branch ?? "not bound" : "not bound");
+  const attachedWorkspaces = wsList.length > 0
+    ? wsList.map((w) => ({
+        workspaceId: w.workspace_id,
+        name: w.workspace_alias ?? basename(w.workspace_anchor ?? w.workspace_id) ?? w.workspace_id,
+        anchor: w.workspace_anchor ?? w.workspace_id,
+        executionRootId: w.execution_root_id ?? undefined,
+        repoName: w.repo_name ?? undefined,
+      }))
+    : [
+        ...(workspaceSummary && listEntry?.workspace_id
+          ? [{
+              workspaceId: workspaceSummary.id,
+              name: workspaceSummary.name,
+              anchor: workspaceSummary.anchor,
+              executionRootId: workspaceSummary.executionRootId,
+            }]
+          : []),
+        ...(entry.attached_workspaces ?? []).map((w) => ({
+          workspaceId: w.workspace_id,
+          name: w.workspace_alias ?? basename(w.workspace_anchor || w.workspace_id) ?? w.workspace_id,
+          anchor: w.workspace_anchor || w.workspace_id,
+          repoName: w.repo_name ?? undefined,
+        })),
+      ];
   const currentWork = selectCurrentWork(workItemRecords ?? state?.work_items ?? [], state?.agent?.agent?.current_work_item_id);
   const workItems = selectWorkItems(workItemRecords ?? state?.work_items ?? [], state?.agent?.agent?.current_work_item_id);
   const tasks = projectTasks(state?.tasks ?? []);
   const pending = state?.session?.pending_count ?? entry.pending ?? 0;
-  const activeTaskCount = state?.tasks?.length ?? state?.agent?.active_task_count ?? 0;
+  const activeTaskCount = state?.agent?.active_task_count ?? state?.tasks?.length ?? 0;
   const waitingCount = state?.agent.closure.waiting_reason || entry.waiting_reason ? 1 : 0;
   const posture = state?.agent?.scheduling_posture?.posture ?? entry.scheduling_posture?.posture ?? "unknown";
   const postureReason = state?.agent?.scheduling_posture?.reason ?? entry.scheduling_posture?.reason ?? "posture unavailable";
   const focusSummary = currentWork?.objective ?? postureReason;
-  const model = state?.agent?.model?.active_model ?? state?.agent?.model?.effective_model ?? entry.model?.active_model ?? entry.model?.effective_model ?? "runtime default";
-  const modelSource = state?.agent?.model?.source ?? entry.model?.source;
-  const modelReasoningEffort = state?.agent?.model?.override_reasoning_effort ?? entry.model?.override_reasoning_effort ?? undefined;
+  const stateAgentId = state?.agent?.identity?.agent_id ?? state?.agent?.agent?.id;
+  const stateIncarnation = state?.agent?.identity?.incarnation;
+  const entryAgentId = entry.identity?.agent_id;
+  const entryIncarnation = entry.identity?.incarnation;
+  const stateIdentityCompatible =
+    state != null
+    && (entryAgentId == null || stateAgentId == null || entryAgentId === stateAgentId)
+    && (entryIncarnation == null || stateIncarnation == null || entryIncarnation === stateIncarnation);
+  const stateSource = stateIdentityCompatible ? state?.agent : undefined;
+  const stateDriver = stateSource
+    ? normalizeDriver(stateSource.execution_driver, stateSource.runtime_model)
+    : undefined;
+  const entryDriver = normalizeDriver(entry.execution_driver, entry.runtime_model);
+  const executionDriver = stateDriver ?? entryDriver;
+  const stateModelCompatible = stateSource != null && isSourceDriverCompatible(stateDriver, executionDriver);
+  const entryModelCompatible = isSourceDriverCompatible(entryDriver, executionDriver);
+  const selectedModelGroup =
+    (stateModelCompatible ? selectSourceModelGroup(stateSource, executionDriver?.kind) : undefined)
+    ?? (entryModelCompatible ? selectSourceModelGroup(entry, executionDriver?.kind) : undefined);
+  const rawModel =
+    selectedModelGroup?.active_model?.trim()
+    || selectedModelGroup?.effective_model?.trim()
+    || undefined;
+  const model = rawModel ?? (executionDriver?.kind === "native" ? "runtime default" : "");
+  const modelSource = selectedModelGroup?.source;
+  const modelSelection = selectedModelGroup?.effective_model;
+  const runtimeDefaultModel = selectedModelGroup?.runtime_default_model;
+  const modelReasoningEffort = selectedModelGroup?.override_reasoning_effort ?? undefined;
+  const stateAcpModel = stateModelCompatible
+    ? (stateSource.runtime_model?.kind === "acp" ? stateSource.runtime_model.acp : undefined)
+      ?? stateSource.agent?.acp_model
+      ?? undefined
+    : undefined;
+  const entryAcpModel =
+    entryModelCompatible && entry.runtime_model?.kind === "acp"
+      ? entry.runtime_model.acp ?? undefined
+      : undefined;
+  const acpModel =
+    executionDriver?.kind === "acp"
+      ? stateAcpModel ?? entryAcpModel
+      : undefined;
   const lifecycle = stringifyLifecycle(state?.agent?.lifecycle ?? entry.lifecycle ?? status);
+  const lifecycleHint = state?.agent?.lifecycle ?? (typeof entry.lifecycle === "object" ? entry.lifecycle : undefined);
   const currentRunId = state?.session?.current_run_id ?? entry.current_run_id ?? null;
+
+  const lifecycleAttachment = entry.lifecycle_attachment;
+  const directSupervisorAgentId = entry.direct_supervisor_agent_id;
+  const rootSupervisorAgentId = entry.root_supervisor_agent_id;
+  const operatorAttention = entry.operator_attention;
+  const foldedSubagentCount = entry.folded_subagent_count;
 
   return {
     id,
     name,
     canRename,
     incarnation,
+    ...(lifecycleAttachment !== undefined ? { lifecycleAttachment } : {}),
+    ...(directSupervisorAgentId !== undefined ? { directSupervisorAgentId } : {}),
+    ...(rootSupervisorAgentId !== undefined ? { rootSupervisorAgentId } : {}),
+    ...(operatorAttention !== undefined ? { operatorAttention } : {}),
+    ...(foldedSubagentCount !== undefined ? { foldedSubagentCount } : {}),
     badge: badgeFor(id),
     badgeHue: hueFor(id),
     profile,
@@ -2356,21 +3906,37 @@ function projectAgent(entry: AgentListEntryDto, state?: AgentStateDto, brief?: B
     attention: attentionLabel(pending, waitingCount),
     model,
     modelSource,
-    modelReasoningEffort: modelReasoningEffort ?? undefined,
+    modelSelection,
+    runtimeDefaultModel,
+    modelReasoningEffort,
+    modelServiceTier: selectedModelGroup?.effective_service_tier ?? undefined,
+    modelServiceTierOverride: selectedModelGroup?.override_service_tier ?? undefined,
+    executionDriver,
+    acpModel,
     footer: `${lifecycle} · ${posture}`,
+    acceptsInput: lifecycleHint?.accepts_external_messages !== false,
+    inputDisabledReason: typeof lifecycleHint?.operator_hint === "string" ? lifecycleHint.operator_hint : undefined,
     subtitle: `${status} · ${workspace}`,
     lastBrief: brief?.text ?? "",
     lastTurnTime: formatTime(brief?.created_at ?? state?.agent?.agent?.last_brief_at),
     pending,
     activeTaskCount,
+    activeWorkItemCount: state?.active_work_item_count,
+    activeTimerCount: state?.active_timer_count,
     waitingCount,
     posture,
     postureReason,
     currentRunId,
+    currentWorkItemId: state ? state.agent?.agent?.current_work_item_id ?? null : undefined,
     currentWork,
+    providerCooldownWait: state?.agent.agent.provider_cooldown_wait ?? undefined,
+    providerNeedsReview: state?.agent.agent.last_runtime_failure?.failure_artifact?.metadata?.provider_recovery === "needs_attention",
     workspaceSummary,
     attachedWorkspaces,
     tasks,
+    timers: state?.timers,
+    waits: state?.waits ?? [],
+    waitingReason: state?.agent.closure.waiting_reason ?? (typeof entry.waiting_reason === "string" ? entry.waiting_reason : undefined),
     workItems,
   };
 }
@@ -2405,6 +3971,7 @@ export interface RosterAgentEntry {
   agentId: string;
   entry: AgentListEntryDto;
   latestBriefPreview?: string;
+  latestBriefAt?: string;
   eventWindow: {
     eventHeadSeq: number;
     oldestRetainedSeq: number;
@@ -2421,6 +3988,7 @@ export function rosterAgentEntries(snapshot: AgentRosterSnapshotDto): RosterAgen
       agentId,
       entry,
       latestBriefPreview: generated.latest_brief?.preview || undefined,
+      latestBriefAt: generated.latest_brief?.created_at || undefined,
       eventWindow: {
         eventHeadSeq: generated.event_window.event_head_seq,
         oldestRetainedSeq: generated.event_window.oldest_retained_seq,
@@ -2435,13 +4003,28 @@ export function rosterAgentEntries(snapshot: AgentRosterSnapshotDto): RosterAgen
  * latest-Brief preview used for the roster line.
  */
 export function projectRosterAgents(snapshot: AgentRosterSnapshotDto): AgentSummary[] {
-  return rosterAgentEntries(snapshot).flatMap(({ entry, latestBriefPreview }) => {
+  return rosterAgentEntries(snapshot).flatMap(({ entry, latestBriefPreview, latestBriefAt }) => {
     const projected = projectAgent(entry);
     return [{
       ...projected,
       lastBrief: latestBriefPreview || projected.lastBrief,
+      ...(latestBriefAt ? { latestBriefAt } : {}),
     }];
   });
+}
+
+function formatWorkspaceModeDisplay(
+  intent?: string | null,
+  exclusive?: boolean | null,
+  accessMode?: string | null,
+): string | undefined {
+  if (intent && exclusive === false) {
+    return `${intent} (non-exclusive)`;
+  }
+  if (accessMode) {
+    return `legacy:${accessMode}`;
+  }
+  return intent ?? undefined;
 }
 
 function projectWorkspaceFromInfo(ws: AgentStateDto["workspace"]["workspaces"][number]): WorkspaceSummary {
@@ -2454,7 +4037,10 @@ function projectWorkspaceFromInfo(ws: AgentStateDto["workspace"]["workspaces"][n
     anchor,
     executionRootId: ws.execution_root_id ?? undefined,
     projectionKind: ws.projection_kind ?? undefined,
-    accessMode: ws.access_mode ?? undefined,
+    intent: ws.intent ?? undefined,
+    exclusive: ws.exclusive ?? undefined,
+    effectiveAccess: ws.effective_access ?? undefined,
+    accessMode: formatWorkspaceModeDisplay(ws.intent, ws.exclusive, ws.access_mode),
     executionRoot: ws.execution_root ?? undefined,
     cwd: ws.cwd ?? undefined,
     worktree: wt
@@ -2478,7 +4064,10 @@ function projectWorkspaceFromListEntry(entry: NonNullable<AgentListEntryDto["act
     anchor,
     executionRootId: entry.execution_root_id,
     projectionKind: entry.projection_kind,
-    accessMode: entry.access_mode,
+    intent: entry.intent ?? undefined,
+    exclusive: entry.exclusive ?? undefined,
+    effectiveAccess: entry.effective_access ?? undefined,
+    accessMode: formatWorkspaceModeDisplay(entry.intent, entry.exclusive, entry.access_mode),
     executionRoot: entry.execution_root,
     cwd: entry.cwd,
     worktree: metadata?.worktree_branch || metadata?.worktree_path
@@ -2498,7 +4087,7 @@ function basename(path: string): string | undefined {
   return normalized.split("/").pop();
 }
 
-function projectTasks(tasks: NonNullable<AgentStateDto["tasks"]>): TaskSummary[] {
+function projectTasks(tasks: (NonNullable<AgentStateDto["tasks"]>[number] & { target?: TaskTargetRef | null })[]): TaskSummary[] {
   return tasks
     .filter((task) => task.id)
     .map((task) => ({
@@ -2506,26 +4095,11 @@ function projectTasks(tasks: NonNullable<AgentStateDto["tasks"]>): TaskSummary[]
       kind: task.kind,
       status: task.status,
       summary: task.summary ?? task.id,
+      workItemId: task.work_item_id ?? undefined,
+      createdAt: task.created_at,
+      updatedAt: task.updated_at,
+      target: task.target,
     }));
-}
-
-function newestBriefFromEvents(
-  events: EventEnvelopeDto[],
-  briefRecordsById: Record<string, RuntimeBriefRecord> = {},
-): BriefRecordDto | undefined {
-  return events
-    .filter((event) => event.type === "brief_created")
-    .map((event) => {
-      const payload = event.payload && typeof event.payload === "object" ? (event.payload as Record<string, unknown>) : {};
-      const briefId = briefIdForPayload(payload);
-      const text = (briefId ? briefRecordsById[briefId]?.text : undefined) ??
-        (typeof payload.text === "string" ? payload.text : undefined);
-      const createdAt = typeof payload.created_at === "string" ? payload.created_at : event.ts;
-      const kind = typeof payload.kind === "string" ? payload.kind : undefined;
-      return { id: event.id, created_at: createdAt, text, kind };
-    })
-    .filter((brief) => brief.text)
-    .sort((left, right) => sortableTime(right.created_at) - sortableTime(left.created_at))[0];
 }
 
 function sortableTime(value: string | undefined): number {
@@ -2559,8 +4133,16 @@ export function projectModelOptions(response: RuntimeModelsDto): RuntimeModelOpt
       available: retryableFailure ? true : (entry.available ?? existing?.available ?? false),
       unavailableReason: retryableFailure ? undefined : entry.unavailable_reason,
       availabilityWarning: retryableFailure ? (entry.unavailable_reason ?? entry.failure_kind) : undefined,
+      decisionCapable: entry.resolved_capabilities?.decision_capable
+        ?? entry.policy?.decision_capable
+        ?? existing?.decisionCapable
+        ?? false,
+      decisionProtocol: entry.policy?.decision_protocol ?? existing?.decisionProtocol,
       supportsImageInput: entry.policy?.capabilities?.image_input ?? existing?.supportsImageInput ?? false,
       supportsImageGeneration: entry.policy?.capabilities?.image_generation ?? existing?.supportsImageGeneration ?? false,
+      viewImageSelectable: entry.media?.view_image?.call_selectable ?? existing?.viewImageSelectable,
+      generateImageSelectable: entry.media?.generate_image?.call_selectable ?? existing?.generateImageSelectable,
+      serviceTierOptions: serviceTierOptions(entry),
       supportsReasoningEffort: supportsReasoningEffort(entry) || (existing?.supportsReasoningEffort ?? false),
       reasoningEffortOptions: reasoningEffortOptions(entry).length
         ? reasoningEffortOptions(entry)
@@ -2575,7 +4157,7 @@ function projectAvailableModels(
   entries: Array<string | RuntimeAvailableModelDto>,
 ): RuntimeModelOption[] {
   return entries
-    .map((entry) => {
+    .map((entry): RuntimeModelOption | undefined => {
       const model = typeof entry === "string" ? entry : entry.model;
       if (!model) return undefined;
       const provider = typeof entry === "string" ? (model.split("/")[0] ?? "unknown") : (entry.provider ?? model.split("/")[0] ?? "unknown");
@@ -2590,8 +4172,11 @@ function projectAvailableModels(
         routeProvider: typeof entry === "string" ? provider : (entry.route_provider ?? provider),
         displayName: typeof entry === "string" ? model : (entry.display_name ?? model),
         available: true,
+        decisionCapable: typeof entry === "string" ? false : (entry.policy?.decision_capable ?? false),
+        decisionProtocol: typeof entry === "string" ? undefined : entry.policy?.decision_protocol,
         supportsImageInput: typeof entry === "string" ? false : (entry.capabilities?.image_input ?? false),
         supportsImageGeneration: typeof entry === "string" ? false : (entry.capabilities?.image_generation ?? false),
+        serviceTierOptions: typeof entry === "string" ? [] : serviceTierOptions(entry),
         supportsReasoningEffort: typeof entry === "string" ? false : supportsReasoningEffort(entry),
         reasoningEffortOptions: typeof entry === "string" ? [] : reasoningEffortOptions(entry),
       };
@@ -2604,6 +4189,11 @@ function modelRouteRef(model: string, providerFamily: string, endpoint: string):
   if (separator > 0 && model.slice(0, separator).includes("@")) return model;
   const modelName = separator >= 0 ? model.slice(separator + 1) : model;
   return `${providerFamily}@${endpoint}/${modelName}`;
+}
+
+function serviceTierOptions(entry: ModelAvailabilityDto | RuntimeAvailableModelDto): string[] {
+  const contracts = entry.resolved_capabilities?.endpoint?.accepted_parameters ?? entry.parameter_contracts ?? [];
+  return contracts.find((parameter) => parameter.name === "service_tier")?.allowed_values ?? [];
 }
 
 function supportsReasoningEffort(entry: ModelAvailabilityDto | RuntimeAvailableModelDto): boolean {
@@ -2642,13 +4232,7 @@ function selectCurrentWork(
   if (!currentWorkItemId) return undefined;
   const selected = workItems.find((item) => item.id === currentWorkItemId);
   if (!selected) return undefined;
-  return {
-    id: selected.id,
-    objective: selected.objective,
-    state: selected.state,
-    planStatus: selected.plan_status,
-    current: true,
-  };
+  return projectWorkItem(selected, currentWorkItemId);
 }
 
 function projectWorkItems(
@@ -2686,6 +4270,7 @@ function projectWorkItem(workItem: WorkItemTransportDto | undefined, currentWork
           relativePath: planArtifact.relative_path,
           workspaceAlias: planArtifact.workspace_alias ?? undefined,
           workspaceId: planArtifact.workspace_id,
+          hash: planArtifact.hash,
           preview: planArtifact.preview,
           previewComplete: planArtifact.preview_complete,
           updatedAt: planArtifact.updated_at,
@@ -2737,6 +4322,8 @@ function stringValue(value: unknown): string | undefined {
 export class RuntimeHttpError extends Error {
   readonly status: number;
   readonly code?: string;
+  readonly hint?: string;
+  readonly context?: Record<string, string>;
   readonly retryAfterSeconds?: number;
   /**
    * Known rich cursor extensions from `cursor_not_found` bodies (S2): the
@@ -2756,6 +4343,8 @@ export class RuntimeHttpError extends Error {
     status: number,
     reason?: string,
     code?: string,
+    hint?: string,
+    context?: Record<string, string>,
     retryAfterSeconds?: number,
     cursorExtensions?: RuntimeHttpError["cursorExtensions"],
   ) {
@@ -2763,12 +4352,16 @@ export class RuntimeHttpError extends Error {
     this.name = "RuntimeHttpError";
     this.status = status;
     this.code = code;
+    this.hint = hint;
+    this.context = context;
     this.retryAfterSeconds = retryAfterSeconds;
     this.cursorExtensions = cursorExtensions;
   }
 }
 
-async function httpRequestError(method: string, path: string, response: Response): Promise<RuntimeHttpError> {
+async function httpRequestError(
+  method: string, path: string, response: Pick<Response, "status" | "headers" | "json">,
+): Promise<RuntimeHttpError> {
   const envelope = await readErrorEnvelope(response);
   return new RuntimeHttpError(
     method,
@@ -2776,13 +4369,15 @@ async function httpRequestError(method: string, path: string, response: Response
     response.status,
     envelope?.error,
     envelope?.code,
+    envelope?.hint,
+    envelope?.context,
     parseRetryAfterSeconds(response),
     envelope?.extensions,
   );
 }
 
 /** Parse the delta-seconds form of the Retry-After response header. */
-function parseRetryAfterSeconds(response: Response): number | undefined {
+function parseRetryAfterSeconds(response: Pick<Response, "headers">): number | undefined {
   const raw = response.headers.get("retry-after");
   if (!raw) return undefined;
   const seconds = Number(raw.trim());
@@ -2798,9 +4393,15 @@ export function httpRetryAfterMs(error: unknown): number | undefined {
 }
 
 async function readErrorEnvelope(
-  response: Response,
+  response: Pick<Response, "headers" | "json">,
 ): Promise<
-  | { error?: string; code?: string; extensions?: RuntimeHttpError["cursorExtensions"] }
+  | {
+      error?: string;
+      code?: string;
+      hint?: string;
+      context?: Record<string, string>;
+      extensions?: RuntimeHttpError["cursorExtensions"];
+    }
   | undefined
 > {
   const contentType = response.headers.get("content-type") ?? "";
@@ -2822,6 +4423,15 @@ async function readErrorEnvelope(
     return {
       error: stringValue(record.error),
       code: stringValue(record.code),
+      hint: stringValue(record.hint),
+      context:
+        typeof record.context === "object" && record.context !== null
+          ? Object.fromEntries(
+              Object.entries(record.context).flatMap(([key, value]) =>
+                typeof value === "string" ? [[key, value]] : [],
+              ),
+            )
+          : undefined,
       extensions: hasExtensions ? extensions : undefined,
     };
   } catch {
@@ -2834,8 +4444,30 @@ export function isAuthRequiredError(error: unknown): boolean {
   return error instanceof RuntimeHttpError && error.code === "auth_required";
 }
 
+/**
+ * True when the remote rejected the request's authorization outright
+ * (401/403, with or without a machine-readable code). Unlike
+ * {@link isAuthRequiredError} this also covers proxies and gateways that
+ * answer without a JSON error envelope.
+ */
+export function isAuthRejectionError(error: unknown): boolean {
+  return error instanceof RuntimeHttpError
+    && (error.status === 401 || error.status === 403 || error.code === "auth_required");
+}
+
 export function isProjectionBusyError(error: unknown): boolean {
   return error instanceof RuntimeHttpError && error.status === 429 && error.code === "projection_busy";
+}
+
+/**
+ * True when an event page or per-Agent stream stopped because an event the
+ * daemon cannot safely classify belongs to this agent (#5808). This is a
+ * distinct non-success contract: it is not cursor expiry, and it must not be
+ * treated as a global connection failure. Consumers keep the last safe
+ * cursor, surface a per-agent diagnostic, and retry from the same position.
+ */
+export function isUnsafeEventGapError(error: unknown): boolean {
+  return error instanceof RuntimeHttpError && error.code === "unsafe_event_gap";
 }
 
 /** True when the request failed with HTTP 404 (resource missing or removed). */
@@ -2916,7 +4548,7 @@ function normalizeBaseUrl(value: string | undefined): string | undefined {
   return base.endsWith("/api") ? base : `${base}/api`;
 }
 
-function authorizationHeaders(token: string | undefined): Record<string, string> {
+export function authorizationHeaders(token: string | undefined): Record<string, string> {
   const trimmed = token?.trim();
   return trimmed ? { Authorization: `Bearer ${trimmed}` } : {};
 }

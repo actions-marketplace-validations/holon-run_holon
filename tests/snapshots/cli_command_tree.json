@@ -19,6 +19,91 @@
     "aliases": []
   },
   {
+    "path": "agent.acp-model",
+    "positionals": [],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "agent.acp-model.clear",
+    "positionals": [
+      {
+        "name": "agent_id",
+        "value_name": "AGENT_ID",
+        "index": null,
+        "required": false
+      }
+    ],
+    "flags": [
+      {
+        "long": "target",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "all",
+          "model",
+          "thinking-level"
+        ],
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "agent.acp-model.get",
+    "positionals": [
+      {
+        "name": "agent_id",
+        "value_name": "AGENT_ID",
+        "index": null,
+        "required": false
+      }
+    ],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "agent.acp-model.refresh",
+    "positionals": [
+      {
+        "name": "agent_id",
+        "value_name": "AGENT_ID",
+        "index": null,
+        "required": false
+      }
+    ],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "agent.acp-model.set",
+    "positionals": [
+      {
+        "name": "agent_id",
+        "value_name": "AGENT_ID",
+        "index": null,
+        "required": false
+      }
+    ],
+    "flags": [
+      {
+        "long": "model",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "thinking-level",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
     "path": "agent.create",
     "positionals": [
       {
@@ -29,6 +114,37 @@
       }
     ],
     "flags": [
+      {
+        "long": "acp-model",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "acp-role",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "driver",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "native",
+          "acp"
+        ],
+        "required": false
+      },
+      {
+        "long": "harness-profile",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
       {
         "long": "template",
         "short": null,
@@ -51,7 +167,7 @@
     ],
     "flags": [
       {
-        "long": "cascade-private-children",
+        "long": "archive",
         "short": null,
         "default_value": null,
         "possible_values": [
@@ -61,13 +177,108 @@
         "required": false
       },
       {
-        "long": "json",
+        "long": "cascade-supervised-children",
         "short": null,
         "default_value": null,
         "possible_values": [
           "true",
           "false"
         ],
+        "required": false
+      },
+      {
+        "long": "confirmation-token",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "deletion-id",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "dry-run",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "execution-root-id",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "expected-incarnation",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "force",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "from-policy-version",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "no-archive",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "reason",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "resolve",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "abandon",
+          "quarantine-worktree",
+          "resume-workspace",
+          "retain-conflicting-root",
+          "reverify-workspace",
+          "migrate-handoff-policy",
+          "retry-archive",
+          "retry-quarantined"
+        ],
+        "required": false
+      },
+      {
+        "long": "target-policy-version",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
         "required": false
       },
       {
@@ -101,6 +312,229 @@
     "aliases": []
   },
   {
+    "path": "agent.deletion-repair",
+    "positionals": [
+      {
+        "name": "agent_id",
+        "value_name": "AGENT_ID",
+        "index": null,
+        "required": false
+      }
+    ],
+    "flags": [
+      {
+        "long": "all-stopped",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "apply",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "confirmation-token",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "deletion-id",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "evidence-hash",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "evidence-revision",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "expected-incarnation",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "identity-revision",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "job-revision",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "observed-phase",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "reason-filter",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "agent.deletions",
+    "positionals": [],
+    "flags": [
+      {
+        "long": "deletion-id",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "execution-root-id",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "expected-version",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "incarnation",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "include-incomplete",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "resources",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "retry-root",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "status",
+        "short": null,
+        "default_value": "needs-attention",
+        "possible_values": [
+          "needs-attention",
+          "quarantined"
+        ],
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "agent.enqueue",
+    "positionals": [
+      {
+        "name": "text",
+        "value_name": "TEXT",
+        "index": null,
+        "required": false
+      }
+    ],
+    "flags": [
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "output",
+        "short": null,
+        "default_value": "auto",
+        "possible_values": [
+          "auto",
+          "json",
+          "text"
+        ],
+        "required": false
+      },
+      {
+        "long": "priority",
+        "short": null,
+        "default_value": "next",
+        "possible_values": [
+          "interject",
+          "next",
+          "normal",
+          "background"
+        ],
+        "required": false
+      },
+      {
+        "long": "stdin",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
     "path": "agent.get",
     "positionals": [
       {
@@ -110,13 +544,220 @@
         "required": false
       }
     ],
-    "flags": [],
+    "flags": [
+      {
+        "long": "detail",
+        "short": null,
+        "default_value": "compact",
+        "possible_values": [
+          "compact",
+          "full"
+        ],
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "agent.invocation",
+    "positionals": [
+      {
+        "name": "invocation_id",
+        "value_name": "INVOCATION_ID",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "output",
+        "short": null,
+        "default_value": "auto",
+        "possible_values": [
+          "auto",
+          "json",
+          "text"
+        ],
+        "required": false
+      },
+      {
+        "long": "wait-ms",
+        "short": null,
+        "default_value": "0",
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "agent.invoke",
+    "positionals": [
+      {
+        "name": "message",
+        "value_name": "MESSAGE",
+        "index": null,
+        "required": false
+      }
+    ],
+    "flags": [
+      {
+        "long": "acp-model",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "acp-profile",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "acp-role",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "driver",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "native",
+          "acp"
+        ],
+        "required": false
+      },
+      {
+        "long": "from",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "model",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "name",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "new-subagent",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "output",
+        "short": null,
+        "default_value": "auto",
+        "possible_values": [
+          "auto",
+          "json",
+          "text"
+        ],
+        "required": false
+      },
+      {
+        "long": "reply-timeout-ms",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "stdin",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "template",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "workspace-mode",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "inherit",
+          "worktree"
+        ],
+        "required": false
+      }
+    ],
     "aliases": []
   },
   {
     "path": "agent.list",
     "positionals": [],
-    "flags": [],
+    "flags": [
+      {
+        "long": "all",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "output",
+        "short": null,
+        "default_value": "auto",
+        "possible_values": [
+          "auto",
+          "json",
+          "text"
+        ],
+        "required": false
+      },
+      {
+        "long": "parent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "supervisor",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
     "aliases": []
   },
   {
@@ -167,7 +808,43 @@
         "required": false
       }
     ],
-    "flags": [],
+    "flags": [
+      {
+        "long": "reasoning-effort",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "service-tier",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "agent.promote",
+    "positionals": [
+      {
+        "name": "agent_id",
+        "value_name": "AGENT_ID",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "name",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
     "aliases": []
   },
   {
@@ -177,7 +854,7 @@
         "name": "agent_id",
         "value_name": "AGENT_ID",
         "index": null,
-        "required": true
+        "required": false
       }
     ],
     "flags": [
@@ -219,6 +896,85 @@
     "aliases": []
   },
   {
+    "path": "agent.send",
+    "positionals": [
+      {
+        "name": "target_agent_id",
+        "value_name": "TARGET_AGENT_ID",
+        "index": null,
+        "required": true
+      },
+      {
+        "name": "message",
+        "value_name": "MESSAGE",
+        "index": null,
+        "required": false
+      }
+    ],
+    "flags": [
+      {
+        "long": "correlation-id",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "forward",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "from",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "idempotency-key",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "output",
+        "short": null,
+        "default_value": "auto",
+        "possible_values": [
+          "auto",
+          "json",
+          "text"
+        ],
+        "required": false
+      },
+      {
+        "long": "reply-context-id",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "stdin",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
     "path": "agent.start",
     "positionals": [
       {
@@ -241,7 +997,18 @@
         "required": false
       }
     ],
-    "flags": [],
+    "flags": [
+      {
+        "long": "detail",
+        "short": null,
+        "default_value": "compact",
+        "possible_values": [
+          "compact",
+          "full"
+        ],
+        "required": false
+      }
+    ],
     "aliases": []
   },
   {
@@ -258,6 +1025,144 @@
     "aliases": []
   },
   {
+    "path": "agent.timezone",
+    "positionals": [],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "agent.timezone.clear",
+    "positionals": [
+      {
+        "name": "agent_id",
+        "value_name": "AGENT_ID",
+        "index": null,
+        "required": false
+      }
+    ],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "agent.timezone.get",
+    "positionals": [
+      {
+        "name": "agent_id",
+        "value_name": "AGENT_ID",
+        "index": null,
+        "required": false
+      }
+    ],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "agent.timezone.set",
+    "positionals": [
+      {
+        "name": "timezone",
+        "value_name": "TIMEZONE",
+        "index": null,
+        "required": true
+      },
+      {
+        "name": "agent_id",
+        "value_name": "AGENT_ID",
+        "index": null,
+        "required": false
+      }
+    ],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "agent.tree",
+    "positionals": [],
+    "flags": [
+      {
+        "long": "output",
+        "short": null,
+        "default_value": "auto",
+        "possible_values": [
+          "auto",
+          "json",
+          "text"
+        ],
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "agent.trigger",
+    "positionals": [],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "agent.trigger.revoke",
+    "positionals": [],
+    "flags": [
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "id",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "agent.trigger.rotate",
+    "positionals": [],
+    "flags": [
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "agent.trigger.status",
+    "positionals": [],
+    "flags": [
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "agent.trigger.url",
+    "positionals": [],
+    "flags": [
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
     "path": "commands",
     "positionals": [],
     "flags": [],
@@ -270,15 +1175,1158 @@
     "aliases": []
   },
   {
-    "path": "config.credentials",
+    "path": "config.connector",
     "positionals": [],
     "flags": [],
+    "aliases": [
+      "mcp"
+    ]
+  },
+  {
+    "path": "config.connector.add",
+    "positionals": [
+      {
+        "name": "connector_id",
+        "value_name": "CONNECTOR_ID",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "arg",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "close-timeout-ms",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "config",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "connect-timeout-ms",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "credential",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "description",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "disabled",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "env",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "exclusive-key",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "graphql",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "header",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "idle-ttl-secs",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "jsonrpc",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "mcp-http",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "mcp-stdio",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "min-poll-interval-ms",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "openapi",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "package",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "request-timeout-ms",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "schema-url",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "session-scope",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "per_agent",
+          "shared"
+        ],
+        "required": false
+      },
+      {
+        "long": "source",
+        "short": null,
+        "default_value": "official",
+        "possible_values": [
+          "official",
+          "custom"
+        ],
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "config.connector.approve-launch",
+    "positionals": [
+      {
+        "name": "connector_id",
+        "value_name": "CONNECTOR_ID",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "revoke",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "config.connector.bind",
+    "positionals": [
+      {
+        "name": "agent_id",
+        "value_name": "AGENT_ID",
+        "index": null,
+        "required": false
+      },
+      {
+        "name": "installation_id",
+        "value_name": "INSTALLATION_ID",
+        "index": null,
+        "required": false
+      }
+    ],
+    "flags": [
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "allow-arg",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "connector",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "delivery",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "poll",
+          "stream",
+          "push"
+        ],
+        "required": false
+      },
+      {
+        "long": "event",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "tool",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "config.connector.catalog",
+    "positionals": [],
+    "flags": [
+      {
+        "long": "category",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "id",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "output",
+        "short": null,
+        "default_value": "auto",
+        "possible_values": [
+          "auto",
+          "json",
+          "text"
+        ],
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "config.connector.disable",
+    "positionals": [
+      {
+        "name": "connector_id",
+        "value_name": "CONNECTOR_ID",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "config.connector.enable",
+    "positionals": [
+      {
+        "name": "connector_id",
+        "value_name": "CONNECTOR_ID",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "config.connector.export",
+    "positionals": [
+      {
+        "name": "id",
+        "value_name": "ID",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "out",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": true
+      },
+      {
+        "long": "source",
+        "short": null,
+        "default_value": "custom",
+        "possible_values": [
+          "official",
+          "custom"
+        ],
+        "required": false
+      },
+      {
+        "long": "version",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": true
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "config.connector.import",
+    "positionals": [
+      {
+        "name": "id",
+        "value_name": "ID",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "auth",
+        "short": null,
+        "default_value": "none",
+        "possible_values": [
+          "none",
+          "bearer"
+        ],
+        "required": false
+      },
+      {
+        "long": "base-url",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": true
+      },
+      {
+        "long": "file",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "name",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "stdin",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "summary",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "url",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "version",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": true
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "config.connector.install",
+    "positionals": [
+      {
+        "name": "id",
+        "value_name": "ID",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "version",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "config.connector.installed",
+    "positionals": [],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "config.connector.list",
+    "positionals": [],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "config.connector.normalize",
+    "positionals": [],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "config.connector.remove",
+    "positionals": [
+      {
+        "name": "connector_id",
+        "value_name": "CONNECTOR_ID",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "config.connector.rollback",
+    "positionals": [
+      {
+        "name": "connector_id",
+        "value_name": "CONNECTOR_ID",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "allow-operation",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "config",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "confirm",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "confirm-arg",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "confirm-auth",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "confirm-binding",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "confirm-command",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "confirm-credentials",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "confirm-permission",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "confirm-target",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "credential",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "to",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": true
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "config.connector.show",
+    "positionals": [
+      {
+        "name": "connector_id",
+        "value_name": "CONNECTOR_ID",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "config.connector.sync",
+    "positionals": [
+      {
+        "name": "connector_id",
+        "value_name": "CONNECTOR_ID",
+        "index": null,
+        "required": false
+      }
+    ],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "config.connector.unbind",
+    "positionals": [
+      {
+        "name": "agent_id",
+        "value_name": "AGENT_ID",
+        "index": null,
+        "required": false
+      },
+      {
+        "name": "installation_id",
+        "value_name": "INSTALLATION_ID",
+        "index": null,
+        "required": false
+      }
+    ],
+    "flags": [
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "connector",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "event",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "tool",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "config.connector.uninstall",
+    "positionals": [
+      {
+        "name": "id",
+        "value_name": "ID",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "source",
+        "short": null,
+        "default_value": "official",
+        "possible_values": [
+          "official",
+          "custom"
+        ],
+        "required": false
+      },
+      {
+        "long": "version",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": true
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "config.connector.upgrade",
+    "positionals": [
+      {
+        "name": "connector_id",
+        "value_name": "CONNECTOR_ID",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "allow-operation",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "config",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "confirm",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "confirm-arg",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "confirm-auth",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "confirm-binding",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "confirm-command",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "confirm-credentials",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "confirm-permission",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "confirm-target",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "credential",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "latest",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "to",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "config.credentials",
+    "positionals": [],
+    "flags": [
+      {
+        "long": "offline",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "config.credentials.import",
+    "positionals": [
+      {
+        "name": "profile",
+        "value_name": "PROFILE",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "from",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "gh"
+        ],
+        "required": true
+      },
+      {
+        "long": "hostname",
+        "short": null,
+        "default_value": "github.com",
+        "possible_values": null,
+        "required": false
+      }
+    ],
     "aliases": []
   },
   {
     "path": "config.credentials.list",
     "positionals": [],
     "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "config.credentials.oauth",
+    "positionals": [],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "config.credentials.oauth.complete",
+    "positionals": [
+      {
+        "name": "profile",
+        "value_name": "PROFILE",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "authorization-response",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "session-id",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": true
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "config.credentials.oauth.login",
+    "positionals": [
+      {
+        "name": "profile",
+        "value_name": "PROFILE",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "authorization-endpoint",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "client-id",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "client-secret",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "client-secret-stdin",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "device-authorization-endpoint",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "endpoint",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": true
+      },
+      {
+        "long": "flow",
+        "short": null,
+        "default_value": "authorization_code",
+        "possible_values": [
+          "authorization_code",
+          "device_code",
+          "client_credentials"
+        ],
+        "required": false
+      },
+      {
+        "long": "issuer",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "redirect-uri",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "registration-endpoint",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "registration-redirect-uri",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "resource-metadata-url",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "scope",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "token-endpoint",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "config.credentials.oauth.logout",
+    "positionals": [
+      {
+        "name": "profile",
+        "value_name": "PROFILE",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "config.credentials.oauth.refresh",
+    "positionals": [
+      {
+        "name": "profile",
+        "value_name": "PROFILE",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "config.credentials.oauth.start",
+    "positionals": [
+      {
+        "name": "profile",
+        "value_name": "PROFILE",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "authorization-endpoint",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "client-id",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "client-secret",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "client-secret-stdin",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "device-authorization-endpoint",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "endpoint",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": true
+      },
+      {
+        "long": "issuer",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "redirect-uri",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": true
+      },
+      {
+        "long": "registration-endpoint",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "resource-metadata-url",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "scope",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "token-endpoint",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
     "aliases": []
   },
   {
@@ -306,6 +2354,40 @@
     ],
     "flags": [
       {
+        "long": "confirm-binding",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "field",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "fields-json-stdin",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "header",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
         "long": "kind",
         "short": null,
         "default_value": null,
@@ -320,6 +2402,20 @@
         "required": false
       },
       {
+        "long": "package",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "password",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
         "long": "stdin",
         "short": null,
         "default_value": null,
@@ -327,6 +2423,13 @@
           "true",
           "false"
         ],
+        "required": false
+      },
+      {
+        "long": "username",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
         "required": false
       }
     ],
@@ -375,6 +2478,39 @@
     "aliases": []
   },
   {
+    "path": "config.model-providers",
+    "positionals": [],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "config.model-providers.list",
+    "positionals": [],
+    "flags": [
+      {
+        "long": "all",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "operation",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "view_image",
+          "generate_image"
+        ],
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
     "path": "config.models",
     "positionals": [],
     "flags": [],
@@ -383,7 +2519,35 @@
   {
     "path": "config.models.list",
     "positionals": [],
-    "flags": [],
+    "flags": [
+      {
+        "long": "all",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "operation",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "view_image",
+          "generate_image"
+        ],
+        "required": false
+      },
+      {
+        "long": "provider",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
     "aliases": []
   },
   {
@@ -430,6 +2594,68 @@
       }
     ],
     "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "config.providers.headers",
+    "positionals": [],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "config.providers.headers.set",
+    "positionals": [
+      {
+        "name": "provider",
+        "value_name": "PROVIDER",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "endpoint",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "header",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": true
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "config.providers.headers.unset",
+    "positionals": [
+      {
+        "name": "provider",
+        "value_name": "PROVIDER",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "endpoint",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "name",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": true
+      }
+    ],
     "aliases": []
   },
   {
@@ -533,10 +2759,18 @@
         "name": "value",
         "value_name": "VALUE",
         "index": null,
-        "required": true
+        "required": false
       }
     ],
-    "flags": [],
+    "flags": [
+      {
+        "long": "file",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
     "aliases": []
   },
   {
@@ -550,6 +2784,165 @@
       }
     ],
     "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "config.web-providers",
+    "positionals": [],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "connector",
+    "positionals": [],
+    "flags": [],
+    "aliases": [
+      "mcp"
+    ]
+  },
+  {
+    "path": "connector.call",
+    "positionals": [
+      {
+        "name": "connector_id",
+        "value_name": "CONNECTOR_ID",
+        "index": null,
+        "required": true
+      },
+      {
+        "name": "tool_name",
+        "value_name": "TOOL_NAME",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "arg",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "args-json",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "args-stdin",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "connector.list",
+    "positionals": [],
+    "flags": [
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "connector.restart-sessions",
+    "positionals": [
+      {
+        "name": "connector_id",
+        "value_name": "CONNECTOR_ID",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "connector.session",
+    "positionals": [],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "connector.session.kill",
+    "positionals": [
+      {
+        "name": "connector_id",
+        "value_name": "CONNECTOR_ID",
+        "index": null,
+        "required": true
+      },
+      {
+        "name": "session_key",
+        "value_name": "SESSION_KEY",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "connector.sessions",
+    "positionals": [
+      {
+        "name": "connector_id",
+        "value_name": "CONNECTOR_ID",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "connector.tools",
+    "positionals": [
+      {
+        "name": "connector_id",
+        "value_name": "CONNECTOR_ID",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
     "aliases": []
   },
   {
@@ -606,6 +2999,20 @@
     "aliases": []
   },
   {
+    "path": "daemon.quarantine",
+    "positionals": [],
+    "flags": [
+      {
+        "long": "retry",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
     "path": "daemon.restart",
     "positionals": [],
     "flags": [
@@ -616,6 +3023,7 @@
         "possible_values": [
           "local",
           "tunnel",
+          "cloudflare",
           "lan",
           "tailnet"
         ],
@@ -626,6 +3034,33 @@
         "short": null,
         "default_value": null,
         "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "cloudflare-token-file",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "desktop-integration",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "desktop-integration-if-unconfigured",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
         "required": false
       },
       {
@@ -647,6 +3082,16 @@
         "short": null,
         "default_value": null,
         "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "reset-serve-options",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
         "required": false
       },
       {
@@ -691,6 +3136,7 @@
         "possible_values": [
           "local",
           "tunnel",
+          "cloudflare",
           "lan",
           "tailnet"
         ],
@@ -701,6 +3147,33 @@
         "short": null,
         "default_value": null,
         "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "cloudflare-token-file",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "desktop-integration",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "desktop-integration-if-unconfigured",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
         "required": false
       },
       {
@@ -722,6 +3195,16 @@
         "short": null,
         "default_value": null,
         "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "reset-serve-options",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
         "required": false
       },
       {
@@ -768,6 +3251,23 @@
     "aliases": []
   },
   {
+    "path": "daemon.validate-startup",
+    "positionals": [],
+    "flags": [
+      {
+        "long": "migrate",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
     "path": "debug",
     "positionals": [],
     "flags": [],
@@ -804,18 +3304,7 @@
   {
     "path": "debug.performance",
     "positionals": [],
-    "flags": [
-      {
-        "long": "json",
-        "short": null,
-        "default_value": null,
-        "possible_values": [
-          "true",
-          "false"
-        ],
-        "required": false
-      }
-    ],
+    "flags": [],
     "aliases": []
   },
   {
@@ -896,16 +3385,6 @@
         "required": false
       },
       {
-        "long": "json",
-        "short": null,
-        "default_value": null,
-        "possible_values": [
-          "true",
-          "false"
-        ],
-        "required": false
-      },
-      {
         "long": "no-backup",
         "short": null,
         "default_value": null,
@@ -941,16 +3420,6 @@
         "required": false
       },
       {
-        "long": "json",
-        "short": null,
-        "default_value": null,
-        "possible_values": [
-          "true",
-          "false"
-        ],
-        "required": false
-      },
-      {
         "long": "sample-limit",
         "short": null,
         "default_value": "5",
@@ -963,9 +3432,15 @@
   {
     "path": "debug.runtime-db.compact",
     "positionals": [],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "debug.runtime-db.conversation-input-assignment-rollback",
+    "positionals": [],
     "flags": [
       {
-        "long": "json",
+        "long": "apply",
         "short": null,
         "default_value": null,
         "possible_values": [
@@ -990,15 +3465,169 @@
           "false"
         ],
         "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "debug.runtime-db.turn-settlement",
+    "positionals": [],
+    "flags": [
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
       },
       {
-        "long": "json",
+        "long": "apply",
         "short": null,
         "default_value": null,
         "possible_values": [
           "true",
           "false"
         ],
+        "required": false
+      },
+      {
+        "long": "diagnostic-sample-limit",
+        "short": null,
+        "default_value": "20",
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "no-backup",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "plan",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "turn",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "debug.runtime-db.wait-final-brief-publication",
+    "positionals": [],
+    "flags": [
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "apply",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "diagnostic-sample-limit",
+        "short": null,
+        "default_value": "20",
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "no-backup",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "plan",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "resume",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "debug.runtime-db.work-item-source-revision",
+    "positionals": [],
+    "flags": [
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "apply",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "batch",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "no-backup",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "work-item",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
         "required": false
       }
     ],
@@ -1057,16 +3686,6 @@
         "required": false
       },
       {
-        "long": "json",
-        "short": null,
-        "default_value": null,
-        "possible_values": [
-          "true",
-          "false"
-        ],
-        "required": false
-      },
-      {
         "long": "message-id",
         "short": null,
         "default_value": null,
@@ -1082,6 +3701,13 @@
           "false"
         ],
         "required": false
+      },
+      {
+        "long": "rearm-task-result",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
       }
     ],
     "aliases": []
@@ -1095,16 +3721,6 @@
         "short": null,
         "default_value": null,
         "possible_values": null,
-        "required": false
-      },
-      {
-        "long": "json",
-        "short": null,
-        "default_value": null,
-        "possible_values": [
-          "true",
-          "false"
-        ],
         "required": false
       },
       {
@@ -1136,16 +3752,6 @@
         "required": true
       },
       {
-        "long": "json",
-        "short": null,
-        "default_value": null,
-        "possible_values": [
-          "true",
-          "false"
-        ],
-        "required": false
-      },
-      {
         "long": "objective",
         "short": null,
         "default_value": null,
@@ -1174,20 +3780,34 @@
     ],
     "flags": [
       {
-        "long": "json",
-        "short": null,
-        "default_value": null,
-        "possible_values": [
-          "true",
-          "false"
-        ],
-        "required": false
-      },
-      {
         "long": "search",
         "short": null,
         "default_value": null,
         "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "docs",
+    "positionals": [
+      {
+        "name": "topic",
+        "value_name": "TOPIC",
+        "index": null,
+        "required": false
+      }
+    ],
+    "flags": [
+      {
+        "long": "output",
+        "short": null,
+        "default_value": "text",
+        "possible_values": [
+          "text",
+          "json"
+        ],
         "required": false
       }
     ],
@@ -1267,17 +3887,6 @@
         "required": false
       },
       {
-        "long": "max-level",
-        "short": null,
-        "default_value": null,
-        "possible_values": [
-          "info",
-          "verbose",
-          "debug"
-        ],
-        "required": false
-      },
-      {
         "long": "offline",
         "short": null,
         "default_value": null,
@@ -1298,6 +3907,695 @@
         "required": false
       }
     ],
+    "aliases": []
+  },
+  {
+    "path": "inbox",
+    "positionals": [],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "inbox.ack",
+    "positionals": [],
+    "flags": [
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "id",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "through",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "inbox.context",
+    "positionals": [
+      {
+        "name": "position",
+        "value_name": "POSITION",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "after",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "before",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "inbox.follow",
+    "positionals": [
+      {
+        "name": "connector",
+        "value_name": "CONNECTOR",
+        "index": null,
+        "required": true
+      },
+      {
+        "name": "template",
+        "value_name": "TEMPLATE",
+        "index": null,
+        "required": false
+      },
+      {
+        "name": "target",
+        "value_name": "TARGET",
+        "index": null,
+        "required": false
+      }
+    ],
+    "flags": [
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "dry-run",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "list",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "inbox.follow-pr",
+    "positionals": [
+      {
+        "name": "pr_ref",
+        "value_name": "OWNER/REPO#NUMBER",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "connector",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "inbox.lookup",
+    "positionals": [],
+    "flags": [
+      {
+        "long": "after",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "entity-key",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "limit",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "operation-key",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "inbox.read",
+    "positionals": [
+      {
+        "name": "entry_id",
+        "value_name": "ENTRY_ID",
+        "index": null,
+        "required": false
+      }
+    ],
+    "flags": [
+      {
+        "long": "ack-through",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "after",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "binding",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "group",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "group-by-key",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "include-acked",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "limit",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "inbox.status",
+    "positionals": [],
+    "flags": [
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "inbox.sub",
+    "positionals": [],
+    "flags": [
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "inbox.sub.add",
+    "positionals": [
+      {
+        "name": "event_name",
+        "value_name": "EVENT_NAME",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "arg",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "args-json",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "connector",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "delivery",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "auto",
+          "poll",
+          "stream"
+        ],
+        "required": false
+      },
+      {
+        "long": "max-hold-ms",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "policy",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "coalesced",
+          "quiet"
+        ],
+        "required": false
+      },
+      {
+        "long": "quiet-window-ms",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "receive-filter",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "retire-on-terminal",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "ttl",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "wake-filter",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "inbox.sub.doctor",
+    "positionals": [
+      {
+        "name": "binding_id",
+        "value_name": "BINDING_ID",
+        "index": null,
+        "required": false
+      }
+    ],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "inbox.sub.list",
+    "positionals": [],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "inbox.sub.remove",
+    "positionals": [
+      {
+        "name": "binding_id",
+        "value_name": "BINDING_ID",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "inbox.sub.status",
+    "positionals": [
+      {
+        "name": "binding_id",
+        "value_name": "BINDING_ID",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "inbox.subscribe",
+    "positionals": [
+      {
+        "name": "event_name",
+        "value_name": "EVENT_NAME",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "arg",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "args-json",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "connector",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "delivery",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "auto",
+          "poll",
+          "stream"
+        ],
+        "required": false
+      },
+      {
+        "long": "max-hold-ms",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "policy",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "coalesced",
+          "quiet"
+        ],
+        "required": false
+      },
+      {
+        "long": "quiet-window-ms",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "receive-filter",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "retire-on-terminal",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "ttl",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "wake-filter",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "inbox.webhook",
+    "positionals": [],
+    "flags": [
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "inbox.webhook.list",
+    "positionals": [],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "inbox.webhook.revoke",
+    "positionals": [],
+    "flags": [
+      {
+        "long": "name",
+        "short": null,
+        "default_value": "default",
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "inbox.webhook.rotate",
+    "positionals": [],
+    "flags": [
+      {
+        "long": "name",
+        "short": null,
+        "default_value": "default",
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "inbox.webhook.url",
+    "positionals": [],
+    "flags": [
+      {
+        "long": "max-hold-ms",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "name",
+        "short": null,
+        "default_value": "default",
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "policy",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "coalesced",
+          "quiet"
+        ],
+        "required": false
+      },
+      {
+        "long": "quiet-window-ms",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "receive-filter",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "wake-filter",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "login",
+    "positionals": [],
+    "flags": [
+      {
+        "long": "device",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "session-store",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "system",
+          "file"
+        ],
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "logout",
+    "positionals": [],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "memory",
+    "positionals": [],
+    "flags": [],
     "aliases": []
   },
   {
@@ -1338,6 +4636,101 @@
     "aliases": []
   },
   {
+    "path": "memory.get",
+    "positionals": [
+      {
+        "name": "source_ref",
+        "value_name": "SOURCE_REF",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "max-chars",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "output",
+        "short": null,
+        "default_value": "auto",
+        "possible_values": [
+          "auto",
+          "json",
+          "text"
+        ],
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "memory.search",
+    "positionals": [
+      {
+        "name": "query",
+        "value_name": "QUERY",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "include-all-workspaces",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "limit",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "output",
+        "short": null,
+        "default_value": "auto",
+        "possible_values": [
+          "auto",
+          "json",
+          "text"
+        ],
+        "required": false
+      },
+      {
+        "long": "type",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
     "path": "models-dev",
     "positionals": [],
     "flags": [],
@@ -1348,7 +4741,28 @@
     "positionals": [],
     "flags": [
       {
-        "long": "json",
+        "long": "snapshot",
+        "short": null,
+        "default_value": "models.dev/snapshot.json",
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "models-dev.coverage",
+    "positionals": [],
+    "flags": [
+      {
+        "long": "baseline",
+        "short": null,
+        "default_value": "models.dev/metadata-review.json",
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "check",
         "short": null,
         "default_value": null,
         "possible_values": [
@@ -1379,6 +4793,13 @@
         "required": false
       },
       {
+        "long": "supplement-path",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
         "long": "url",
         "short": null,
         "default_value": "https://models.dev/api.json",
@@ -1398,6 +4819,13 @@
         "default_value": "models.dev",
         "possible_values": null,
         "required": false
+      },
+      {
+        "long": "supplement-path",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
       }
     ],
     "aliases": []
@@ -1405,18 +4833,109 @@
   {
     "path": "onboard",
     "positionals": [],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "profile",
+    "positionals": [],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "profile.add",
+    "positionals": [
+      {
+        "name": "name",
+        "value_name": "NAME",
+        "index": null,
+        "required": true
+      },
+      {
+        "name": "url",
+        "value_name": "URL",
+        "index": null,
+        "required": true
+      }
+    ],
     "flags": [
       {
-        "long": "json",
+        "long": "credential",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "profile.check",
+    "positionals": [
+      {
+        "name": "name",
+        "value_name": "NAME",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "profile.list",
+    "positionals": [],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "profile.pair",
+    "positionals": [
+      {
+        "name": "name",
+        "value_name": "NAME",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "session-store",
         "short": null,
         "default_value": null,
         "possible_values": [
-          "true",
-          "false"
+          "system",
+          "file"
         ],
         "required": false
       }
     ],
+    "aliases": []
+  },
+  {
+    "path": "profile.remove",
+    "positionals": [
+      {
+        "name": "name",
+        "value_name": "NAME",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "profile.show",
+    "positionals": [
+      {
+        "name": "name",
+        "value_name": "NAME",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [],
     "aliases": []
   },
   {
@@ -1436,6 +4955,256 @@
         "default_value": null,
         "possible_values": null,
         "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "queue",
+    "positionals": [],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "queue.dead-letter",
+    "positionals": [],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "queue.dead-letter.ack",
+    "positionals": [
+      {
+        "name": "message_id",
+        "value_name": "MESSAGE_ID",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": true
+      },
+      {
+        "long": "incarnation",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": true
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "queue.discard",
+    "positionals": [
+      {
+        "name": "message_id",
+        "value_name": "MESSAGE_ID",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": true
+      },
+      {
+        "long": "confirm",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "reason",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": true
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "queue.dispositions",
+    "positionals": [],
+    "flags": [
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": true
+      },
+      {
+        "long": "cursor",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "disposition",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "degraded",
+          "dead-lettered"
+        ],
+        "required": false
+      },
+      {
+        "long": "include-acknowledged",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "limit",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "queue.inject",
+    "positionals": [
+      {
+        "name": "message_id",
+        "value_name": "MESSAGE_ID",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": true
+      },
+      {
+        "long": "expected-turn-id",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "queue.inspect",
+    "positionals": [
+      {
+        "name": "message_id",
+        "value_name": "MESSAGE_ID",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": true
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "queue.messages",
+    "positionals": [],
+    "flags": [
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": true
+      },
+      {
+        "long": "created-before",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "cursor",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "limit",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "origin-kind",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "priority",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "interject",
+          "next",
+          "normal",
+          "background"
+        ],
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "queue.promote",
+    "positionals": [
+      {
+        "name": "message_id",
+        "value_name": "MESSAGE_ID",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": true
       }
     ],
     "aliases": []
@@ -1495,16 +5264,6 @@
         "required": false
       },
       {
-        "long": "json",
-        "short": null,
-        "default_value": null,
-        "possible_values": [
-          "true",
-          "false"
-        ],
-        "required": false
-      },
-      {
         "long": "max-turns",
         "short": null,
         "default_value": null,
@@ -1549,6 +5308,7 @@
         "possible_values": [
           "local",
           "tunnel",
+          "cloudflare",
           "lan",
           "tailnet"
         ],
@@ -1559,6 +5319,33 @@
         "short": null,
         "default_value": null,
         "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "cloudflare-token-file",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "desktop-integration",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "desktop-integration-if-unconfigured",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
         "required": false
       },
       {
@@ -1580,6 +5367,16 @@
         "short": null,
         "default_value": null,
         "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "reset-serve-options",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
         "required": false
       },
       {
@@ -1918,16 +5715,6 @@
         "required": false
       },
       {
-        "long": "json",
-        "short": null,
-        "default_value": null,
-        "possible_values": [
-          "true",
-          "false"
-        ],
-        "required": false
-      },
-      {
         "long": "max-turns",
         "short": null,
         "default_value": null,
@@ -1970,6 +5757,13 @@
         "required": false
       },
       {
+        "long": "timeout-seconds",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
         "long": "workspace",
         "short": null,
         "default_value": null,
@@ -1998,9 +5792,57 @@
         "required": false
       },
       {
+        "long": "cursor",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "follow",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "include-progress",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
         "long": "limit",
         "short": null,
         "default_value": "20",
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "max-bytes",
+        "short": null,
+        "default_value": "65536",
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "max-events",
+        "short": null,
+        "default_value": "100",
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "timeout-ms",
+        "short": null,
+        "default_value": "5000",
         "possible_values": null,
         "required": false
       }
@@ -2056,44 +5898,6 @@
         "long": "limit",
         "short": null,
         "default_value": "50",
-        "possible_values": null,
-        "required": false
-      }
-    ],
-    "aliases": []
-  },
-  {
-    "path": "task.output",
-    "positionals": [
-      {
-        "name": "task_id",
-        "value_name": "TASK_ID",
-        "index": null,
-        "required": true
-      }
-    ],
-    "flags": [
-      {
-        "long": "agent",
-        "short": null,
-        "default_value": null,
-        "possible_values": null,
-        "required": false
-      },
-      {
-        "long": "block",
-        "short": null,
-        "default_value": null,
-        "possible_values": [
-          "true",
-          "false"
-        ],
-        "required": false
-      },
-      {
-        "long": "timeout-ms",
-        "short": null,
-        "default_value": null,
         "possible_values": null,
         "required": false
       }
@@ -2219,6 +6023,31 @@
     "aliases": []
   },
   {
+    "path": "template",
+    "positionals": [],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "template.catalog",
+    "positionals": [],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "template.show",
+    "positionals": [
+      {
+        "name": "catalog_id",
+        "value_name": "CATALOG_ID",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [],
+    "aliases": []
+  },
+  {
     "path": "timer",
     "positionals": [],
     "flags": [
@@ -2237,6 +6066,13 @@
         "required": false
       },
       {
+        "long": "calendar-expression",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
         "long": "every-ms",
         "short": null,
         "default_value": null,
@@ -2245,6 +6081,13 @@
       },
       {
         "long": "summary",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "timezone",
         "short": null,
         "default_value": null,
         "possible_values": null,
@@ -2283,10 +6126,24 @@
         "short": null,
         "default_value": null,
         "possible_values": null,
-        "required": true
+        "required": false
       },
       {
         "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "at",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "calendar-expression",
         "short": null,
         "default_value": null,
         "possible_values": null,
@@ -2300,10 +6157,118 @@
         "required": false
       },
       {
+        "long": "instruction",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
         "long": "summary",
         "short": null,
         "default_value": null,
         "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "timezone",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "title",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "timer.edit",
+    "positionals": [
+      {
+        "name": "timer_id",
+        "value_name": "TIMER_ID",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "clear-instruction",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "clear-title",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "instruction",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "title",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "timer.get",
+    "positionals": [
+      {
+        "name": "timer_id",
+        "value_name": "TIMER_ID",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "output",
+        "short": null,
+        "default_value": "auto",
+        "possible_values": [
+          "auto",
+          "json",
+          "text"
+        ],
         "required": false
       }
     ],
@@ -2324,6 +6289,48 @@
         "long": "limit",
         "short": null,
         "default_value": "50",
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "timer.pause",
+    "positionals": [
+      {
+        "name": "timer_id",
+        "value_name": "TIMER_ID",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "timer.resume",
+    "positionals": [
+      {
+        "name": "timer_id",
+        "value_name": "TIMER_ID",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
         "possible_values": null,
         "required": false
       }
@@ -2355,6 +6362,13 @@
     "path": "tui",
     "positionals": [],
     "flags": [
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
       {
         "long": "connect",
         "short": null,
@@ -2394,6 +6408,12 @@
         "required": false
       }
     ],
+    "aliases": []
+  },
+  {
+    "path": "whoami",
+    "positionals": [],
+    "flags": [],
     "aliases": []
   },
   {
@@ -2491,10 +6511,39 @@
         "required": false
       },
       {
+        "long": "filter",
+        "short": null,
+        "default_value": "all",
+        "possible_values": [
+          "all",
+          "current",
+          "open",
+          "completing",
+          "completed",
+          "queued",
+          "yielded",
+          "blocked",
+          "waiting_for_operator",
+          "runnable"
+        ],
+        "required": false
+      },
+      {
         "long": "limit",
         "short": null,
         "default_value": "50",
         "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "output",
+        "short": null,
+        "default_value": "auto",
+        "possible_values": [
+          "auto",
+          "json",
+          "text"
+        ],
         "required": false
       }
     ],
@@ -2648,6 +6697,389 @@
     "flags": [
       {
         "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "confirm-agent-home-recovery",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "workspace.list",
+    "positionals": [],
+    "flags": [
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "all",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "workspace.reconcile",
+    "positionals": [
+      {
+        "name": "workspace_id",
+        "value_name": "WORKSPACE_ID",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "apply",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "workspace.repair",
+    "positionals": [
+      {
+        "name": "path",
+        "value_name": "PATH",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "workspace.status",
+    "positionals": [],
+    "flags": [
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "git-status",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "include-removed",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "output",
+        "short": null,
+        "default_value": "auto",
+        "possible_values": [
+          "auto",
+          "json",
+          "text"
+        ],
+        "required": false
+      },
+      {
+        "long": "refresh",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "workspace.switch",
+    "positionals": [],
+    "flags": [
+      {
+        "long": "access-mode",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "shared-read",
+          "exclusive-write"
+        ],
+        "required": false
+      },
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "cwd",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "exclusive",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "execution-root-id",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "intent",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "read",
+          "write"
+        ],
+        "required": false
+      },
+      {
+        "long": "output",
+        "short": null,
+        "default_value": "auto",
+        "possible_values": [
+          "auto",
+          "json",
+          "text"
+        ],
+        "required": false
+      },
+      {
+        "long": "path",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "workspace-id",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "workspace.worktree",
+    "positionals": [],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "workspace.worktree.create",
+    "positionals": [],
+    "flags": [
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "base-ref",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": true
+      },
+      {
+        "long": "branch",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": true
+      },
+      {
+        "long": "label",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "no-activate",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "on-existing",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "reuse",
+          "error"
+        ],
+        "required": false
+      },
+      {
+        "long": "output",
+        "short": null,
+        "default_value": "auto",
+        "possible_values": [
+          "auto",
+          "json",
+          "text"
+        ],
+        "required": false
+      },
+      {
+        "long": "path",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "workspace-id",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": true
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "workspace.worktree.list",
+    "positionals": [],
+    "flags": [
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "output",
+        "short": null,
+        "default_value": "auto",
+        "possible_values": [
+          "auto",
+          "json",
+          "text"
+        ],
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "workspace.worktree.remove",
+    "positionals": [],
+    "flags": [
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "branch-policy",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "keep",
+          "delete-if-merged"
+        ],
+        "required": false
+      },
+      {
+        "long": "execution-root-id",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "merged-into",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "output",
+        "short": null,
+        "default_value": "auto",
+        "possible_values": [
+          "auto",
+          "json",
+          "text"
+        ],
+        "required": false
+      },
+      {
+        "long": "path",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "return-to",
         "short": null,
         "default_value": null,
         "possible_values": null,

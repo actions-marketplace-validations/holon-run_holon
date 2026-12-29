@@ -11,14 +11,13 @@ import {
 } from "./session-reducer";
 
 describe("reduceAgentSessionTimeline", () => {
-  it("preserves unknown current schemas outside the domain projection", () => {
+  it("does not project opaque future events without registry metadata", () => {
     const timeline = reduceAgentSessionTimeline({
       events: {
         events: [
           {
             id: "event-unknown-schema",
             event_seq: 1,
-            contract_version: 3,
             payload_schema: "holon.runtime_event.future_message",
             payload_schema_version: 1,
             ts: "2026-07-16T10:00:00Z",
@@ -32,7 +31,7 @@ describe("reduceAgentSessionTimeline", () => {
       },
     });
 
-    expect(timeline).toEqual([]);
+    expect(timeline).toHaveLength(0);
   });
 
   it("projects operator input events into the timeline", () => {
@@ -104,6 +103,81 @@ describe("reduceAgentSessionTimeline", () => {
     });
     expect(timeline[1]).toMatchObject({ id: "event-2", kind: "operator" });
     expect(timeline[1].senderName).toBeUndefined();
+  });
+
+  it("projects trusted routing metadata for direct and forwarded agent messages", () => {
+    const direct = reduceAgentSessionTimeline({
+      events: {
+        events: [
+          event({
+            id: "event-direct",
+            event_seq: 1,
+            type: "message_enqueued",
+            payload: {
+              message_id: "msg-direct",
+              origin: { kind: "system" },
+              body: { text: "direct" },
+              routing_context: {
+                message_id: "msg-direct",
+                sender_agent_id: "agent-a",
+                recipient_agent_id: "agent-b",
+                reply_to_agent_id: "agent-a",
+                correlation_id: "corr-direct",
+              },
+            },
+          }),
+        ],
+      },
+    });
+    const forwarded = reduceAgentSessionTimeline({
+      events: {
+        events: [
+          event({
+            id: "event-forwarded",
+            event_seq: 2,
+            type: "message_enqueued",
+            payload: {
+              message_id: "msg-forwarded",
+              origin: { kind: "system" },
+              body: { text: "forwarded" },
+              routing_context: {
+                message_id: "msg-forwarded",
+                sender_agent_id: "relay-agent",
+                recipient_agent_id: "agent-c",
+                reply_to_agent_id: "agent-a",
+                in_reply_to_message_id: "msg-direct",
+                original_sender_agent_id: "agent-a",
+                original_reply_to_agent_id: "agent-a",
+              },
+            },
+          }),
+        ],
+      },
+    });
+
+    expect(direct[0]).toMatchObject({
+      routingContext: {
+        sender_agent_id: "agent-a",
+        recipient_agent_id: "agent-b",
+        reply_to_agent_id: "agent-a",
+        correlation_id: "corr-direct",
+      },
+      detail: {
+        label: "Message routing",
+        text: expect.stringContaining("sender: agent-a"),
+      },
+    });
+    expect(forwarded[0]).toMatchObject({
+      routingContext: {
+        sender_agent_id: "relay-agent",
+        recipient_agent_id: "agent-c",
+        original_sender_agent_id: "agent-a",
+        original_reply_to_agent_id: "agent-a",
+      },
+      detail: {
+        text: expect.stringContaining("forwarded"),
+      },
+    });
   });
 
   it("hydrates slim operator message events from the message cache", () => {
@@ -277,7 +351,7 @@ describe("reduceAgentSessionTimeline", () => {
             input: {
               agent_id: "reviewer",
               preset: "public_named",
-              template: "holon-reviewer",
+              template: "code-reviewer",
               initial_message: "Review issue #2150",
             },
             summary: "agent_id=reviewer",
@@ -303,7 +377,7 @@ describe("reduceAgentSessionTimeline", () => {
     });
 
     expect(timeline.map((item) => item.body)).toEqual([
-      expect.stringContaining("Spawned agent · reviewer · public_named · holon-reviewer · Review issue #2150"),
+      expect.stringContaining("Spawned agent · reviewer · public_named · code-reviewer · Review issue #2150"),
       expect.stringContaining("Switched workspace · ws_issue_2150 · isolated"),
       expect.stringContaining("Enqueued follow-up · next · Continue issue #2150 implementation"),
       expect.stringContaining("Generated image · timeline · 1536x1024 · A tool execution timeline"),

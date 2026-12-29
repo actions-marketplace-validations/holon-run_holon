@@ -37,6 +37,44 @@ Initial domains are:
 Unknown errors are fail-closed: code `runtime_error`, domain `unknown`, and
 `retryable=false`.
 
+SQLite lock errors retain their primary and extended result codes. A pooled
+read lock failure or a transaction failure with a confirmed rollback is
+`storage/runtime_db_busy` and retryable. A raw lock failure without transaction
+certainty is `storage/runtime_db_locked`, with retry disabled until its original
+outcome is inspected. An indeterminate COMMIT or rollback remains
+`storage/runtime_db_outcome_unknown` and takes precedence over any nested busy
+error. A `SQLITE_FULL` transaction failure with a confirmed rollback is
+`storage/runtime_db_full` and retryable after storage space is available. These
+classifications never replay external commands or a completed business
+callback.
+Recovery errors report the recovery transaction's certainty; that certainty
+cannot establish absence of the original business receipt or release its
+frozen command descriptor.
+
+Across foreign `std::error::Error::source` boundaries (including runtime retry
+and lifecycle wrappers), transaction certainty, retryable storage markers, and
+recovery markers remain readable. A successful outer rollback never replaces an
+inner indeterminate COMMIT or rollback outcome.
+`persistence_certainty=indeterminate` with a known commit/rollback phase is
+positive evidence of uncertainty; a bare SQLite lock without transaction
+certainty or a `RuntimeDbRetryableError` marker instead records
+`missing_evidence=no_transaction_marker` (and at the message processing
+boundary, `call_site=message_processing`) without guessing a transaction phase.
+Non-lock domain conflicts and `RuntimeDbRetryableError` errors do not emit
+`missing_evidence`. Recovery diagnostics identify `attempt=recovery` separately
+from `attempt=original`. Only static storage labels, result codes, and outcome
+facts cross into message diagnostics, never underlying SQLite or wrapper text.
+Specialized tool settlement errors keep their own code and replay prohibition.
+
+`retryable` describes the storage operation only. It is not authorization to
+repeat a message, tool, or callback. See the [scheduler contract](runtime-scheduler-contract.md#message-processing-failures).
+
+Storage failure context may include the static operation/table, transaction
+phase, certainty, `sqlite_code` and `sqlite_extended_code`. It contains no SQL
+parameters or payloads. Slow successful writes and failed callbacks report
+writer queue wait, BEGIN wait and transaction lock duration separately. COMMIT
+failures report their unknown outcome rather than retrying the callback.
+
 `RuntimeErrorContext` contains correlation references:
 
 - `message_id`
@@ -71,17 +109,54 @@ do not create a stable code. Upstream provider codes such as
 `context_length_exceeded` are stored on the typed transport error and queried
 directly.
 
+Gemini GenerateContent content refusals use `gemini_content_blocked` with
+`InvalidResponse` / `FailFast`. Known refusal finish reasons take precedence
+over partial text and tool calls; prompt feedback can also reject a response
+without candidates. Only allowlisted reasons enter diagnostics; unknown prompt
+block reasons are represented by a fixed label. These refusals do not retry or
+schedule a fallback provider: changing the input requires an explicit decision,
+not availability recovery. This is a runtime routing policy, not a requirement
+of the Gemini protocol.
+
+Ordinary Gemini responses with no usable text or tool call use the existing
+retryable `EmptyResponse` budget, including responses with no candidates.
+`MAX_TOKENS` remains eligible for the existing continuation path even with
+empty content. Both failure classes preserve reported token usage. Fallback
+wrapping retains the typed cause so runtime failure artifacts and the Failure
+Brief can identify the provider error without weakening terminal settlement.
+
+TaskStatus settlement distinguishes an unproven Task generation
+(`task_status_generation_mismatch`), a mismatched Running status binding
+(`task_status_binding_mismatch`), and canonical Task qualification drift during
+persistence (`task_status_canonical_mismatch`). These are non-retryable Task
+errors. The existing bounded retry for typed state transition conflicts still
+applies, and unknown transaction outcomes retain priority.
+
 ## Boundary projections
 
 ### Tool
 
 `ToolError` retains `kind`, `message`, `details`, `recovery_hint`, and
 `retryable`. Additive `domain` and `source_chain` fields carry taxonomy data.
-`ToolError::from_anyhow` preserves an existing nested `ToolError`; otherwise it
+`holon::tool::tool_error_from_anyhow` preserves an existing nested `ToolError`; otherwise it
 projects the shared descriptor.
 
 Canonical tool failure output and audit events retain the structured
 `ToolError`. Existing model-visible receipt fields remain compatible.
+
+Expected lifecycle refusals use static `details.reason` values in both
+receipts and `tool_execution_failed` audit events:
+
+| Tool | `kind` | `details.reason` |
+| --- | --- | --- |
+| `DeleteAgent` | `agent_cleanup_blocked` | `runtime_execution_or_wake`, `unregistered_home_artifact` |
+| `RemoveWorktree` | `worktree_removal_blocked` | `checkout_identity_mismatch`, `worktree_generation_mismatch`, `worktree_occupied`, `worktree_locked` |
+| `RemoveWorktree` | `worktree_removal_precondition_required` | `merged_into_required`, `return_to_required` |
+| `GetAgent` | `agent_deleted` | `agent_deleted` |
+
+These are non-retryable tool errors. They do not change admission checks,
+visibility, asynchronous deletion jobs, or successful cleanup dispositions.
+The structured diagnostics do not include artifact paths or Git lock text.
 
 ### HTTP and local client
 
@@ -101,10 +176,24 @@ Typed status mapping is:
 | `not_found` | 404 |
 | `conflict` | 409 |
 | `policy` | 403 |
+| retryable `runtime` (e.g. `agent_reconciliation_pending`) | 503 |
 | retryable `storage` / `io` | 503 |
 | retryable `provider` | 503 |
 | non-retryable `provider` | 502 |
 | other / unknown | 500 |
+
+Every HTTP `5xx` response emits exactly one structured `ERROR` log event in the
+unified HTTP response layer (`holon::http`) and echoes a server-generated
+`x-request-id` correlation header. The `5xx` log records `request_id`,
+`method`, static `route` template (`MatchedPath` or `<unmatched>`), `status`,
+`elapsed_ms`, `stage`, `domain`, stable `reason_code`, `retryable`,
+`commit_state`, and allowlisted identity fields (`agent_id`,
+`identity_incarnation`, `message_id`, `delivery_id`). Upstream handlers attach
+sanitized metadata rather than emitting duplicate `ERROR` logs, and routes
+without metadata fall back to static safe defaults (`stage="unknown"`,
+`domain="unknown"`, `reason_code="unclassified_server_error"`,
+`retryable=false`, `commit_state="unknown"`). Raw URIs, query strings, bodies,
+credentials, attachment contents, and unfiltered error chains are never logged.
 
 Endpoint-specific existing statuses and codes remain valid. The generic
 boundary mapping is used where an `anyhow::Error` reaches `error_response`.

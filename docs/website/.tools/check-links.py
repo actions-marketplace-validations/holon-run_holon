@@ -5,13 +5,15 @@ Checks README.md and docs/website/ for broken relative/absolute .md links.
 Site-root-absolute links (starting with /) in docs/website/ resolve relative
 to the website content root (docs/website/), matching mdorigin behavior.
 
-Also validates navigation links in mdorigin.config.json and catches
-trailing-slash mismatches (file-page URLs must not end with /).
+Also validates default and localized navigation links in
+mdorigin.config.json and catches trailing-slash mismatches (file-page URLs
+must not end with /).
 
 Run from the repository root:
     python3 docs/website/.tools/check-links.py
 """
 
+import argparse
 import json
 import os
 import re
@@ -21,6 +23,12 @@ REPO_ROOT = os.path.dirname(
     os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 )
 WEBSITE_DIR = os.path.join(REPO_ROOT, "docs/website")
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--root", default=WEBSITE_DIR, help="Website content root")
+args = parser.parse_args()
+WEBSITE_DIR = os.path.abspath(args.root)
+if not os.path.isfile(os.path.join(WEBSITE_DIR, "mdorigin.config.json")):
+    parser.error(f"not a website content root: {WEBSITE_DIR}")
 LINK_RE = re.compile(r'\[([^\]]*)\]\(([^)]*\.md[^)]*)\)')
 
 broken = 0
@@ -60,7 +68,7 @@ def collect_dir_pages():
     for root, subdirs, files in os.walk(WEBSITE_DIR):
         if '.tools/node_modules' in root:
             continue
-        subdirs[:] = [d for d in subdirs if d != 'node_modules']
+        subdirs[:] = [d for d in subdirs if d not in ('.tools', 'node_modules')]
         for f in files:
             if f in ('README.md', 'index.md'):
                 rel = os.path.relpath(root, WEBSITE_DIR).replace('\\', '/')
@@ -76,7 +84,7 @@ def check_trailing_slashes():
     for root, subdirs, files in os.walk(WEBSITE_DIR):
         if '.tools/node_modules' in root:
             continue
-        subdirs[:] = [d for d in subdirs if d != 'node_modules']
+        subdirs[:] = [d for d in subdirs if d not in ('.tools', 'node_modules')]
         for f in files:
             if not f.endswith('.md'):
                 continue
@@ -115,23 +123,29 @@ def check_nav_config():
     dir_pages = collect_dir_pages()
     with open(config_path) as f:
         config = json.load(f)
-    for nav in config.get('topNav', []):
-        href = nav['href']
-        clean = href.split('#')[0].split('?')[0]
-        # Skip external links
-        if href.startswith('http'):
-            continue
-        # Accept directory-backed routes
-        if clean in dir_pages:
-            continue
-        # Accept file-backed routes (non-trailing-slash .md files)
-        if not clean.endswith('/'):
-            file_path = os.path.join(
-                WEBSITE_DIR, clean.lstrip('/') + '.md')
-            if os.path.exists(file_path):
+    nav_groups = [config.get('topNav', [])]
+    nav_groups.extend(
+        locale.get('topNav', [])
+        for locale in config.get('locales', [])
+    )
+    for nav_group in nav_groups:
+        for nav in nav_group:
+            href = nav['href']
+            clean = href.split('#')[0].split('?')[0]
+            # Skip external links
+            if href.startswith('http'):
                 continue
-        print(f"  BROKEN-NAV: {href} ({nav['label']})")
-        broken += 1
+            # Accept directory-backed routes
+            if clean in dir_pages:
+                continue
+            # Accept file-backed routes (non-trailing-slash .md files)
+            if not clean.endswith('/'):
+                file_path = os.path.join(
+                    WEBSITE_DIR, clean.lstrip('/') + '.md')
+                if os.path.exists(file_path):
+                    continue
+            print(f"  BROKEN-NAV: {href} ({nav['label']})")
+            broken += 1
 
 
 print("=== Holon docs link check ===")
@@ -146,7 +160,7 @@ for root, dirs, files in os.walk(WEBSITE_DIR):
     if '.tools/node_modules' in root:
         dirs[:] = []
         continue
-    dirs[:] = [d for d in dirs if d != 'node_modules']
+    dirs[:] = [d for d in dirs if d not in ('.tools', 'node_modules')]
     for f in files:
         if f.endswith('.md'):
             check_file(os.path.join(root, f), WEBSITE_DIR)

@@ -14,14 +14,33 @@ append-oriented tables in `runtime.sqlite`:
 
 - `audit_events`;
 - `transcript_entries`;
-- `tool_executions`.
+- `tool_executions`;
+- `model_requests`;
+- orphaned `conversation_source_revisions` (keeping one `RetentionGap` witness
+  row per surviving turn);
+- settled `input_mutation_receipts` (together with matching
+  `dispatch_memory_auto_commands`);
+- terminal `queue_entries` (`processed`, `aborted`, `dropped`).
 
-Retention is disabled unless the operator explicitly sets
-`runtime.retention.enabled = true`. When enabled, a row is eligible only when
+The attempt-level usage ledger (`usage_attempts`, see
+[`runtime-usage-ledger`](runtime-usage-ledger.md)) also runs through this pass.
+It is append-only usage state rather than evidence, so it is bounded only by its
+own age window and row floor and has no strong-root protection.
+
+Retention is disabled by default (`runtime.retention.enabled = false`) and runs
+only when explicitly enabled by the operator (`runtime.retention.enabled = true`).
+When enabled, a row is eligible only when
 it is older than the table's age window and is outside the configured minimum
 row floor. Active runtime evidence, active WorkItem references, context
 episode references, pending memory-index outbox sources, and a recent completed
 turn tail are protected by typed business logic.
+
+Transcript and tool evidence belonging to a current `Deleting` identity is
+protected until that retirement finishes. Reports count these rows under
+`identity_deleting`; a stalled retirement can therefore delay reclamation.
+After the identity becomes `Deleted`, the usual age, row-floor, and reference
+rules apply. This protection does not change audit-event retention or authorize
+new evidence writes for a deleting identity.
 
 Online maintenance uses bounded transactions and optional incremental vacuum.
 Full `VACUUM` is an explicit offline operation.
@@ -56,21 +75,27 @@ The persisted surface is:
 
 ```toml
 [runtime.retention]
-enabled = true
+enabled = false
 audit_events_days = 30
 transcript_entries_days = 90
 tool_executions_days = 90
 audit_events_min_rows_per_scope = 4096
 transcript_entries_min_rows = 20000
 tool_executions_min_rows = 15000
+usage_attempts_days = 400
+usage_attempts_min_rows = 20000
 interval_hours = 6
 incremental_vacuum_pages = 256
 ```
 
-`enabled` defaults to `false`. All other values have validated defaults so an
-operator may enable the policy with only the boolean setting. Age and count
+`enabled` defaults to `false` (opt-in). All other values have
+validated defaults. Age and count
 values are positive. The audit floor cannot be lower than the HTTP event
 replay window.
+
+`usage_attempts_days` defaults to 400 so the usage ledger can cover
+year-over-year comparison; it is independent of the trace retention window and
+of trace sampling.
 
 The age and count conditions are conjunctive. A table or audit scope at or
 below its floor is skipped even when old rows exist. A maintenance pass must
@@ -89,6 +114,8 @@ Strong roots are:
 - `WorkItemRef.status == active` runtime source refs;
 - `ContextEpisodeRecord.source_refs`;
 - every unconsumed `runtime_index_outbox` source;
+- transcript and tool evidence of a current Deleting identity, until retirement
+  completes;
 - the configured table and audit-scope row floors.
 
 The collector reads typed records and normalized evidence columns. It must not
@@ -134,9 +161,46 @@ Rows must be older than the age cutoff, outside the global table floor, and
 unreferenced by the strong-root set. Candidate discovery is deterministic and
 oldest-first. Each transaction deletes at most a fixed internal batch.
 
-Deleting a tool execution also writes memory-index delete intents in the same
-transaction for every index source derived from that record. A rollback
-therefore preserves both the evidence and its current index state.
+The planner protects evidence of current Deleting identities in the same
+database view used for candidate selection and deletion, with protection reason
+`identity_deleting`. This preserves unfinished retirement and recovery
+responsibilities without granting those identities new execution or write
+authority. A stalled retirement delays reclamation; once the identity becomes
+Deleted, the normal age, floor, and strong-root checks apply.
+
+Surviving `TranscriptEntryKind::ToolResults` (`RefsWithWrapper`) references to
+`tool_executions` are tracked in an exact relation table
+(`transcript_tool_result_refs`, maintained on `INSERT` / `UPDATE` / `DELETE` of
+`transcript_entries`). Existing pre-`v144` databases install the table and
+triggers without a startup scan and backfill historical rows incrementally in
+bounded retention slices before `tool_executions` pruning unlocks, preserving
+exact reference protection across arbitrary timestamps, turns, and agents.
+
+Tool executions are not memory index sources, so deleting one writes no
+memory-index delete intent. Legacy index rows of any kind an older runtime
+wrote for a tool execution (`tool_command_receipt`, `tool_command_output`,
+`tool_execution_output`, and their `*_preview` variants) are hidden from search
+and pruned by the next index rebuild, not by retention.
+
+### Operational ledgers and projection revisions
+
+- `input_mutation_receipts` uses `audit_events_days` and
+  `audit_events_min_rows_per_scope`, protecting receipts referenced by
+  `task_stop_effects`, unfinished `dispatch_memory_checkpoints` /
+  `dispatch_memory_retired_handoffs` / open `turn_records`, or `Deleting`
+  identities, and deletes any matching `dispatch_memory_auto_commands` row in
+  the same transaction.
+- `model_requests` uses `tool_executions_days` and `tool_executions_min_rows`
+  with the same `identity_deleting` and strong-root protections.
+- `conversation_source_revisions` uses `transcript_entries_days` and
+  `transcript_entries_min_rows`, pruning only rows whose backing canonical
+  evidence row is already absent while keeping one newest witness row per
+  surviving turn so `DetailCoverageReason::RetentionGap` stays observable.
+- `queue_entries` uses `audit_events_days` and `audit_events_min_rows_per_scope`
+  and considers only `status IN ('processed', 'aborted', 'dropped')` (never
+  `queued`, `dequeued`, `interrupted`, `interjected`, `quarantined`, or
+  `withdrawn`), recording `current_read_prune_tombstones` before deletion when
+  `identity_incarnation` is set.
 
 ## Online Maintenance
 
@@ -144,10 +208,13 @@ The daemon owns at most one maintenance loop. The loop:
 
 1. reads the latest effective config;
 2. does nothing while retention is disabled;
-3. plans and executes one bounded pass;
+3. plans and executes one bounded pass (capping both per-table scan budgets and
+   per-pass delete batches with rotating in-memory cursors so large backlogs or
+   protected prefixes never stall the single-writer queue);
 4. optionally runs `PRAGMA incremental_vacuum(N)` only when the database is
    already in incremental auto-vacuum mode;
-5. waits for the configured interval or shutdown.
+5. schedules a short catch-up backoff (`5s`) while remaining expired backlog is
+   draining, and otherwise waits for the configured interval or shutdown.
 
 Failures are logged and retried only on a later scheduled round. They do not
 make the runtime unhealthy and do not trigger a tight retry loop.

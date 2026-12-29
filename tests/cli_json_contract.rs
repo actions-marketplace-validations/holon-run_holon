@@ -16,6 +16,9 @@ use std::{
 
 use serde_json::{json, Value};
 
+#[path = "support/cli_config_home_isolation.rs"]
+mod config_home_isolation;
+
 fn holon_bin() -> PathBuf {
     std::env::var_os("CARGO_BIN_EXE_holon")
         .map(PathBuf::from)
@@ -34,6 +37,12 @@ fn isolated_holon_command(home: &tempfile::TempDir) -> Command {
             "HOLON_SOCKET_PATH",
             home.path().join("run").join("missing.sock"),
         )
+        .env_remove("HOLON_CALLER_AGENT_ID")
+        .env_remove("HOLON_CALLER_SOURCE_TASK_ID")
+        .env_remove("HOLON_CALLER_SOURCE_TURN_ID")
+        .env_remove("HOLON_CALLER_SOURCE_WORK_ITEM_ID")
+        .env_remove("HOLON_CALLER_SOURCE_ACTIVATION_ID")
+        .env_remove("HOLON_CALLER_AUTHORITY_CLASS")
         .env_remove("HOLON_CONTROL_TOKEN")
         .env_remove("HOLON_CONTROL_AUTH_MODE")
         .env_remove("RUST_LOG");
@@ -42,6 +51,18 @@ fn isolated_holon_command(home: &tempfile::TempDir) -> Command {
 
 struct ServeChild {
     child: Child,
+    stderr: mpsc::Receiver<String>,
+}
+
+impl ServeChild {
+    fn diagnostics(&mut self) -> String {
+        let status = self.child.try_wait();
+        let stderr = self
+            .stderr
+            .recv_timeout(Duration::from_millis(100))
+            .unwrap_or_else(|error| format!("stderr capture unavailable: {error}"));
+        format!("child status: {status:?}\nstderr:\n{stderr}")
+    }
 }
 
 impl Drop for ServeChild {
@@ -60,8 +81,113 @@ fn serve_test_lock() -> &'static Mutex<()> {
 }
 
 fn spawn_local_serve(home: &tempfile::TempDir) -> (ServeChild, String) {
-    let mut child = isolated_holon_command(home)
-        .args(["serve", "--listen", "127.0.0.1:0"])
+    let mut command = isolated_holon_command(home);
+    command.args(["serve", "--listen", "127.0.0.1:0"]);
+    spawn_serve_command(command)
+}
+
+fn spawn_local_serve_with_env(
+    home: &tempfile::TempDir,
+    envs: &[(&str, &str)],
+) -> (ServeChild, String) {
+    let mut command = isolated_holon_command(home);
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    command.args(["serve", "--listen", "127.0.0.1:0"]);
+    spawn_serve_command(command)
+}
+
+fn forward_serve_stdout(reader: impl BufRead, line_tx: mpsc::Sender<std::io::Result<String>>) {
+    for line in reader.lines() {
+        // Keep the pipe open after the startup receiver has its listener address.
+        let _ = line_tx.send(line);
+    }
+}
+
+/// Fetch `GET /agents/{agent_id}/status?detail=full` from a spawned serve.
+///
+/// The full-status read can transiently answer a retryable 503 (for example
+/// storage busy while the serve runtime settles) even though narrower read
+/// paths already succeed. Retry that bounded window and assert the response
+/// shape so an error envelope is never compared as a `.model`-carrying
+/// summary.
+fn fetch_full_agent_status_with_retry(addr: &str, agent_id: &str) -> Value {
+    let url = format!("http://{addr}/api/agents/{agent_id}/status?detail=full");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut last_transient_body = String::from("none");
+    loop {
+        let response = reqwest::blocking::Client::new()
+            .get(&url)
+            .send()
+            .expect("fetch full agent status");
+        let status = response.status();
+        let body = response.text().expect("read full agent status body");
+        if status.as_u16() == 503 {
+            assert!(
+                Instant::now() < deadline,
+                "full agent status stayed transiently unavailable until the deadline; \
+                 last 503 body: {last_transient_body}"
+            );
+            last_transient_body = body;
+            thread::sleep(Duration::from_millis(200));
+            continue;
+        }
+        assert_eq!(
+            status,
+            reqwest::StatusCode::OK,
+            "full agent status should be 200, body: {body}"
+        );
+        let summary: Value = serde_json::from_str(&body).expect("decode full agent status");
+        assert!(
+            summary["identity"]["agent_id"].is_string(),
+            "full agent status should carry identity.agent_id, got: {summary}"
+        );
+        return summary;
+    }
+}
+
+/// Wait until the spawned `holon serve` reports `healthy: true`.
+///
+/// #4713: the listen-first startup order binds the HTTP listener before
+/// startup recovery finishes, so the `Holon listening on ...` stdout line no
+/// longer implies a ready control plane. Business routes only answer after
+/// the full router replaces the startup probe router, so readiness for CLI
+/// commands means the unauthenticated `/health` probe reports
+/// `healthy == true` (the same criterion `daemon_provider_recovery` uses).
+fn wait_for_serve_ready(serve: &mut ServeChild, addr: &str) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut last_body = String::from("no /health response");
+    loop {
+        if let Some(status) = serve.child.try_wait().expect("poll holon serve") {
+            panic!(
+                "holon serve exited before becoming healthy: {status}\n{}",
+                serve.diagnostics()
+            );
+        }
+        if let Ok(body) = reqwest::blocking::Client::new()
+            .get(format!("http://{addr}/health"))
+            .send()
+            .and_then(|response| response.text())
+        {
+            if let Ok(health) = serde_json::from_str::<Value>(&body) {
+                if health["healthy"] == true {
+                    return;
+                }
+            }
+            last_body = body;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "holon serve did not become healthy within 60s; last /health body: {last_body}\n{}",
+            serve.diagnostics()
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn spawn_serve_command(mut command: Command) -> (ServeChild, String) {
+    let mut child = command
         .env("HOLON_PRE_SERVER_RUNTIME_PREPARED", "1")
         .env("OPENAI_API_KEY", "test-openai-api-key")
         .stdout(Stdio::piped())
@@ -72,12 +198,7 @@ fn spawn_local_serve(home: &tempfile::TempDir) -> (ServeChild, String) {
     let stderr = child.stderr.take().expect("serve stderr should be piped");
     let (line_tx, line_rx) = mpsc::channel();
     thread::spawn(move || {
-        let reader = BufReader::new(stdout);
-        for line in reader.lines() {
-            if line_tx.send(line).is_err() {
-                break;
-            }
-        }
+        forward_serve_stdout(BufReader::new(stdout), line_tx);
     });
     let (stderr_tx, stderr_rx) = mpsc::channel();
     thread::spawn(move || {
@@ -97,15 +218,17 @@ fn spawn_local_serve(home: &tempfile::TempDir) -> (ServeChild, String) {
         }
         let _ = stderr_tx.send(captured);
     });
+    let mut serve = ServeChild {
+        child,
+        stderr: stderr_rx,
+    };
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut addr = None;
     while Instant::now() < deadline {
-        if let Some(status) = child.try_wait().expect("poll holon serve") {
-            let stderr = stderr_rx
-                .recv_timeout(Duration::from_millis(100))
-                .unwrap_or_default();
+        if let Some(status) = serve.child.try_wait().expect("poll holon serve") {
             panic!(
-                "holon serve exited before printing listening address: {status}\nstderr:\n{stderr}"
+                "holon serve exited before printing listening address: {status}\n{}",
+                serve.diagnostics()
             );
         }
         match line_rx.recv_timeout(Duration::from_millis(25)) {
@@ -121,24 +244,155 @@ fn spawn_local_serve(home: &tempfile::TempDir) -> (ServeChild, String) {
                     let Some(addr) = addr.clone() else {
                         unreachable!("addr should be set")
                     };
-                    return (ServeChild { child }, addr);
+                    // #4713: the listener binds before startup recovery
+                    // finishes, so wait for `healthy: true` before handing
+                    // the address to the caller's commands.
+                    wait_for_serve_ready(&mut serve, &addr);
+                    return (serve, addr);
                 }
             }
             Ok(Err(error)) => panic!("read serve stdout: {error}"),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                let stderr = stderr_rx
-                    .recv_timeout(Duration::from_millis(100))
-                    .unwrap_or_default();
-                panic!("holon serve stdout closed before listening address was printed\nstderr:\n{stderr}")
+                panic!(
+                    "holon serve stdout closed before listening address was printed\n{}",
+                    serve.diagnostics()
+                )
             }
         };
     }
-    let _ = child.kill();
-    let stderr = stderr_rx
-        .recv_timeout(Duration::from_millis(100))
-        .unwrap_or_default();
-    panic!("timed out waiting for holon serve to print listening address\nstderr:\n{stderr}");
+    let _ = serve.child.kill();
+    panic!(
+        "timed out waiting for holon serve to print listening address\n{}",
+        serve.diagnostics()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn tailscale_serve_reenable_uses_bound_loopback_for_each_primary() {
+    use std::{net::UdpSocket, os::unix::fs::PermissionsExt};
+
+    let _serve_guard = serve_test_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut primaries = vec!["127.0.0.1".to_owned(), "0.0.0.0".to_owned()];
+    let route = UdpSocket::bind("0.0.0.0:0").unwrap();
+    if route.connect("192.0.2.1:9").is_ok() {
+        let ip = route.local_addr().unwrap().ip();
+        if !ip.is_loopback() && !ip.is_unspecified() {
+            primaries.push(ip.to_string());
+        }
+    }
+    let client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
+    let stub_dir = tempfile::tempdir().unwrap();
+    let stub = stub_dir.path().join("tailscale");
+    std::fs::write(
+        &stub,
+        r#"#!/bin/sh
+set -eu
+case "$*" in
+  "status --json")
+    printf '%s\n' '{"BackendState":"Running","Self":{"DNSName":"test.example.ts.net."}}' ;;
+  "serve status --json")
+    if [ -f "$TAILSCALE_TEST_HOME/serve.json" ]; then
+      cat "$TAILSCALE_TEST_HOME/serve.json"
+    else
+      printf '%s\n' '{}'
+    fi ;;
+  "serve --https=443 --set-path=/ off")
+    printf '%s\n' '{}' > "$TAILSCALE_TEST_HOME/serve.json"
+    printf '%s\n' "$*" >> "$TAILSCALE_TEST_HOME/commands" ;;
+  "serve --bg --https=443 --set-path=/"*)
+    printf '{"Web":{"test.example.ts.net:443":{"Handlers":{"/":{"Proxy":"%s"}}}}}\n' "$5" > "$TAILSCALE_TEST_HOME/serve.json"
+    printf '%s\n' "$*" >> "$TAILSCALE_TEST_HOME/commands" ;;
+  *) exit 1 ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o700)).unwrap();
+    for primary in primaries {
+        let home = tempfile::tempdir().unwrap();
+        let listen = format!("{primary}:0");
+        let mut command = isolated_holon_command(&home);
+        command
+            .args(["serve", "--listen", &listen])
+            .env("HOLON_CONTROL_AUTH_MODE", "required")
+            .env("HOLON_CONTROL_TOKEN", "serve-test-token")
+            .env("TAILSCALE_BINARY_PATH", &stub)
+            .env("TAILSCALE_TEST_HOME", home.path())
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    stub_dir.path().display(),
+                    std::env::var("PATH").unwrap_or_default()
+                ),
+            );
+        let (mut serve, address) = spawn_serve_command(command);
+        let port = address.parse::<std::net::SocketAddr>().unwrap().port();
+        let base = format!("http://127.0.0.1:{port}");
+        let endpoint = format!("{base}/api/control/network/tailscale/serve");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if serve.child.try_wait().expect("poll holon serve").is_some() {
+                panic!(
+                    "daemon exited before becoming healthy: primary={listen}, bound={address}\n{}",
+                    serve.diagnostics()
+                );
+            }
+            match client.get(&endpoint).send() {
+                Ok(response) if response.status() == 401 => break,
+                _ if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+                result => panic!(
+                    "daemon did not become healthy: primary={listen}, bound={address}, result={result:?}\n{}",
+                    serve.diagnostics()
+                ),
+            }
+        }
+        assert_eq!(
+            client
+                .post(format!("{endpoint}/enable"))
+                .send()
+                .unwrap()
+                .status(),
+            401
+        );
+        assert!(!home.path().join("commands").exists());
+        for enabled in [true, false, true] {
+            let action = if enabled { "enable" } else { "disable" };
+            let response = client
+                .post(format!("{endpoint}/{action}"))
+                .bearer_auth("serve-test-token")
+                // The mutation invokes the CLI to inspect, apply, and verify the rule.
+                .timeout(Duration::from_secs(30))
+                .send()
+                .unwrap_or_else(|error| panic!("{primary}: {action}: {error:?}"));
+            assert_eq!(response.status(), 200, "{primary}: {action}");
+            let status: Value = response.json().unwrap();
+            assert_eq!(status["desired_enabled"], enabled);
+            assert_eq!(status["serving"], enabled);
+            assert_eq!(status["conflict"], false);
+        }
+        let commands = std::fs::read_to_string(home.path().join("commands")).unwrap();
+        assert_eq!(
+            commands.lines().collect::<Vec<_>>(),
+            vec![
+                format!("serve --bg --https=443 --set-path=/ {base}"),
+                "serve --https=443 --set-path=/ off".to_owned(),
+                format!("serve --bg --https=443 --set-path=/ {base}"),
+            ]
+        );
+        let stored: Value =
+            serde_json::from_slice(&std::fs::read(home.path().join("config.json")).unwrap())
+                .unwrap();
+        assert_eq!(stored["tailscale_serve_desired_enabled"], true);
+    }
 }
 
 fn run_json(home: &tempfile::TempDir, args: &[&str]) -> Value {
@@ -172,6 +426,43 @@ fn assert_success(output: Output, args: &[&str]) -> Value {
     assert!(stderr.is_empty(), "stderr should stay empty: {stderr}");
     serde_json::from_str(&stdout)
         .unwrap_or_else(|error| panic!("stdout should be JSON for {args:?}: {error}\n{stdout}"))
+}
+
+/// `runtime_db_busy` is a retryable transient publication condition; retry the
+/// read for a bounded wall-clock window so a parallel-load busy window does not
+/// flake the test. The deadline matches the other daemon-readiness retries in
+/// this file instead of assuming a fixed attempt latency.
+fn run_json_with_env_retrying_busy(
+    home: &tempfile::TempDir,
+    args: &[&str],
+    envs: &[(&str, &str)],
+) -> Value {
+    const BUSY_DEADLINE: Duration = Duration::from_secs(30);
+    let deadline = Instant::now() + BUSY_DEADLINE;
+    let mut attempts = 0u32;
+    loop {
+        attempts += 1;
+        let mut command = isolated_holon_command(home);
+        for (key, value) in envs {
+            command.env(key, value);
+        }
+        let output = command
+            .args(args)
+            .output()
+            .unwrap_or_else(|error| panic!("run holon {args:?}: {error}"));
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        if stderr.contains("runtime_db_busy") {
+            if Instant::now() >= deadline {
+                panic!(
+                    "holon {args:?} stayed runtime_db_busy for {BUSY_DEADLINE:?} \
+                     ({attempts} attempts); last stderr:\n{stderr}"
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            continue;
+        }
+        return assert_success(output, args);
+    }
 }
 
 fn run_json_with_stderr(home: &tempfile::TempDir, args: &[&str]) -> (Value, String) {
@@ -280,6 +571,334 @@ fn config_schema_json_entries_keep_stable_shape() {
 }
 
 #[test]
+fn config_web_providers_json_lists_search_and_fetch_routes() {
+    let home = tempfile::tempdir().expect("create isolated HOLON_HOME");
+    let value = run_json(&home, &["config", "web-providers"]);
+    assert_eq!(value["search_enabled"], json!(true));
+    assert_eq!(value["fetch_enabled"], json!(true));
+    let search_providers = value["search_providers"]
+        .as_array()
+        .expect("search_providers array");
+    assert!(search_providers
+        .iter()
+        .any(|entry| { entry["provider_id"] == "duckduckgo" && entry["source"] == "builtin" }));
+    let fetch_providers = value["fetch_providers"]
+        .as_array()
+        .expect("fetch_providers array");
+    assert!(fetch_providers
+        .iter()
+        .any(|entry| { entry["provider_id"].is_null() && entry["kind"] == "local_http" }));
+}
+
+#[test]
+fn config_provider_headers_updates_preserve_provider_fields_and_redact_values() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("config.json");
+    let provider = json!({
+        "transport": "openai_responses",
+        "base_url": "https://proxy.example.invalid/v1",
+        "auth": {"source":"env", "kind":"api_key", "env":"PROXY_API_KEY"},
+        "reasoning_effort": "medium",
+        "cache_capabilities": {"cache_control":false},
+        "headers": {"x-existing":"keep"},
+        "endpoints": {
+            "coding": {
+                "transport":"openai_chat_completions",
+                "base_url":"https://coding.example.invalid/v1",
+                "auth":{"source":"none", "kind":"none"},
+                "headers":{"x-existing":"endpoint"}
+            },
+            "other": {"base_url":"https://other.example.invalid/v1"}
+        },
+        "plans": {"coding":{"endpoint":"coding"}}
+    });
+    let unrelated = json!({
+        "transport":"anthropic_messages",
+        "base_url":"https://unrelated.example.invalid",
+        "auth":{"source":"none","kind":"none"},
+        "headers":{"x-unrelated":"do-not-forward"}
+    });
+    std::fs::write(
+        &path,
+        json!({"providers":{"proxy":provider.clone(), "unrelated":unrelated.clone()}}).to_string(),
+    )
+    .unwrap();
+    let secret = "random-secret-like-cli-header-value";
+    let assignment = format!("X-Trace={secret}=suffix");
+    let (output, stderr) = run_json_with_stderr(
+        &home,
+        &[
+            "config",
+            "providers",
+            "headers",
+            "set",
+            "proxy",
+            "--header",
+            &assignment,
+            "--header",
+            "X-Empty=",
+        ],
+    );
+    assert_eq!(
+        output,
+        json!({
+            "applied_via":"offline_store",
+            "provider":"proxy",
+            "endpoint":null,
+            "header_names":["x-empty","x-trace"],
+            "status":"set"
+        })
+    );
+    assert!(!output.to_string().contains(secret));
+    assert!(!stderr.contains(secret));
+    let stored: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(stored["providers"]["unrelated"], unrelated);
+    assert_eq!(
+        stored["providers"]["proxy"]["headers"]["x-trace"],
+        format!("{secret}=suffix")
+    );
+    assert_eq!(stored["providers"]["proxy"]["headers"]["x-empty"], "");
+    let mut retained = stored["providers"]["proxy"].clone();
+    retained["headers"] = provider["headers"].clone();
+    assert_eq!(retained, provider);
+
+    run_json(
+        &home,
+        &[
+            "config",
+            "providers",
+            "headers",
+            "unset",
+            "proxy",
+            "--endpoint",
+            "coding",
+            "--name",
+            "X-Existing",
+        ],
+    );
+    let stored: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let mut retained = stored["providers"]["proxy"].clone();
+    assert!(retained["endpoints"]["coding"].get("headers").is_none());
+    retained["headers"] = provider["headers"].clone();
+    retained["endpoints"]["coding"]["headers"] = provider["endpoints"]["coding"]["headers"].clone();
+    assert_eq!(retained, provider);
+}
+
+#[test]
+fn config_provider_headers_serialize_with_other_config_writers() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("config.json");
+    let provider = json!({
+        "transport":"openai_chat_completions",
+        "base_url":"https://proxy.example.invalid/v1",
+        "auth":{"source":"none","kind":"none"},
+        "headers":{"x-remove":"old"},
+        "endpoints":{"coding":{"base_url":"https://coding.example.invalid/v1"}}
+    });
+    std::fs::write(
+        &path,
+        json!({"providers":{"alpha":provider,"beta":provider,"obsolete":provider}}).to_string(),
+    )
+    .unwrap();
+    let transaction = holon::config::PersistedConfigTransaction::begin(&path).unwrap();
+    let commands: &[&[&str]] = &[
+        &[
+            "config",
+            "providers",
+            "headers",
+            "set",
+            "alpha",
+            "--header",
+            "X-First=one",
+        ],
+        &[
+            "config",
+            "providers",
+            "headers",
+            "set",
+            "beta",
+            "--header",
+            "X-Second=two",
+        ],
+        &[
+            "config",
+            "providers",
+            "headers",
+            "set",
+            "alpha",
+            "--endpoint",
+            "coding",
+            "--header",
+            "X-Endpoint=three",
+        ],
+        &[
+            "config",
+            "providers",
+            "headers",
+            "unset",
+            "alpha",
+            "--name",
+            "X-Remove",
+        ],
+        &["config", "set", "web.fetch.enabled", "false"],
+        &["config", "providers", "remove", "obsolete"],
+    ];
+    let mut children = commands
+        .iter()
+        .map(|args| {
+            isolated_holon_command(&home)
+                .args(*args)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    thread::sleep(Duration::from_millis(200));
+    let completed_before_unlock = children
+        .iter_mut()
+        .any(|child| child.try_wait().unwrap().is_some());
+    let mut config = transaction.load().unwrap();
+    config.vision.default = Some("openai/gpt-5.4".into());
+    transaction.save(&config).unwrap();
+    drop(transaction);
+    for child in children {
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<Value>(&output.stdout).unwrap();
+    }
+    assert!(
+        !completed_before_unlock,
+        "config writers must wait for the transaction"
+    );
+    let stored: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(stored["providers"]["alpha"]["headers"]["x-first"], "one");
+    assert!(stored["providers"]["alpha"]["headers"]
+        .get("x-remove")
+        .is_none());
+    assert_eq!(stored["providers"]["beta"]["headers"]["x-second"], "two");
+    assert_eq!(
+        stored["providers"]["alpha"]["endpoints"]["coding"]["headers"]["x-endpoint"],
+        "three"
+    );
+    assert_eq!(stored["web"]["fetch"]["enabled"], false);
+    assert_eq!(stored["vision"]["default"], "openai/gpt-5.4");
+    assert!(stored["providers"].get("obsolete").is_none());
+}
+
+#[test]
+fn config_provider_headers_reject_invalid_batches_without_writing() {
+    let home = tempfile::tempdir().unwrap();
+    run_json(
+        &home,
+        &[
+            "config",
+            "providers",
+            "set",
+            "proxy",
+            "--transport",
+            "openai_responses",
+            "--base-url",
+            "https://proxy.example.invalid/v1",
+        ],
+    );
+    let path = home.path().join("config.json");
+    let before = std::fs::read(&path).unwrap();
+    let secret = "random-secret-like-rejected-header-value";
+    let reserved = format!("Authorization={secret}");
+    let injected = format!("X-Injected={secret}\r\nother: injected");
+    let too_large = format!("X-Large={secret}{}", "v".repeat(4097));
+    for extra in [
+        vec!["--header", "x-valid=valid", "--header", reserved.as_str()],
+        vec!["--header", "X-Duplicate=one", "--header", "x-duplicate=two"],
+        vec!["--header", injected.as_str()],
+        vec!["--header", too_large.as_str()],
+        vec!["--header", "missing-delimiter"],
+        vec!["--endpoint", "missing", "--header", "x-valid=valid"],
+        vec![
+            "--endpoint",
+            "invalid@endpoint",
+            "--header",
+            "x-valid=valid",
+        ],
+    ] {
+        let mut args = vec!["config", "providers", "headers", "set", "proxy"];
+        args.extend(extra);
+        let (stdout, stderr) = run_failure_with_env(&home, &args, &[]);
+        assert!(stdout.is_empty());
+        assert!(!stderr.contains(secret));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+    for args in [
+        vec![
+            "config",
+            "providers",
+            "headers",
+            "unset",
+            "proxy",
+            "--name",
+            "X-One",
+            "--name",
+            "x-one",
+        ],
+        vec![
+            "config",
+            "providers",
+            "headers",
+            "set",
+            "missing",
+            "--header",
+            "x-one=value",
+        ],
+        vec![
+            "config",
+            "providers",
+            "headers",
+            "set",
+            "opencode-go",
+            "--header",
+            "x-opencode-session=not-allowed",
+        ],
+    ] {
+        let (stdout, _) = run_failure_with_env(&home, &args, &[]);
+        assert!(stdout.is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+}
+
+#[test]
+fn config_provider_headers_materialize_builtin_auth_and_only_return_names() {
+    let home = tempfile::tempdir().unwrap();
+    run_json(
+        &home,
+        &[
+            "config",
+            "providers",
+            "headers",
+            "set",
+            "openai",
+            "--header",
+            "User-Agent=non-sensitive-custom-client",
+        ],
+    );
+    let path = home.path().join("config.json");
+    let stored: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(stored["providers"]["openai"]["auth"]["source"], "env");
+    assert_eq!(stored["providers"]["openai"]["auth"]["kind"], "api_key");
+    assert_eq!(
+        stored["providers"]["openai"]["auth"]["env"],
+        "OPENAI_API_KEY"
+    );
+    let view = run_json(&home, &["config", "providers", "get", "openai"]);
+    assert_eq!(view["header_names"], json!(["user-agent"]));
+    assert!(!view.to_string().contains("non-sensitive-custom-client"));
+}
+
+#[test]
 fn config_provider_remove_json_contract_is_stable() {
     let home = tempfile::tempdir().expect("create isolated HOLON_HOME");
 
@@ -318,6 +937,83 @@ fn config_provider_remove_json_contract_is_stable() {
 }
 
 #[test]
+fn config_provider_set_reports_model_discovery_state_and_next_step() {
+    let home = tempfile::tempdir().expect("create isolated HOLON_HOME");
+
+    let set = run_json_with_env(
+        &home,
+        &[
+            "config",
+            "providers",
+            "set",
+            "script-gateway",
+            "--transport",
+            "openai_chat_completions",
+            "--base-url",
+            "https://gateway.example.invalid:8080",
+            "--credential-source",
+            "env",
+            "--credential-kind",
+            "api_key",
+            "--credential-env",
+            "SCRIPT_GATEWAY_API_KEY",
+        ],
+        &[("SCRIPT_GATEWAY_API_KEY", "test-key")],
+    );
+    assert_eq!(set["applied_via"], "offline_store");
+    assert_eq!(set["provider"]["id"], "script-gateway");
+    assert_eq!(set["provider"]["transport"], "openai_chat_completions");
+    assert_eq!(
+        set["provider"]["base_url"],
+        "https://gateway.example.invalid:8080"
+    );
+    assert_eq!(set["provider"]["auth"]["source"], "env");
+    assert_eq!(set["provider"]["auth"]["kind"], "api_key");
+    assert_eq!(set["provider"]["auth"]["env"], "SCRIPT_GATEWAY_API_KEY");
+
+    // A saved provider with no discovered models yet must surface the discovery
+    // state and the exact refresh command so scripted onboarding is actionable.
+    let discovery = &set["model_discovery"];
+    assert_eq!(discovery["provider"], "script-gateway");
+    assert_eq!(discovery["state"], "missing");
+    assert_eq!(discovery["supports_auto_refresh"], true);
+    assert_eq!(discovery["credential_configured"], true);
+    assert_eq!(discovery["refresh_in_flight"], false);
+    assert_eq!(discovery["model_count"], 0);
+    assert_eq!(
+        set["next_step"],
+        "holon config models refresh --provider script-gateway"
+    );
+
+    // Re-registering is idempotent for the script contract and keeps the same keys.
+    let repeated = run_json(
+        &home,
+        &[
+            "config",
+            "providers",
+            "set",
+            "script-gateway",
+            "--transport",
+            "openai_chat_completions",
+            "--base-url",
+            "https://gateway.example.invalid:8080/v1",
+            "--credential-source",
+            "env",
+            "--credential-kind",
+            "api_key",
+            "--credential-env",
+            "SCRIPT_GATEWAY_API_KEY",
+        ],
+    );
+    assert_eq!(repeated["provider"]["id"], "script-gateway");
+    assert_eq!(repeated["model_discovery"]["state"], "missing");
+    assert_eq!(
+        repeated["next_step"],
+        "holon config models refresh --provider script-gateway"
+    );
+}
+
+#[test]
 fn config_credentials_json_contract_is_stable_and_redacted() {
     let home = tempfile::tempdir().expect("create isolated HOLON_HOME");
 
@@ -326,6 +1022,7 @@ fn config_credentials_json_contract_is_stable_and_redacted() {
         &[
             "config",
             "credentials",
+            "--offline",
             "set",
             "demo",
             "--kind",
@@ -341,19 +1038,31 @@ fn config_credentials_json_contract_is_stable_and_redacted() {
             "credential": {
                 "configured": true,
                 "kind": "api_key",
-                "profile": "demo"
+                "profile": "demo",
+                "has_material": true,
+                "has_username": false,
+                "has_password": false,
+                "has_oauth": false,
+                "field_keys": [],
+                "header_keys": []
             }
         })
     );
 
-    let list = run_json(&home, &["config", "credentials", "list"]);
+    let list = run_json(&home, &["config", "credentials", "--offline", "list"]);
     assert_eq!(
         list,
         json!([
             {
                 "configured": true,
                 "kind": "api_key",
-                "profile": "demo"
+                "profile": "demo",
+                "has_material": true,
+                "has_username": false,
+                "has_password": false,
+                "has_oauth": false,
+                "field_keys": [],
+                "header_keys": []
             }
         ])
     );
@@ -362,7 +1071,10 @@ fn config_credentials_json_contract_is_stable_and_redacted() {
         "credential list JSON must not expose credential material"
     );
 
-    let removed = run_json(&home, &["config", "credentials", "remove", "demo"]);
+    let removed = run_json(
+        &home,
+        &["config", "credentials", "--offline", "remove", "demo"],
+    );
     assert_eq!(
         removed,
         json!({
@@ -370,36 +1082,229 @@ fn config_credentials_json_contract_is_stable_and_redacted() {
             "credential": {
                 "configured": false,
                 "kind": "api_key",
-                "profile": "demo"
+                "profile": "demo",
+                "has_material": false,
+                "has_username": false,
+                "has_password": false,
+                "has_oauth": false,
+                "field_keys": [],
+                "header_keys": []
             }
         })
     );
 
-    let empty_list = run_json(&home, &["config", "credentials", "list"]);
+    let empty_list = run_json(&home, &["config", "credentials", "--offline", "list"]);
     assert_eq!(empty_list, json!([]));
 }
 
 #[test]
-fn config_set_unset_reports_offline_application_path_on_stderr() {
+fn config_set_auth_single_key_writes_fail_closed_without_persisting() {
     let home = tempfile::tempdir().expect("create isolated HOLON_HOME");
+    let config_path = home.path().join("config.json");
+
+    // Issue #4725 order A: the first OIDC sub-key write on the default local
+    // mode is rejected instead of persisting an invalid section. Order B
+    // (mode first) is rejected by the same candidate validation.
+    for (key, value) in [
+        ("auth.oidc.issuer_url", "https://sso.example.com"),
+        ("auth.mode", "oidc"),
+    ] {
+        let (stdout, stderr) = run_failure_with_env(&home, &["config", "set", key, value], &[]);
+        assert!(
+            stdout.is_empty(),
+            "failed auth set should not emit JSON stdout: {stdout}"
+        );
+        assert!(
+            stderr.contains("single-key auth writes cannot reach this state"),
+            "stderr should explain the rejection for {key}: {stderr}"
+        );
+        assert!(
+            stderr.contains("holon config set auth --file"),
+            "stderr should point at the atomic migration for {key}: {stderr}"
+        );
+    }
+
+    // Rejected writes never persist: the fresh home has no config.json and
+    // the effective auth mode is still the unset local default.
+    assert!(
+        !config_path.exists(),
+        "rejected auth writes must not create config.json"
+    );
+    let mode = run_json(&home, &["config", "get", "auth.mode"]);
+    assert_eq!(mode, json!(null));
+}
+
+#[test]
+fn config_set_auth_file_migrates_oidc_atomically_and_back() {
+    let home = tempfile::tempdir().expect("create isolated HOLON_HOME");
+    let auth_path = home.path().join("auth-oidc.json");
+    std::fs::write(
+        &auth_path,
+        r#"{
+            "mode": "oidc",
+            "oidc": {
+                "issuer_url": "https://auth.example.com/realms/holon",
+                "client_id": "holon-client",
+                "client_secret_env": "HOLON_OIDC_CLIENT_SECRET",
+                "redirect_uri": "http://localhost:7878/api/auth/oidc/callback"
+            }
+        }"#,
+    )
+    .expect("write auth section file");
+    let auth_file = auth_path.to_string_lossy().into_owned();
 
     let (set, set_stderr) =
-        run_json_with_stderr(&home, &["config", "set", "model.default", "openai/gpt-4.1"]);
-    assert_eq!(set, json!("openai@default/gpt-4.1"));
+        run_json_with_stderr(&home, &["config", "set", "auth", "--file", &auth_file]);
     assert_eq!(set_stderr, "applied_via=offline_store\n");
+    assert_eq!(set["mode"], json!("oidc"));
+    assert_eq!(set["oidc"]["client_id"], json!("holon-client"));
 
-    let get = run_json(&home, &["config", "get", "model.default"]);
-    assert_eq!(get, json!("openai@default/gpt-4.1"));
-
-    let (unset, unset_stderr) = run_json_with_stderr(&home, &["config", "unset", "model.default"]);
+    let mode = run_json(&home, &["config", "get", "auth.mode"]);
+    assert_eq!(mode, json!("oidc"));
+    let section = run_json(&home, &["config", "get", "auth"]);
     assert_eq!(
-        unset,
-        json!({
-            "key": "model.default",
-            "status": "unset"
-        })
+        section["oidc"]["issuer_url"],
+        json!("https://auth.example.com/realms/holon")
     );
-    assert_eq!(unset_stderr, "applied_via=offline_store\n");
+
+    // The persisted file holds the complete, valid section in one write.
+    let persisted: Value =
+        serde_json::from_str(&std::fs::read_to_string(home.path().join("config.json")).unwrap())
+            .unwrap();
+    assert_eq!(persisted["auth"]["mode"], json!("oidc"));
+    assert_eq!(
+        persisted["auth"]["oidc"]["client_secret_env"],
+        json!("HOLON_OIDC_CLIENT_SECRET")
+    );
+
+    // A minimal local section migrates back atomically.
+    let local_path = home.path().join("auth-local.json");
+    std::fs::write(&local_path, r#"{"mode":"local"}"#).expect("write local auth section");
+    let local_file = local_path.to_string_lossy().into_owned();
+    let (set, set_stderr) =
+        run_json_with_stderr(&home, &["config", "set", "auth", "--file", &local_file]);
+    assert_eq!(set_stderr, "applied_via=offline_store\n");
+    assert_eq!(set["mode"], json!("local"));
+    assert!(set.get("oidc").is_none());
+    let mode = run_json(&home, &["config", "get", "auth.mode"]);
+    assert_eq!(mode, json!("local"));
+}
+
+#[test]
+fn config_commands_repair_invalid_persisted_auth() {
+    let home = tempfile::tempdir().expect("create isolated HOLON_HOME");
+    // The locked state from issue #4725: local mode with an oidc section,
+    // hand-written to simulate the pre-fix partial write.
+    std::fs::write(
+        home.path().join("config.json"),
+        r#"{"auth":{"mode":"local","oidc":{"issuer_url":"https://sso.example.com","client_id":"holon"}}}"#,
+    )
+    .expect("write broken config");
+
+    // config get stays usable and reports the diagnostic on stderr.
+    let (mode, stderr) = run_json_with_stderr(&home, &["config", "get", "auth.mode"]);
+    assert_eq!(mode, json!("local"));
+    assert!(
+        stderr.contains("persisted auth config is invalid"),
+        "stderr should carry the invalid-auth diagnostic: {stderr}"
+    );
+    assert!(
+        stderr.contains("holon config set auth --file"),
+        "stderr should point at the atomic repair: {stderr}"
+    );
+
+    // The atomic --file write repairs the broken config.
+    let auth_path = home.path().join("auth-oidc.json");
+    std::fs::write(
+        &auth_path,
+        r#"{"mode":"oidc","oidc":{"issuer_url":"https://auth.example.com/realms/holon","client_id":"holon"}}"#,
+    )
+    .expect("write auth section file");
+    let auth_file = auth_path.to_string_lossy().into_owned();
+    let (set, _) = run_json_with_stderr(&home, &["config", "set", "auth", "--file", &auth_file]);
+    assert_eq!(set["mode"], json!("oidc"));
+
+    // After the repair the diagnostic disappears and the mode reads back.
+    let mode = run_json(&home, &["config", "get", "auth.mode"]);
+    assert_eq!(mode, json!("oidc"));
+}
+
+#[test]
+fn serve_stays_fail_closed_with_actionable_error_on_invalid_auth() {
+    let home = tempfile::tempdir().expect("create isolated HOLON_HOME");
+    std::fs::write(
+        home.path().join("config.json"),
+        r#"{"model":{"default":"openai/gpt-5.4","fallbacks":[]},"auth":{"mode":"local","oidc":{"issuer_url":"https://sso.example.com","client_id":"holon"}}}"#,
+    )
+    .expect("write broken config");
+
+    let (stdout, stderr) = run_failure_with_env(&home, &["serve"], &[]);
+    assert!(
+        stdout.is_empty(),
+        "failed serve should not emit stdout: {stdout}"
+    );
+    assert!(
+        stderr.contains("persisted auth config is invalid"),
+        "serve should fail closed with a diagnostic: {stderr}"
+    );
+    assert!(
+        stderr.contains("holon config set auth --file"),
+        "serve error should point at the atomic repair: {stderr}"
+    );
+}
+
+#[test]
+fn config_set_auth_file_flag_validates_usage() {
+    let home = tempfile::tempdir().expect("create isolated HOLON_HOME");
+    let auth_path = home.path().join("auth.json");
+    std::fs::write(&auth_path, r#"{"mode":"oidc"}"#).expect("write auth section file");
+    let auth_file = auth_path.to_string_lossy().into_owned();
+
+    // --file is reserved for the auth key.
+    let (stdout, stderr) = run_failure_with_env(
+        &home,
+        &["config", "set", "model.default", "--file", &auth_file],
+        &[],
+    );
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(
+        stderr.contains("`--file` is only supported for the 'auth' key"),
+        "stderr should reject non-auth --file usage: {stderr}"
+    );
+
+    // A missing file fails without writing.
+    let missing = home
+        .path()
+        .join("missing.json")
+        .to_string_lossy()
+        .into_owned();
+    let (stdout, stderr) =
+        run_failure_with_env(&home, &["config", "set", "auth", "--file", &missing], &[]);
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(
+        stderr.contains("failed to read auth section file"),
+        "stderr should name the unreadable file: {stderr}"
+    );
+
+    // An invalid section file is rejected before any write.
+    let invalid_path = home.path().join("invalid.json");
+    std::fs::write(
+        &invalid_path,
+        r#"{"mode":"local","oidc":{"issuer_url":"https://s.example.com","client_id":"x"}}"#,
+    )
+    .expect("write invalid auth section");
+    let invalid_file = invalid_path.to_string_lossy().into_owned();
+    let (stdout, stderr) = run_failure_with_env(
+        &home,
+        &["config", "set", "auth", "--file", &invalid_file],
+        &[],
+    );
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(
+        stderr.contains("not a valid auth section"),
+        "stderr should reject the invalid section: {stderr}"
+    );
+    assert!(!home.path().join("config.json").exists());
 }
 
 #[test]
@@ -472,72 +1377,343 @@ fn config_set_prefers_running_daemon_runtime_config_api() {
         unset_stderr.contains("applied_via=daemon_api\n"),
         "stderr should report daemon application path: {unset_stderr}"
     );
+
+    for (case, value) in [
+        ("home_dir", "/tmp/other-home"),
+        ("runtime.scheduler", "legacy"),
+    ] {
+        let (stdout, stderr) = run_failure_with_env(
+            &home,
+            &["config", "set", case, value],
+            &[("HOLON_HTTP_ADDR", &addr)],
+        );
+        assert!(
+            stdout.is_empty(),
+            "case={case}: unexpected stdout: {stdout}"
+        );
+        assert!(
+            stderr.contains(&format!("daemon rejected runtime config update for {case}")),
+            "case={case}: {stderr}"
+        );
+        assert!(
+            stderr.contains("unsupported or startup-only config key"),
+            "case={case}: {stderr}"
+        );
+    }
 }
 
 #[test]
-fn config_set_surfaces_daemon_rejection_reason() {
-    let _serve_guard = serve_test_lock()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let home = tempfile::tempdir().expect("create isolated HOLON_HOME");
-    let (_serve, addr) = spawn_local_serve(&home);
+fn dedicated_provider_writes_reload_atomically_when_daemon_is_running() {
+    let _guard = serve_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let home = tempfile::tempdir().unwrap();
+    let cache = json!({
+        "providers": {"reload-probe": {
+            "provider": "reload-probe",
+            "fetched_at": chrono::Utc::now(),
+            "models": [{
+                "model_ref": "reload-probe/probe-model",
+                "display_name": "Probe model",
+                "description": "Fixture",
+                "source": "remote_discovered"
+            }]
+        }}
+    });
+    std::fs::write(
+        home.path().join("model-discovery-cache.json"),
+        serde_json::to_vec(&cache).unwrap(),
+    )
+    .unwrap();
+    let (serve, addr) = spawn_local_serve(&home);
+    let runtime = read_runtime_config(&addr);
+    let previous = runtime["reload"]["requested_generation"].as_u64().unwrap();
+    let env = [("HOLON_HTTP_ADDR", addr.as_str())];
+    // An explicit HTTP endpoint selects the daemon's config, not the CLI home.
+    let cli_home = tempfile::tempdir().unwrap();
+    let set = run_json_with_env(
+        &cli_home,
+        &[
+            "config",
+            "providers",
+            "set",
+            "reload-probe",
+            "--transport",
+            "openai_chat_completions",
+            "--base-url",
+            "http://127.0.0.1:9/v1",
+        ],
+        &env,
+    );
+    assert_eq!(set["provider"]["id"], "reload-probe");
+    assert!(!cli_home.path().join("config.json").exists());
+    let configured = wait_for_dedicated_config_reload(&addr, &set, previous);
+    assert!(runtime_provider(&configured, "reload-probe").is_some());
+    let models = read_config_test_api(&addr, "/api/models");
+    assert!(models["available_models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|model| model["model_ref"] == "reload-probe/probe-model"));
+    let generation = set["reload_generation"].as_u64().unwrap();
 
-    let (stdout, stderr) = run_failure_with_env(
+    let header = run_json_with_env(
         &home,
-        &["config", "set", "home_dir", "/tmp/other-home"],
-        &[("HOLON_HTTP_ADDR", &addr)],
+        &[
+            "config",
+            "providers",
+            "headers",
+            "set",
+            "reload-probe",
+            "--endpoint",
+            "default",
+            "--header",
+            "X-Probe=redacted-value",
+        ],
+        &env,
+    );
+    assert_eq!(header["header_names"], json!(["x-probe"]));
+    assert!(!header.to_string().contains("redacted-value"));
+    wait_for_dedicated_config_reload(&addr, &header, generation);
+    let unset = run_json_with_env(
+        &home,
+        &[
+            "config",
+            "providers",
+            "headers",
+            "unset",
+            "reload-probe",
+            "--endpoint",
+            "default",
+            "--name",
+            "X-Probe",
+        ],
+        &env,
+    );
+    assert_eq!(unset["status"], "unset");
+    wait_for_dedicated_config_reload(&addr, &unset, header["reload_generation"].as_u64().unwrap());
+
+    let config_file = home.path().join("config.json");
+    let before = std::fs::read(&config_file).unwrap();
+    let rejected = isolated_holon_command(&home)
+        .env("HOLON_HTTP_ADDR", &addr)
+        .args([
+            "config",
+            "providers",
+            "set",
+            "partially-invalid",
+            "--transport",
+            "openai_chat_completions",
+            "--base-url",
+            "not-a-url",
+        ])
+        .output()
+        .unwrap();
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("daemon rejected"));
+    assert_eq!(std::fs::read(&config_file).unwrap(), before);
+    assert_eq!(
+        read_runtime_config(&addr)["reload"]["requested_generation"],
+        unset["reload_generation"]
     );
 
-    assert!(
-        stdout.is_empty(),
-        "failed config set should not emit JSON stdout"
+    let removed = run_json_with_env(
+        &home,
+        &["config", "providers", "remove", "reload-probe"],
+        &env,
     );
-    assert!(
-        stderr.contains("daemon rejected runtime config update for home_dir"),
-        "stderr should name the rejected key: {stderr}"
+    assert_eq!(removed["status"], "removed");
+    let runtime = wait_for_dedicated_config_reload(
+        &addr,
+        &removed,
+        unset["reload_generation"].as_u64().unwrap(),
     );
-    assert!(
-        stderr.contains("unsupported or startup-only config key"),
-        "stderr should surface daemon-provided reason: {stderr}"
+    assert!(runtime_provider(&runtime, "reload-probe").is_none());
+    let missing = run_json_with_env(
+        &home,
+        &["config", "providers", "remove", "reload-probe"],
+        &env,
     );
+    assert_eq!(missing["status"], "not_configured");
+    assert_eq!(missing["applied_via"], "daemon_api");
+    assert_eq!(missing["reload_generation"], removed["reload_generation"]);
+
+    drop(serve);
+    // Keep targeting the same endpoint after it has shut down.
+    let offline = run_json_with_env(
+        &home,
+        &[
+            "config",
+            "providers",
+            "set",
+            "reload-probe",
+            "--transport",
+            "openai_chat_completions",
+            "--base-url",
+            "http://127.0.0.1:9/v1",
+        ],
+        &env,
+    );
+    assert_eq!(offline["applied_via"], "offline_store");
+    assert!(offline.get("reload_generation").is_none());
 }
 
 #[test]
-fn config_set_rejects_runtime_scheduler_while_daemon_is_running() {
-    let _serve_guard = serve_test_lock()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let home = tempfile::tempdir().expect("create isolated HOLON_HOME");
-    let (_serve, addr) = spawn_local_serve(&home);
-
-    let (stdout, stderr) = run_failure_with_env(
+fn dedicated_credential_writes_reload_without_exposing_material() {
+    let _guard = serve_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let home = tempfile::tempdir().unwrap();
+    let profile = "example/profile %";
+    run_json(
         &home,
-        &["config", "set", "runtime.scheduler", "legacy"],
-        &[("HOLON_HTTP_ADDR", &addr)],
+        &[
+            "config",
+            "providers",
+            "set",
+            "credential-probe",
+            "--transport",
+            "openai_chat_completions",
+            "--base-url",
+            "http://127.0.0.1:9/v1",
+            "--credential-source",
+            "auth_profile",
+            "--credential-kind",
+            "api_key",
+            "--credential-profile",
+            profile,
+        ],
     );
+    let (_serve, addr) = spawn_local_serve(&home);
+    let runtime = read_runtime_config(&addr);
+    assert_eq!(
+        runtime_provider(&runtime, "credential-probe").unwrap()["credential_configured"],
+        false
+    );
+    let env = [("HOLON_HTTP_ADDR", addr.as_str())];
+    let secret = "synthetic-credential-fixture";
+    let set = run_json_with_env(
+        &home,
+        &[
+            "config",
+            "credentials",
+            "set",
+            profile,
+            "--kind",
+            "api_key",
+            "--material",
+            secret,
+            "--field",
+            "extra=synthetic-field-fixture",
+        ],
+        &env,
+    );
+    assert_eq!(
+        set["credential"],
+        json!({
+            "profile": profile,
+            "kind": "api_key",
+            "configured": true,
+            "has_material": true,
+            "has_username": false,
+            "has_password": false,
+            "has_oauth": false,
+            "field_keys": ["extra"],
+            "header_keys": []
+        })
+    );
+    assert!(!set.to_string().contains(secret));
+    assert!(!set.to_string().contains("synthetic-field-fixture"));
+    let updated = wait_for_dedicated_config_reload(
+        &addr,
+        &set,
+        runtime["reload"]["requested_generation"].as_u64().unwrap(),
+    );
+    assert_eq!(
+        runtime_provider(&updated, "credential-probe").unwrap()["credential_configured"],
+        true
+    );
+    assert!(!updated.to_string().contains(secret));
 
-    assert!(
-        stdout.is_empty(),
-        "failed config set should not emit JSON stdout"
+    let removed = run_json_with_env(&home, &["config", "credentials", "remove", profile], &env);
+    assert_eq!(removed["credential"]["configured"], false);
+    let updated = wait_for_dedicated_config_reload(
+        &addr,
+        &removed,
+        set["reload_generation"].as_u64().unwrap(),
     );
-    assert!(
-        stderr.contains("daemon rejected runtime config update for runtime.scheduler"),
-        "stderr should name the startup-only key: {stderr}"
+    assert_eq!(
+        runtime_provider(&updated, "credential-probe").unwrap()["credential_configured"],
+        false
     );
-    assert!(
-        stderr.contains("unsupported or startup-only config key"),
-        "stderr should explain that scheduler selection requires restart: {stderr}"
+}
+
+fn read_config_test_api(addr: &str, path: &str) -> Value {
+    reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap()
+        .get(format!("http://{addr}{path}"))
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap()
+}
+
+fn read_runtime_config(addr: &str) -> Value {
+    read_config_test_api(addr, "/api/control/runtime/config")
+}
+
+fn runtime_provider<'a>(runtime: &'a Value, id: &str) -> Option<&'a Value> {
+    runtime["runtime_surface"]["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|provider| provider["id"] == id)
+}
+
+fn wait_for_dedicated_config_reload(addr: &str, result: &Value, previous: u64) -> Value {
+    assert_eq!(result["applied_via"], "daemon_api");
+    let generation = result["reload_generation"].as_u64().unwrap();
+    assert_eq!(
+        generation,
+        previous + 1,
+        "one mutation schedules one reload"
     );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let runtime = read_runtime_config(addr);
+        assert_ne!(
+            runtime["reload"]["state"], "failed",
+            "{}",
+            runtime["reload"]
+        );
+        if runtime["reload"]["completed_generation"].as_u64().unwrap() >= generation {
+            return runtime;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "reload {generation} did not complete"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
 }
 
 #[test]
 fn onboard_json_contract_is_secret_safe_and_actionable() {
     let home = tempfile::tempdir().expect("create isolated HOLON_HOME");
+
+    let default_report = run_json(&home, &["onboard"]);
+    assert_eq!(default_report["schema_version"], json!(1));
+    assert!(
+        default_report["sections"].is_array(),
+        "non-TTY onboard output should remain scriptable JSON: {default_report}"
+    );
     let _set = run_json(
         &home,
         &[
             "config",
             "credentials",
+            "--offline",
             "set",
             "demo",
             "--kind",
@@ -557,6 +1733,19 @@ fn onboard_json_contract_is_secret_safe_and_actionable() {
         }),
         "onboard report should include model provider diagnostics: {value}"
     );
+    let model_provider = value["sections"]
+        .as_array()
+        .and_then(|sections| {
+            sections
+                .iter()
+                .find(|section| section["id"] == "model_provider")
+        })
+        .expect("onboard report should include a model provider section");
+    assert_eq!(
+        model_provider["actions"][0]["command"],
+        json!(["holon", "onboard"]),
+        "missing provider diagnostics should point back to the complete onboarding flow: {value}"
+    );
     match value.get("next_actions") {
         Some(next_actions) => assert!(
             next_actions.as_array().is_some(),
@@ -575,6 +1764,150 @@ fn onboard_json_contract_is_secret_safe_and_actionable() {
 }
 
 #[test]
+fn timer_edit_preserves_schedule_and_supports_clear_and_legacy_alias() {
+    let _serve_guard = serve_test_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let home = tempfile::tempdir().expect("create isolated HOLON_HOME");
+    let (_serve, addr) = spawn_local_serve(&home);
+    let envs = [
+        ("HOLON_HTTP_ADDR", addr.as_str()),
+        ("HOLON_AGENT_ID", "main"),
+    ];
+    let run = |args: &[&str]| run_json_with_env(&home, args, &envs);
+    run(&["agent", "create", "main"]);
+    let original = run(&[
+        "timer",
+        "create",
+        "--after-ms",
+        "120000",
+        "--title",
+        "Display",
+        "--instruction",
+        "Before",
+    ]);
+    let id = original["id"].as_str().expect("timer ID");
+    assert_eq!(original["summary"], "Before");
+    let edited = run(&["timer", "edit", id, "--clear-title", "--summary", "After"]);
+    let mut expected = original.clone();
+    expected["title"] = Value::Null;
+    expected["instruction"] = Value::String("After".into());
+    expected["summary"] = Value::String("After".into());
+    assert_eq!(edited, expected);
+    let (stdout, stderr) =
+        run_failure_with_env(&home, &["timer", "edit", id, "--title", " \t "], &envs);
+    assert!(stdout.is_empty());
+    assert!(stderr.contains("timer title must not be blank"), "{stderr}");
+    let cleared = run(&["timer", "edit", id, "--clear-instruction"]);
+    expected["instruction"] = Value::Null;
+    expected["summary"] = Value::Null;
+    assert_eq!(cleared, expected);
+    let timers = run(&["timer", "list"]);
+    assert_eq!(
+        timers
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|timer| timer["id"] == id),
+        Some(&expected)
+    );
+}
+
+#[test]
+fn timer_pause_and_resume_preserve_json_and_schedule() {
+    let _serve_guard = serve_test_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let home = tempfile::tempdir().expect("create isolated HOLON_HOME");
+    let (_serve, addr) = spawn_local_serve(&home);
+    let envs = [
+        ("HOLON_HTTP_ADDR", addr.as_str()),
+        ("HOLON_AGENT_ID", "timer-cli-default"),
+    ];
+    let run = |args: &[&str]| run_json_with_env(&home, args, &envs);
+    run(&["agent", "create", "main"]);
+    run(&["agent", "create", "timer-cli-default"]);
+    run(&["agent", "create", "timer-cli-other"]);
+
+    let assert_terminal_conflict = |id: &str, agent_args: &[&str]| {
+        for operation in ["pause", "resume"] {
+            let mut args = vec!["timer", operation, id];
+            args.extend_from_slice(agent_args);
+            let (stdout, stderr) = run_failure_with_env(&home, &args, &envs);
+            assert!(stdout.is_empty(), "failed {operation} should not emit JSON");
+            assert!(
+                stderr.contains(&format!("cannot {operation} terminal timer {id}")),
+                "expected the control-plane conflict diagnostic, got: {stderr}"
+            );
+        }
+    };
+
+    for (agent_id, agent_args) in [
+        ("timer-cli-default", &[][..]),
+        ("timer-cli-other", &["--agent", "timer-cli-other"][..]),
+    ] {
+        let mut create_args = vec!["timer", "create", "--after-ms", "120000"];
+        create_args.extend_from_slice(agent_args);
+        let created = run(&create_args);
+        let id = created["id"].as_str().expect("timer ID");
+        let change = |operation| {
+            let mut args = vec!["timer", operation, id];
+            args.extend_from_slice(agent_args);
+            run(&args)
+        };
+
+        let paused = change("pause");
+        assert_eq!(paused["id"], id);
+        assert_eq!(paused["agent_id"], agent_id);
+        assert_eq!(paused["status"], "paused");
+        assert_eq!(paused.get("next_fire_at"), Some(&Value::Null));
+        let frozen = paused["paused_remaining_ms"]
+            .as_u64()
+            .expect("paused timer has a frozen delay");
+        assert!(frozen > 0 && frozen <= 120_000);
+        let paused_again = change("pause");
+        assert_eq!(paused_again["status"], "paused");
+        assert_eq!(paused_again["paused_remaining_ms"], frozen);
+        assert_eq!(paused_again.get("next_fire_at"), Some(&Value::Null));
+
+        let resumed = change("resume");
+        assert_eq!(resumed["id"], id);
+        assert_eq!(resumed["agent_id"], agent_id);
+        assert_eq!(resumed["status"], "active");
+        assert!(resumed["next_fire_at"].is_string());
+        assert!(resumed.get("paused_remaining_ms").is_none());
+        let resumed_again = change("resume");
+        assert_eq!(resumed_again["status"], "active");
+        assert_eq!(resumed_again["next_fire_at"], resumed["next_fire_at"]);
+
+        assert_eq!(change("cancel")["status"], "cancelled");
+        assert_terminal_conflict(id, agent_args);
+    }
+
+    let one_shot = run(&["timer", "create", "--after-ms", "150"]);
+    let id = one_shot["id"].as_str().expect("one-shot timer ID");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let timers = run(&["timer", "list"]);
+        let timer = timers
+            .as_array()
+            .expect("timer list")
+            .iter()
+            .find(|timer| timer["id"] == id)
+            .expect("one-shot timer is listed");
+        if timer["status"] == "completed" {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "one-shot timer did not complete: {timer}"
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert_terminal_conflict(id, &[]);
+}
+
+#[test]
 fn agent_delete_then_recreate_reports_incarnation_json() {
     let _serve_guard = serve_test_lock()
         .lock()
@@ -583,6 +1916,9 @@ fn agent_delete_then_recreate_reports_incarnation_json() {
     let (_serve, addr) = spawn_local_serve(&home);
     let envs = [("HOLON_HTTP_ADDR", addr.as_str())];
 
+    // Preserve the legacy-install fixture: the configured `main` agent
+    // already exists, so the created agent is not selected as the default.
+    run_json_with_env(&home, &["agent", "create", "main"], &envs);
     let created = run_json_with_env(&home, &["agent", "create", "reborn-cli"], &envs);
     assert_eq!(created["identity"]["incarnation"], json!(1));
 
@@ -618,18 +1954,168 @@ fn agent_delete_then_recreate_reports_incarnation_json() {
 }
 
 #[test]
-fn onboard_defaults_to_scriptable_json_when_not_a_tty() {
+fn agent_delete_expected_incarnation_rejects_public_target_without_fallback() {
+    let _serve_guard = serve_test_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let home = tempfile::tempdir().expect("create isolated HOLON_HOME");
+    let (_serve, addr) = spawn_local_serve(&home);
+    let envs = [("HOLON_HTTP_ADDR", addr.as_str())];
 
-    let value = run_json(&home, &["onboard"]);
+    run_json_with_env(&home, &["agent", "create", "main"], &envs);
+    run_json_with_env(&home, &["agent", "create", "shared-cli-public"], &envs);
 
-    assert_eq!(value["schema_version"], json!(1));
+    // `--expected-incarnation` selects the shared safe cleanup admission, so
+    // a public self-owned agent is rejected exactly like the `DeleteAgent`
+    // tool entry instead of silently falling back to the operator path.
+    let (_stdout, stderr) = run_failure_with_env(
+        &home,
+        &[
+            "agent",
+            "delete",
+            "shared-cli-public",
+            "-y",
+            "--expected-incarnation",
+            "1",
+        ],
+        &envs,
+    );
     assert!(
-        value["sections"].as_array().is_some(),
-        "non-TTY onboard output should remain scriptable JSON: {value}"
+        stderr.contains("safe cleanup only applies"),
+        "expected the shared admission rejection in stderr: {stderr}"
+    );
+
+    // `--dry-run` runs read-only safe cleanup preflight without requiring `--yes`
+    // and classifies the public target as `not_applicable` without mutation (#5526).
+    let preflight = run_json_with_env(
+        &home,
+        &[
+            "agent",
+            "delete",
+            "shared-cli-public",
+            "--expected-incarnation",
+            "1",
+            "--dry-run",
+            "--json",
+        ],
+        &envs,
+    );
+    assert_eq!(preflight["ok"], json!(true));
+    assert_eq!(preflight["preflight"]["verdict"], json!("not_applicable"));
+    assert_eq!(preflight["preflight"]["safe_to_submit"], json!(false));
+
+    // The agent must still exist: no operator-path fallback happened.
+    let status =
+        run_json_with_env_retrying_busy(&home, &["agent", "get", "shared-cli-public"], &envs);
+    assert_eq!(status["identity"]["agent_id"], json!("shared-cli-public"));
+
+    // `--dry-run` without `--expected-incarnation` must propagate lookup errors
+    // instead of guessing incarnation=1 and exiting 0 (#5526 review).
+    let (_missing_out, missing_err) = run_failure_with_env(
+        &home,
+        &[
+            "agent",
+            "delete",
+            "does-not-exist-5526",
+            "--dry-run",
+            "--json",
+        ],
+        &envs,
+    );
+    assert!(
+        !missing_err.trim().is_empty(),
+        "missing target dry-run without --expected-incarnation must report error"
+    );
+
+    // Unreachable server must fail closed for both `--dry-run` and `-y`
+    // (never guessing incarnation=1 or falling through to operator delete).
+    let offline_home = tempfile::tempdir().expect("create offline HOLON_HOME");
+    let bad_envs = [("HOLON_HTTP_ADDR", "127.0.0.1:1")];
+    let _ = run_failure_with_env(
+        &offline_home,
+        &["agent", "delete", "shared-cli-public", "--dry-run"],
+        &bad_envs,
+    );
+    let _ = run_failure_with_env(
+        &offline_home,
+        &["agent", "delete", "shared-cli-public", "-y"],
+        &bad_envs,
     );
 }
 
+#[test]
+fn agent_delete_resume_requires_all_scope_fields() {
+    let home = tempfile::tempdir().unwrap();
+    let scope = [
+        ("--expected-incarnation", "1"),
+        ("--deletion-id", "exact-job"),
+        ("--execution-root-id", "exact-root"),
+    ];
+    for (missing, _) in scope {
+        let mut args = vec!["agent", "delete", "target", "--resolve", "resume-workspace"];
+        for (flag, value) in scope {
+            if flag != missing {
+                args.extend([flag, value]);
+            }
+        }
+        let output = isolated_holon_command(&home).args(&args).output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(stderr.contains(missing), "{stderr}");
+    }
+}
+
+#[test]
+fn agent_delete_expected_incarnation_conflicts_with_admin_flags() {
+    let home = tempfile::tempdir().expect("create isolated HOLON_HOME");
+    // Usage errors fail before any server contact is needed.
+    let (_stdout, stderr) = run_failure_with_env(
+        &home,
+        &[
+            "agent",
+            "delete",
+            "any-agent",
+            "-y",
+            "--expected-incarnation",
+            "1",
+            "--archive",
+        ],
+        &[],
+    );
+    assert!(
+        stderr.contains("cannot be combined"),
+        "expected the admin-flag conflict error in stderr: {stderr}"
+    );
+}
+
+#[test]
+fn agent_delete_malformed_caller_declaration_fails_closed() {
+    let home = tempfile::tempdir().expect("create isolated HOLON_HOME");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let envs = [
+        ("HOLON_HTTP_ADDR", addr.as_str()),
+        // Newlines are not valid header values; the CLI must reject the
+        // declaration before any control request leaves the process.
+        ("HOLON_CALLER_AGENT_ID", "bad\nagent"),
+    ];
+
+    let (stdout, stderr) =
+        run_failure_with_env(&home, &["agent", "delete", "caller-fixture", "-y"], &envs);
+    assert_eq!(
+        listener
+            .accept()
+            .expect_err("delete must not connect with a malformed caller")
+            .kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert!(stdout.is_empty(), "unexpected stdout: {stdout}");
+    assert!(
+        stderr.contains("x-holon-caller-agent-id"),
+        "expected the malformed caller declaration error in stderr: {stderr}"
+    );
+}
 #[test]
 fn agent_rename_reports_detail_json_and_readable_errors() {
     let _serve_guard = serve_test_lock()
@@ -639,6 +2125,9 @@ fn agent_rename_reports_detail_json_and_readable_errors() {
     let (_serve, addr) = spawn_local_serve(&home);
     let envs = [("HOLON_HTTP_ADDR", addr.as_str())];
 
+    // Preserve the legacy-install fixture so `main` remains the configured
+    // default while the named-agent rename contract is exercised.
+    run_json_with_env(&home, &["agent", "create", "main"], &envs);
     let created = run_json_with_env(&home, &["agent", "create", "rename-one"], &envs);
     assert_eq!(created["identity"]["agent_id"], json!("rename-one"));
 
@@ -657,28 +2146,1699 @@ fn agent_rename_reports_detail_json_and_readable_errors() {
         "rename should echo the updated agent detail: {renamed}"
     );
 
-    // Duplicate names are rejected with the server's typed conflict message.
+    // Display names are labels, not identity: duplicate names no longer
+    // conflict, and the relaxed charset accepts branch/PR-like names (#5180).
     run_json_with_env(&home, &["agent", "create", "rename-two"], &envs);
-    let (conflict_stdout, conflict_stderr) = run_failure_with_env(
+    let duplicate = run_json_with_env(
         &home,
         &["agent", "rename", "rename-two", "--name", "First Name"],
         &envs,
     );
-    assert!(
-        conflict_stdout.is_empty(),
-        "failed rename should not emit JSON stdout: {conflict_stdout}"
+    assert_eq!(duplicate["identity"]["agent_id"], json!("rename-two"));
+    assert_eq!(duplicate["identity"]["name"], json!("First Name"));
+    let branchy = run_json_with_env(
+        &home,
+        &[
+            "agent",
+            "rename",
+            "rename-two",
+            "--name",
+            "feat/runtime: wait fence",
+        ],
+        &envs,
     );
-    assert!(
-        conflict_stderr.contains("already in use"),
-        "conflict stderr should stay readable: {conflict_stderr}"
+    assert_eq!(
+        branchy["identity"]["name"],
+        json!("feat/runtime: wait fence")
     );
 
-    // The configured default agent keeps its identity.
-    let (default_stdout, default_stderr) =
-        run_failure_with_env(&home, &["agent", "rename", "main", "--name", "Nope"], &envs);
-    assert!(default_stdout.is_empty());
+    // Agent-mode self resolution: the ambient caller is the rename target.
+    let agent_envs = [
+        ("HOLON_HTTP_ADDR", addr.as_str()),
+        ("HOLON_AGENT_ID", "rename-one"),
+    ];
+    let self_renamed = run_json_with_env(
+        &home,
+        &["agent", "rename", "--name", "Self Renamed"],
+        &agent_envs,
+    );
+    assert_eq!(self_renamed["identity"]["agent_id"], json!("rename-one"));
+    assert_eq!(self_renamed["identity"]["name"], json!("Self Renamed"));
+    let self_renamed = run_json_with_env(
+        &home,
+        &["agent", "rename", "self", "--name", "Explicit Self"],
+        &[
+            ("HOLON_HTTP_ADDR", addr.as_str()),
+            ("HOLON_AGENT_ID", "rename-one"),
+        ],
+    );
+    assert_eq!(self_renamed["identity"]["agent_id"], json!("rename-one"));
+    assert_eq!(self_renamed["identity"]["name"], json!("Explicit Self"));
+
+    // The configured default agent is renameable while keeping its stable id.
+    let default_renamed = run_json_with_env(
+        &home,
+        &["agent", "rename", "main", "--name", "Default Renamed"],
+        &envs,
+    );
+    assert_eq!(default_renamed["identity"]["agent_id"], json!("main"));
+    assert_eq!(
+        default_renamed["identity"]["name"],
+        json!("Default Renamed")
+    );
+}
+
+#[test]
+fn agent_model_get_uses_the_dedicated_model_endpoint() {
+    let _serve_guard = serve_test_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let home = tempfile::tempdir().expect("create isolated HOLON_HOME");
+    let (_serve, addr) = spawn_local_serve(&home);
+    let envs = [("HOLON_HTTP_ADDR", addr.as_str())];
+
+    // The configured default agent and a named agent both exist.
+    run_json_with_env(&home, &["agent", "create", "main"], &envs);
+    let created = run_json_with_env(&home, &["agent", "create", "model-cli"], &envs);
+    assert_eq!(created["receipt"]["created"], json!(true));
+
+    let metrics = || {
+        reqwest::blocking::Client::new()
+            .get(format!("http://{addr}/api/control/runtime/metrics"))
+            .send()
+            .expect("fetch runtime metrics")
+            .text()
+            .expect("read runtime metrics")
+    };
+    let counter = |body: &str, name: &str| -> u64 {
+        body.lines()
+            .find(|line| line.starts_with(name) && !line.starts_with(&format!("# {name}")))
+            .expect(&format!("metric {name} should be rendered"))
+            .rsplit(' ')
+            .next()
+            .expect("metric value")
+            .parse()
+            .expect("metric value should be numeric")
+    };
+    const MODEL_ROUTE: &str = "holon_http_json_agents_agent_id_model_count_total";
+    const STATUS_ROUTE: &str = "holon_http_json_agents_agent_id_status_count_total";
+
+    let before = metrics();
+    let status_before = counter(&before, STATUS_ROUTE);
+
+    // Real CLI reads: default agent selection and an explicit target.
+    let default_model = run_json_with_env(&home, &["agent", "model", "get"], &envs);
+    let named_model = run_json_with_env(&home, &["agent", "model", "get", "model-cli"], &envs);
+
+    let after = metrics();
+    assert_eq!(
+        counter(&after, MODEL_ROUTE),
+        counter(&before, MODEL_ROUTE) + 2,
+        "both CLI reads should hit the dedicated model endpoint"
+    );
+    assert_eq!(
+        counter(&after, STATUS_ROUTE),
+        status_before,
+        "model get must not request any full or compact status endpoint"
+    );
+
+    // Output stays deep-equal to the full summary `.model` object.
+    assert!(default_model["effective_model"].is_string());
+    assert!(default_model["resolved_policy"].is_object());
+    assert_eq!(
+        default_model, named_model,
+        "both agents share the runtime default model"
+    );
+    let summary = fetch_full_agent_status_with_retry(&addr, "main");
+    assert_eq!(default_model, summary["model"]);
+
+    // Durable set/clear through the real write surface reads back through the
+    // dedicated endpoint.
+    let set = run_json_with_env(
+        &home,
+        &[
+            "agent",
+            "model",
+            "set",
+            "openai@default/gpt-5.4",
+            "model-cli",
+        ],
+        &envs,
+    );
+    assert_eq!(set["ok"], json!(true));
+    let overridden = run_json_with_env(&home, &["agent", "model", "get", "model-cli"], &envs);
+    assert_eq!(overridden["source"], json!("agent_override"));
+    assert_eq!(
+        overridden["override_model"],
+        json!("openai@default/gpt-5.4")
+    );
+    let cleared = run_json_with_env(&home, &["agent", "model", "clear", "model-cli"], &envs);
+    assert_eq!(cleared["ok"], json!(true));
+    let restored = run_json_with_env(&home, &["agent", "model", "get", "model-cli"], &envs);
+    assert_eq!(restored["source"], json!("runtime_default"));
+    assert!(restored.get("override_model").is_none());
+}
+
+#[test]
+fn template_catalog_and_show_read_the_api_catalog_without_writing() {
+    let _serve_guard = serve_test_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let home = tempfile::tempdir().expect("create isolated HOLON_HOME");
+    let user_home = tempfile::tempdir().expect("create isolated HOME");
+    let template_dir = user_home.path().join(".agents/agent_templates/demo");
+    std::fs::create_dir_all(&template_dir).expect("create user-global template dir");
+    std::fs::write(
+        template_dir.join("AGENTS.md"),
+        "# Demo agent\n\nDemo deployment notes.\n",
+    )
+    .expect("write template AGENTS.md");
+
+    let (_serve, addr) = spawn_local_serve_with_env(
+        &home,
+        &[(
+            "HOME",
+            user_home
+                .path()
+                .to_str()
+                .expect("temp HOME should be UTF-8"),
+        )],
+    );
+    let envs = [("HOLON_HTTP_ADDR", addr.as_str())];
+
+    let catalog = run_json_with_env(&home, &["template", "catalog"], &envs);
+    assert_eq!(catalog["ok"], json!(true));
+    let entries = catalog["catalog"]
+        .as_array()
+        .expect("catalog response should carry an entries array");
+    let entry = entries
+        .iter()
+        .find(|entry| entry["template"] == json!("demo"))
+        .expect("user-global template should be listed");
+    assert_eq!(entry["source"], json!("user_global"));
+    let catalog_id = entry["catalog_id"]
+        .as_str()
+        .expect("catalog entry should carry a catalog id")
+        .to_string();
     assert!(
-        default_stderr.contains("default agent cannot be renamed"),
-        "default-agent stderr should stay readable: {default_stderr}"
+        entries
+            .iter()
+            .all(|entry| entry["template"] != json!("holon-default")),
+        "hidden builtin holon-default must not be a catalog entry"
+    );
+
+    let detail = run_json_with_env(&home, &["template", "show", &catalog_id], &envs);
+    assert_eq!(detail["ok"], json!(true));
+    assert_eq!(detail["detail"]["catalog_id"], json!(catalog_id));
+    assert!(detail["detail"]["agents_md"]
+        .as_str()
+        .expect("detail should carry AGENTS.md content")
+        .contains("Demo deployment notes."));
+
+    // The same detail is reachable through the preferred selector name.
+    let by_name = run_json_with_env(&home, &["template", "show", "demo"], &envs);
+    assert_eq!(by_name["detail"]["catalog_id"], json!(catalog_id));
+
+    // Read-only failure contract for an unknown id.
+    let (stdout, stderr) = run_failure_with_env(&home, &["template", "show", "missing"], &envs);
+    assert!(
+        stdout.trim().is_empty(),
+        "failure output should stay on stderr"
+    );
+    assert!(
+        stderr.contains("not found"),
+        "unknown catalog id should report not found: {stderr}"
+    );
+}
+
+#[test]
+fn timer_get_supports_output_formats_http_parity_and_structured_404() {
+    let _serve_guard = serve_test_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let home = tempfile::tempdir().expect("create isolated HOLON_HOME");
+    let (_serve, addr) = spawn_local_serve(&home);
+    let envs = [
+        ("HOLON_HTTP_ADDR", addr.as_str()),
+        ("HOLON_AGENT_ID", "main"),
+    ];
+    run_json_with_env(&home, &["agent", "create", "main"], &envs);
+    let created = run_json_with_env(
+        &home,
+        &[
+            "timer",
+            "create",
+            "--after-ms",
+            "120000",
+            "--title",
+            "Display",
+            "--instruction",
+            "Before",
+        ],
+        &envs,
+    );
+    let id = created["id"].as_str().expect("timer ID");
+    let response = reqwest::blocking::Client::new()
+        .get(format!("http://{addr}/api/agents/main/timers/{id}"))
+        .send()
+        .expect("fetch timer detail from HTTP");
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let http_record: Value = response.json().expect("decode HTTP timer record");
+    assert_eq!(http_record["id"], id);
+
+    let auto = run_json_with_env(&home, &["timer", "get", id], &envs);
+    assert_eq!(auto, http_record, "auto output should match HTTP");
+    let json_output = run_json_with_env(&home, &["timer", "get", id, "--output", "json"], &envs);
+    assert_eq!(json_output, http_record, "json output should match HTTP");
+    let explicit_agent = run_json_with_env(
+        &home,
+        &["timer", "get", id, "--agent", "main", "--output", "auto"],
+        &envs,
+    );
+    assert_eq!(explicit_agent, http_record);
+
+    let mut command = isolated_holon_command(&home);
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    let output = command
+        .args(["timer", "get", id, "--output", "text"])
+        .output()
+        .expect("run holon timer get --output text");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert_eq!(output.status.code(), Some(0), "stderr:\n{stderr}");
+    assert!(stderr.is_empty(), "stderr should stay empty: {stderr}");
+    assert!(stdout.contains(&format!("id: {id}")), "{stdout}");
+    assert!(stdout.contains("agent_id: main"), "{stdout}");
+    assert!(stdout.contains("status: active"), "{stdout}");
+    assert!(stdout.contains("schedule: after 120000ms"), "{stdout}");
+    assert!(stdout.contains("next_fire_at: "), "{stdout}");
+    assert!(stdout.contains("title: Display"), "{stdout}");
+    assert!(stdout.contains("instruction: Before"), "{stdout}");
+
+    let (stdout, stderr) = run_failure_with_env(&home, &["timer", "get", "timer-missing"], &envs);
+    assert!(
+        stdout.is_empty(),
+        "failed get should not emit stdout: {stdout}"
+    );
+    let error: Value = serde_json::from_str(stderr.trim())
+        .unwrap_or_else(|error| panic!("stderr should be structured JSON: {error}\n{stderr}"));
+    assert_eq!(error["code"], "timer_not_found");
+    assert_eq!(error["retryable"], false);
+    assert_eq!(error["details"]["status"], 404);
+    assert_eq!(error["details"]["agent_id"], "main");
+    assert_eq!(error["details"]["timer_id"], "timer-missing");
+    assert!(error["message"]
+        .as_str()
+        .is_some_and(|message| message.contains("timer-missing")));
+
+    let (stdout, stderr) = run_failure_with_env(
+        &home,
+        &["timer", "get", "timer-missing", "--output", "text"],
+        &envs,
+    );
+    assert!(stdout.is_empty());
+    assert!(stderr.contains("timer-missing"), "{stderr}");
+
+    let malformed = [
+        ("HOLON_HTTP_ADDR", addr.as_str()),
+        ("HOLON_AGENT_ID", "main"),
+        ("HOLON_CALLER_AGENT_ID", "bad/id"),
+        ("HOLON_CALLER_AUTHORITY_CLASS", "runtime_instruction"),
+    ];
+    let (stdout, stderr) =
+        run_failure_with_env(&home, &["timer", "get", id, "--agent", "main"], &malformed);
+    assert!(stdout.is_empty());
+    let error: Value = serde_json::from_str(stderr.trim())
+        .unwrap_or_else(|error| panic!("stderr should be structured JSON: {error}\n{stderr}"));
+    assert_eq!(error["code"], "invalid_caller_context");
+    assert_eq!(error["retryable"], false);
+    assert!(error["message"]
+        .as_str()
+        .is_some_and(|message| message.contains("HOLON_CALLER_AGENT_ID")));
+}
+
+struct CapturedHttpRequest {
+    request_line: String,
+    headers: std::collections::BTreeMap<String, String>,
+    body: String,
+}
+
+fn spawn_one_shot_timer_stub(
+    response_body: String,
+) -> (String, mpsc::Receiver<CapturedHttpRequest>) {
+    use std::io::{Read, Write};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind timer stub");
+    let addr = listener.local_addr().expect("stub addr").to_string();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let (mut socket, _) = listener.accept().expect("accept timer request");
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set read timeout");
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let mut header_end = None;
+        let mut content_length = 0usize;
+        loop {
+            match socket.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    raw.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let end = pos + 4;
+                            header_end = Some(end);
+                            let header_str = String::from_utf8_lossy(&raw[..pos]);
+                            for line in header_str.lines().skip(1) {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        content_length = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end {
+                        if raw.len() >= end + content_length {
+                            break;
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let end = header_end.unwrap_or(raw.len());
+        let header_str = String::from_utf8_lossy(&raw[..end.saturating_sub(4)]);
+        let mut lines = header_str.lines();
+        let request_line = lines.next().unwrap_or_default().to_string();
+        let mut headers = std::collections::BTreeMap::new();
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            }
+        }
+        let body = String::from_utf8_lossy(&raw[end..]).into_owned();
+        let _ = tx.send(CapturedHttpRequest {
+            request_line,
+            headers,
+            body,
+        });
+        let _ = write!(
+            socket,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            response_body.len(),
+            response_body
+        );
+    });
+    (addr, rx)
+}
+
+fn stub_timer_record(agent_id: &str, timer_id: &str) -> String {
+    json!({
+        "id": timer_id,
+        "agent_id": agent_id,
+        "created_at": "2026-12-22T15:00:00Z",
+        "duration_ms": 60000,
+        "interval_ms": null,
+        "repeat": false,
+        "status": "active",
+        "title": null,
+        "instruction": "wake",
+        "next_fire_at": "2026-12-22T15:01:00Z",
+        "last_fired_at": null,
+        "fire_count": 0
+    })
+    .to_string()
+}
+
+#[test]
+fn timer_create_at_and_aliases_validate_usage_and_wire_payload() {
+    let home = tempfile::tempdir().expect("create isolated HOLON_HOME");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind nonblocking probe");
+    listener.set_nonblocking(true).expect("set nonblocking");
+    let unused_addr = listener.local_addr().expect("probe addr").to_string();
+
+    let run_usage_error = |args: &[&str]| {
+        let mut cmd = isolated_holon_command(&home);
+        cmd.env("HOLON_HTTP_ADDR", &unused_addr);
+        cmd.args(args);
+        let output = cmd.output().expect("run holon timer create");
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "expected exit=2 for args={args:?}\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            output.stdout.is_empty(),
+            "usage error must not emit stdout for args={args:?}"
+        );
+        assert_eq!(
+            listener
+                .accept()
+                .expect_err("usage error must not connect to daemon")
+                .kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+
+    let past_stderr = run_usage_error(&["timer", "create", "--at", "2020-01-01T00:00:00Z"]);
+    assert!(
+        past_stderr.contains("--at timestamp must be in the future"),
+        "{past_stderr}"
+    );
+    run_usage_error(&["timer", "create", "--at", "not-a-timestamp"]);
+    run_usage_error(&[
+        "timer",
+        "create",
+        "--at",
+        "2030-01-01T00:00:00Z",
+        "--every-ms",
+        "5000",
+    ]);
+    run_usage_error(&[
+        "timer",
+        "create",
+        "--at",
+        "2030-01-01T00:00:00Z",
+        "--interval-ms",
+        "5000",
+    ]);
+    run_usage_error(&[
+        "timer",
+        "create",
+        "--at",
+        "2030-01-01T00:00:00Z",
+        "--timezone",
+        "UTC",
+    ]);
+    run_usage_error(&[
+        "timer",
+        "create",
+        "--after-ms",
+        "1000",
+        "--instruction",
+        "a",
+        "--reason",
+        "b",
+    ]);
+    run_usage_error(&[
+        "timer",
+        "create",
+        "--after-ms",
+        "1000",
+        "--reason",
+        "a",
+        "--summary",
+        "b",
+    ]);
+
+    let future_at = (chrono::Utc::now() + chrono::Duration::seconds(90)).to_rfc3339();
+    let (addr, rx) = spawn_one_shot_timer_stub(stub_timer_record("caller-a", "timer-at"));
+    let agent_envs = [
+        ("HOLON_HTTP_ADDR", addr.as_str()),
+        ("HOLON_AGENT_ID", "timer-default"),
+        ("HOLON_CALLER_AGENT_ID", "caller-a"),
+        ("HOLON_CALLER_AUTHORITY_CLASS", "runtime_instruction"),
+    ];
+    let created = run_json_with_env(
+        &home,
+        &[
+            "timer",
+            "create",
+            "--at",
+            &future_at,
+            "--reason",
+            "Verify health gate",
+        ],
+        &agent_envs,
+    );
+    assert_eq!(created["id"], "timer-at");
+    let captured = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("capture --at create request");
+    assert_eq!(
+        captured.request_line,
+        "POST /api/control/agents/caller-a/timers HTTP/1.1"
+    );
+    assert_eq!(
+        captured
+            .headers
+            .get("x-holon-caller-agent-id")
+            .map(String::as_str),
+        Some("caller-a")
+    );
+    let body: Value = serde_json::from_str(&captured.body).expect("parse create body");
+    let duration_ms = body["duration_ms"].as_u64().expect("duration_ms u64");
+    assert!(
+        (60_000..=120_000).contains(&duration_ms),
+        "unexpected duration_ms={duration_ms}"
+    );
+    assert_eq!(body["interval_ms"], Value::Null);
+    assert_eq!(body["instruction"], "Verify health gate");
+    assert_eq!(body["summary"], Value::Null);
+    assert_eq!(body["authority_class"], "runtime_instruction");
+
+    let (addr, rx) = spawn_one_shot_timer_stub(stub_timer_record("target-b", "timer-alias"));
+    let peer_envs = [
+        ("HOLON_HTTP_ADDR", addr.as_str()),
+        ("HOLON_AGENT_ID", "timer-default"),
+        ("HOLON_CALLER_AGENT_ID", "caller-a"),
+        ("HOLON_CALLER_AUTHORITY_CLASS", "external_evidence"),
+    ];
+    run_json_with_env(
+        &home,
+        &[
+            "timer",
+            "create",
+            "--duration-ms",
+            "15000",
+            "--interval-ms",
+            "30000",
+            "--reason",
+            "Alias payload",
+            "--agent",
+            "target-b",
+        ],
+        &peer_envs,
+    );
+    let captured = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("capture alias create request");
+    assert_eq!(
+        captured.request_line,
+        "POST /api/control/agents/target-b/timers HTTP/1.1"
+    );
+    assert_eq!(
+        captured
+            .headers
+            .get("x-holon-caller-agent-id")
+            .map(String::as_str),
+        Some("caller-a")
+    );
+    let body: Value = serde_json::from_str(&captured.body).expect("parse alias body");
+    assert_eq!(body["duration_ms"], 15000);
+    assert_eq!(body["interval_ms"], 30000);
+    assert_eq!(body["instruction"], "Alias payload");
+    assert_eq!(body["authority_class"], "external_evidence");
+
+    let (addr, rx) = spawn_one_shot_timer_stub(stub_timer_record("timer-default", "timer-op"));
+    let op_envs = [
+        ("HOLON_HTTP_ADDR", addr.as_str()),
+        ("HOLON_AGENT_ID", "timer-default"),
+    ];
+    run_json_with_env(
+        &home,
+        &[
+            "timer",
+            "create",
+            "--after-ms",
+            "10000",
+            "--instruction",
+            "Op",
+        ],
+        &op_envs,
+    );
+    let captured = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("capture operator create request");
+    assert_eq!(
+        captured.request_line,
+        "POST /api/control/agents/timer-default/timers HTTP/1.1"
+    );
+    assert!(
+        !captured.headers.contains_key("x-holon-caller-agent-id"),
+        "operator mode must not send caller header"
+    );
+    let body: Value = serde_json::from_str(&captured.body).expect("parse operator body");
+    assert_eq!(body["authority_class"], "operator_instruction");
+}
+
+#[test]
+fn timer_subcommands_honor_peer_control_plane_routing_and_fail_closed() {
+    let _serve_guard = serve_test_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let home = tempfile::tempdir().expect("create isolated HOLON_HOME");
+    let (_serve, addr) = spawn_local_serve(&home);
+
+    let op_envs = [
+        ("HOLON_HTTP_ADDR", addr.as_str()),
+        ("HOLON_AGENT_ID", "timer-default"),
+    ];
+    let caller_a_envs = [
+        ("HOLON_HTTP_ADDR", addr.as_str()),
+        ("HOLON_AGENT_ID", "timer-default"),
+        ("HOLON_CALLER_AGENT_ID", "caller-a"),
+        ("HOLON_CALLER_AUTHORITY_CLASS", "runtime_instruction"),
+    ];
+    let caller_b_envs = [
+        ("HOLON_HTTP_ADDR", addr.as_str()),
+        ("HOLON_AGENT_ID", "timer-default"),
+        ("HOLON_CALLER_AGENT_ID", "target-b"),
+        ("HOLON_CALLER_AUTHORITY_CLASS", "runtime_instruction"),
+    ];
+
+    for agent_id in ["timer-default", "caller-a", "target-b"] {
+        run_json_with_env(&home, &["agent", "create", agent_id], &op_envs);
+    }
+
+    let exercise_lifecycle =
+        |label: &str, envs: &[(&str, &str)], explicit_agent: Option<&str>, expected_agent: &str| {
+            let mut create_args = vec![
+                "timer",
+                "create",
+                "--after-ms",
+                "120000",
+                "--title",
+                label,
+                "--instruction",
+                "initial",
+            ];
+            if let Some(agent) = explicit_agent {
+                create_args.extend(["--agent", agent]);
+            }
+            let created = run_json_with_env(&home, &create_args, envs);
+            assert_eq!(created["agent_id"], expected_agent, "case={label} create");
+            let id = created["id"].as_str().expect("timer ID").to_string();
+
+            let mut list_args = vec!["timer", "list"];
+            if let Some(agent) = explicit_agent {
+                list_args.extend(["--agent", agent]);
+            }
+            let listed = run_json_with_env(&home, &list_args, envs);
+            assert!(
+                listed
+                    .as_array()
+                    .expect("timer list")
+                    .iter()
+                    .any(|item| item["id"] == id && item["agent_id"] == expected_agent),
+                "case={label} list missing {id}: {listed}"
+            );
+
+            let mut edit_args = vec!["timer", "edit", &id, "--instruction", "updated"];
+            if let Some(agent) = explicit_agent {
+                edit_args.extend(["--agent", agent]);
+            }
+            let edited = run_json_with_env(&home, &edit_args, envs);
+            assert_eq!(edited["agent_id"], expected_agent, "case={label} edit");
+            assert_eq!(edited["instruction"], "updated", "case={label} edit");
+
+            let mut pause_args = vec!["timer", "pause", &id];
+            if let Some(agent) = explicit_agent {
+                pause_args.extend(["--agent", agent]);
+            }
+            let paused = run_json_with_env(&home, &pause_args, envs);
+            assert_eq!(paused["agent_id"], expected_agent, "case={label} pause");
+            assert_eq!(paused["status"], "paused", "case={label} pause");
+
+            let mut resume_args = vec!["timer", "resume", &id];
+            if let Some(agent) = explicit_agent {
+                resume_args.extend(["--agent", agent]);
+            }
+            let resumed = run_json_with_env(&home, &resume_args, envs);
+            assert_eq!(resumed["agent_id"], expected_agent, "case={label} resume");
+            assert_eq!(resumed["status"], "active", "case={label} resume");
+
+            let mut cancel_args = vec!["timer", "cancel", &id];
+            if let Some(agent) = explicit_agent {
+                cancel_args.extend(["--agent", agent]);
+            }
+            let cancelled = run_json_with_env(&home, &cancel_args, envs);
+            assert_eq!(cancelled["agent_id"], expected_agent, "case={label} cancel");
+            assert_eq!(cancelled["status"], "cancelled", "case={label} cancel");
+            id
+        };
+
+    // Operator mode omitted --agent targets default agent.
+    let op_default_id = exercise_lifecycle("op-default", &op_envs, None, "timer-default");
+
+    // Agent mode (caller A) omitted --agent targets caller A, never default.
+    let caller_a_self_id = exercise_lifecycle("caller-a-self", &caller_a_envs, None, "caller-a");
+    let default_timers = run_json_with_env(&home, &["timer", "list"], &op_envs);
+    assert!(
+        default_timers
+            .as_array()
+            .expect("default timers")
+            .iter()
+            .any(|item| item["id"] == op_default_id)
+            && !default_timers
+                .as_array()
+                .expect("default timers")
+                .iter()
+                .any(|item| item["id"] == caller_a_self_id),
+        "caller A omitted --agent must not leak into default agent: {default_timers}"
+    );
+
+    // Peer control-plane matrix: explicit target B with no declaration, caller A, and caller B.
+    exercise_lifecycle("op-target-b", &op_envs, Some("target-b"), "target-b");
+    exercise_lifecycle(
+        "caller-a-target-b",
+        &caller_a_envs,
+        Some("target-b"),
+        "target-b",
+    );
+    exercise_lifecycle(
+        "caller-b-target-b",
+        &caller_b_envs,
+        Some("target-b"),
+        "target-b",
+    );
+
+    // Verify caller provenance header is forwarded on list/edit/pause/resume/cancel.
+    // Use a separate HOLON_HOME without a live Unix socket so LocalClient uses HOLON_HTTP_ADDR.
+    let stub_home = tempfile::tempdir().expect("create isolated stub HOLON_HOME");
+    for (args, expected_request, response_body) in [
+        (
+            vec!["timer", "list", "--agent", "target-b"],
+            "GET /api/agents/target-b/timers?limit=50 HTTP/1.1",
+            "[]".to_string(),
+        ),
+        (
+            vec![
+                "timer", "edit", "timer-1", "--agent", "target-b", "--title", "New",
+            ],
+            "PATCH /api/control/agents/target-b/timers/timer-1 HTTP/1.1",
+            stub_timer_record("target-b", "timer-1"),
+        ),
+        (
+            vec!["timer", "pause", "timer-1", "--agent", "target-b"],
+            "POST /api/control/agents/target-b/timers/timer-1/pause HTTP/1.1",
+            stub_timer_record("target-b", "timer-1"),
+        ),
+        (
+            vec!["timer", "resume", "timer-1", "--agent", "target-b"],
+            "POST /api/control/agents/target-b/timers/timer-1/resume HTTP/1.1",
+            stub_timer_record("target-b", "timer-1"),
+        ),
+        (
+            vec!["timer", "cancel", "timer-1", "--agent", "target-b"],
+            "POST /api/control/agents/target-b/timers/timer-1/cancel HTTP/1.1",
+            stub_timer_record("target-b", "timer-1"),
+        ),
+    ] {
+        let (stub_addr, rx) = spawn_one_shot_timer_stub(response_body);
+        let stub_envs = [
+            ("HOLON_HTTP_ADDR", stub_addr.as_str()),
+            ("HOLON_AGENT_ID", "timer-default"),
+            ("HOLON_CALLER_AGENT_ID", "caller-a"),
+            ("HOLON_CALLER_AUTHORITY_CLASS", "runtime_instruction"),
+        ];
+        run_json_with_env(&stub_home, &args, &stub_envs);
+        let captured = rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap_or_else(|err| panic!("capture request for {args:?}: {err}"));
+        assert_eq!(captured.request_line, expected_request, "args={args:?}");
+        assert_eq!(
+            captured
+                .headers
+                .get("x-holon-caller-agent-id")
+                .map(String::as_str),
+            Some("caller-a"),
+            "args={args:?}"
+        );
+    }
+
+    // Malformed HOLON_CALLER_* must fail closed before any request leaves the CLI.
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("bind fail-closed probe");
+    probe.set_nonblocking(true).expect("set nonblocking");
+    let probe_addr = probe.local_addr().expect("probe addr").to_string();
+    let malformed_cases: Vec<(&str, Vec<(&str, &str)>)> = vec![
+        (
+            "invalid_agent_id",
+            vec![
+                ("HOLON_HTTP_ADDR", probe_addr.as_str()),
+                ("HOLON_AGENT_ID", "timer-default"),
+                ("HOLON_CALLER_AGENT_ID", "bad/id"),
+                ("HOLON_CALLER_AUTHORITY_CLASS", "runtime_instruction"),
+            ],
+        ),
+        (
+            "missing_authority_class",
+            vec![
+                ("HOLON_HTTP_ADDR", probe_addr.as_str()),
+                ("HOLON_AGENT_ID", "timer-default"),
+                ("HOLON_CALLER_AGENT_ID", "caller-a"),
+            ],
+        ),
+        (
+            "invalid_authority_class",
+            vec![
+                ("HOLON_HTTP_ADDR", probe_addr.as_str()),
+                ("HOLON_AGENT_ID", "timer-default"),
+                ("HOLON_CALLER_AGENT_ID", "caller-a"),
+                ("HOLON_CALLER_AUTHORITY_CLASS", "bogus_authority"),
+            ],
+        ),
+    ];
+    let subcommands: &[&[&str]] = &[
+        &[
+            "timer",
+            "create",
+            "--after-ms",
+            "1000",
+            "--agent",
+            "target-b",
+        ],
+        &["timer", "list", "--agent", "target-b"],
+        &[
+            "timer", "edit", "timer-1", "--title", "New", "--agent", "target-b",
+        ],
+        &["timer", "pause", "timer-1", "--agent", "target-b"],
+        &["timer", "resume", "timer-1", "--agent", "target-b"],
+        &["timer", "cancel", "timer-1", "--agent", "target-b"],
+    ];
+    for (case_name, envs) in &malformed_cases {
+        for args in subcommands {
+            let (stdout, stderr) = run_failure_with_env(&stub_home, args, envs);
+            assert!(
+                stdout.is_empty(),
+                "case={case_name} args={args:?} emitted stdout: {stdout}"
+            );
+            assert!(
+                !stderr.trim().is_empty(),
+                "case={case_name} args={args:?} missing stderr diagnostic"
+            );
+            assert_eq!(
+                probe
+                    .accept()
+                    .expect_err("malformed caller context must fail before connecting")
+                    .kind(),
+                std::io::ErrorKind::WouldBlock,
+                "case={case_name} args={args:?} attempted HTTP request"
+            );
+        }
+    }
+}
+
+#[test]
+fn memory_commands_support_output_formats_http_parity_and_structured_errors() {
+    let _serve_guard = serve_test_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let home = tempfile::tempdir().expect("create isolated HOLON_HOME");
+    let (_serve, addr) = spawn_local_serve(&home);
+    let envs = [
+        ("HOLON_HTTP_ADDR", addr.as_str()),
+        ("HOLON_AGENT_ID", "main"),
+    ];
+    run_json_with_env(&home, &["agent", "create", "main"], &envs);
+
+    let query = "issue5424 memory cli sentinel";
+    let http_search = |body: Value| -> Value {
+        let response = reqwest::blocking::Client::new()
+            .post(format!("http://{addr}/api/search"))
+            .json(&body)
+            .send()
+            .expect("POST /api/search");
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        response.json().expect("decode search response")
+    };
+
+    fn assert_search_payload_shape(payload: &Value) {
+        let object = payload
+            .as_object()
+            .unwrap_or_else(|| panic!("search payload should be an object: {payload}"));
+        assert!(
+            object.get("query").is_some_and(Value::is_string),
+            "{payload}"
+        );
+        assert!(object.get("limit").is_some_and(Value::is_u64), "{payload}");
+        assert!(
+            object.get("results").is_some_and(Value::is_array),
+            "{payload}"
+        );
+        assert!(
+            object.get("index_status_by_agent").is_none(),
+            "single-agent search should omit index_status_by_agent: {payload}"
+        );
+        let index_status = object
+            .get("index_status")
+            .and_then(Value::as_object)
+            .unwrap_or_else(|| panic!("search payload should include index_status: {payload}"));
+        let freshness = index_status
+            .get("freshness")
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| panic!("index_status.freshness should be a string: {payload}"));
+        assert!(
+            matches!(freshness, "fresh" | "stale" | "missing"),
+            "index_status.freshness should be fresh, stale, or missing: {payload}"
+        );
+        let cursor = index_status
+            .get("cursor")
+            .and_then(Value::as_i64)
+            .unwrap_or_else(|| panic!("index_status.cursor should be an integer: {payload}"));
+        let high_watermark = index_status
+            .get("high_watermark")
+            .and_then(Value::as_i64)
+            .unwrap_or_else(|| {
+                panic!("index_status.high_watermark should be an integer: {payload}")
+            });
+        let lag = index_status
+            .get("lag")
+            .and_then(Value::as_i64)
+            .unwrap_or_else(|| panic!("index_status.lag should be an integer: {payload}"));
+        assert!(
+            cursor >= 0 && high_watermark >= 0 && cursor <= high_watermark,
+            "index_status cursor/high_watermark invariant violated: {payload}"
+        );
+        assert_eq!(
+            lag,
+            high_watermark - cursor,
+            "index_status.lag should equal high_watermark - cursor: {payload}"
+        );
+        for field in ["pending_count", "oldest_pending_age_ms"] {
+            if let Some(value) = index_status.get(field) {
+                assert!(
+                    value.as_i64().is_some_and(|n| n >= 0),
+                    "index_status.{field} should be a non-negative integer: {payload}"
+                );
+            }
+        }
+        for field in [
+            "indexing_needed",
+            "results_may_be_incomplete",
+            "consumption_was_limited",
+        ] {
+            if let Some(value) = index_status.get(field) {
+                assert!(
+                    value.is_boolean(),
+                    "index_status.{field} should be a boolean: {payload}"
+                );
+            }
+        }
+        for field in ["skipped_error_count", "rebuild_documents_processed"] {
+            if let Some(value) = index_status.get(field) {
+                assert!(
+                    value.is_u64(),
+                    "index_status.{field} should be an unsigned integer: {payload}"
+                );
+            }
+        }
+        for field in [
+            "last_indexed_at",
+            "rebuild_phase",
+            "rebuild_started_at",
+            "rebuild_last_progress_at",
+        ] {
+            if let Some(value) = index_status.get(field) {
+                assert!(
+                    value.is_string(),
+                    "index_status.{field} should be a string: {payload}"
+                );
+            }
+        }
+        if let Some(value) = index_status.get("stale_reasons") {
+            assert!(
+                value
+                    .as_array()
+                    .is_some_and(|reasons| reasons.iter().all(Value::is_string)),
+                "index_status.stale_reasons should be an array of strings: {payload}"
+            );
+        }
+        match freshness {
+            "fresh" => {
+                assert_eq!(lag, 0, "fresh index_status should have zero lag: {payload}");
+                for field in [
+                    "pending_count",
+                    "indexing_needed",
+                    "results_may_be_incomplete",
+                ] {
+                    assert!(
+                        index_status.get(field).is_none(),
+                        "fresh index_status should omit {field}: {payload}"
+                    );
+                }
+            }
+            "stale" => {
+                assert_eq!(
+                    index_status.get("indexing_needed"),
+                    Some(&Value::Bool(true)),
+                    "stale index_status should report indexing_needed=true: {payload}"
+                );
+                assert_eq!(
+                    index_status.get("results_may_be_incomplete"),
+                    Some(&Value::Bool(true)),
+                    "stale index_status should report results_may_be_incomplete=true: {payload}"
+                );
+                assert!(
+                    index_status
+                        .get("stale_reasons")
+                        .and_then(Value::as_array)
+                        .is_some_and(|reasons| !reasons.is_empty()),
+                    "stale index_status should include non-empty stale_reasons: {payload}"
+                );
+            }
+            _ => {}
+        }
+    }
+
+    /// Project a search result onto the fields that are stable across the
+    /// independent HTTP and CLI snapshots.
+    ///
+    /// `score` is the Schema v3 non-negative weighted composite relevance score
+    /// (`(-bm25).max(0.0) * phase_weight * source_weight * recency_decay`):
+    /// its BM25 component depends on whole-corpus statistics, so background
+    /// writes between the two requests can shift it without changing which
+    /// documents match or their order. Compare every other field strictly and
+    /// assert `score` only through finite/non-negative and descending-order
+    /// invariants.
+    fn stable_result_fields(label: &str, side: &str, result: &Value) -> Value {
+        let object = result
+            .as_object()
+            .unwrap_or_else(|| panic!("{label} {side} result should be an object: {result}"));
+        let mut stable = serde_json::Map::new();
+        for (key, value) in object {
+            if key == "score" {
+                continue;
+            }
+            stable.insert(key.clone(), value.clone());
+        }
+        Value::Object(stable)
+    }
+
+    fn assert_score_invariants(label: &str, side: &str, results: &[Value]) {
+        let scores = results
+            .iter()
+            .map(|result| {
+                let score = result["score"]
+                    .as_f64()
+                    .unwrap_or_else(|| panic!("{label} {side} score should be a number: {result}"));
+                assert!(
+                    score.is_finite() && score >= 0.0,
+                    "{label} {side} score should be finite and non-negative: {result}"
+                );
+                score
+            })
+            .collect::<Vec<_>>();
+        // Schema v3 returns higher-is-better weighted composite relevance
+        // scores and orders by `score DESC, updated_at DESC, document_key ASC`.
+        assert!(
+            scores.windows(2).all(|pair| pair[0] >= pair[1]),
+            "{label} {side} scores should be in descending relevance order: {results:?}"
+        );
+    }
+
+    fn assert_results_parity(label: &str, cli: &Value, http: &Value) {
+        let cli_results = cli["results"]
+            .as_array()
+            .expect("validated cli search results array");
+        let http_results = http["results"]
+            .as_array()
+            .expect("validated http search results array");
+        let cli_stable = cli_results
+            .iter()
+            .map(|result| stable_result_fields(label, "cli", result))
+            .collect::<Vec<_>>();
+        let http_stable = http_results
+            .iter()
+            .map(|result| stable_result_fields(label, "http", result))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            cli_stable, http_stable,
+            "{label} stable result fields should match HTTP (count, order, and non-score fields)"
+        );
+        assert_score_invariants(label, "cli", cli_results);
+        assert_score_invariants(label, "http", http_results);
+    }
+
+    // Wait until the background index is built and observed fresh once before
+    // sampling. Dynamic `index_status` fields can still advance between the
+    // HTTP and CLI requests as background outbox events arrive, so parity checks
+    // compare stable fields strictly and validate `index_status` invariants on
+    // each side independently.
+    let stable_http_search = |body: Value| -> Value {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let payload = http_search(body.clone());
+            assert_search_payload_shape(&payload);
+            if payload["index_status"]["freshness"] == "fresh" {
+                return payload;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "memory index did not settle within 30s; last payload: {payload}"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+    };
+
+    let assert_parity = |label: &str, cli: &Value, http: &Value| {
+        assert_search_payload_shape(cli);
+        assert_search_payload_shape(http);
+        for (side, payload) in [("cli", cli), ("http", http)] {
+            let freshness = payload["index_status"]["freshness"]
+                .as_str()
+                .expect("validated freshness string");
+            assert!(
+                matches!(freshness, "fresh" | "stale"),
+                "{label} {side} index_status.freshness should be fresh or stale after index build: {payload}"
+            );
+        }
+        let cli_keys: std::collections::BTreeSet<&str> = cli
+            .as_object()
+            .expect("validated cli search object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let http_keys: std::collections::BTreeSet<&str> = http
+            .as_object()
+            .expect("validated http search object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            cli_keys, http_keys,
+            "{label} output top-level keys should match HTTP"
+        );
+        assert_eq!(
+            cli["query"], http["query"],
+            "{label} query should match HTTP"
+        );
+        assert_eq!(
+            cli["limit"], http["limit"],
+            "{label} limit should match HTTP"
+        );
+        assert_results_parity(label, cli, http);
+    };
+
+    let http_default = stable_http_search(json!({"query": query}));
+    let cli_auto = run_json_with_env(&home, &["memory", "search", query], &envs);
+    assert_parity("auto", &cli_auto, &http_default);
+    let cli_json = run_json_with_env(
+        &home,
+        &["memory", "search", query, "--output", "json"],
+        &envs,
+    );
+    assert_parity("json", &cli_json, &http_default);
+    assert!(cli_auto.get("results").is_some());
+    assert!(cli_auto
+        .get("index_status")
+        .and_then(Value::as_object)
+        .is_some());
+    assert!(cli_auto.get("index_status_by_agent").is_none());
+
+    let http_agent = stable_http_search(json!({"query": query, "agent_ids": ["main"]}));
+    let cli_agent = run_json_with_env(
+        &home,
+        &["memory", "search", query, "--agent", "main"],
+        &envs,
+    );
+    assert_parity("agent filter", &cli_agent, &http_agent);
+
+    let mut command = isolated_holon_command(&home);
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    let all_agents = command
+        .args(["memory", "search", query, "--all-agents"])
+        .output()
+        .expect("run holon memory search --all-agents");
+    assert_eq!(all_agents.status.code(), Some(2));
+    assert!(all_agents.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&all_agents.stderr).contains("--all-agents"));
+
+    let http_filtered = stable_http_search(json!({
+        "query": query,
+        "agent_ids": ["main"],
+        "types": ["message"],
+        "limit": 5,
+        "include_all_workspaces": true
+    }));
+    let cli_filtered = run_json_with_env(
+        &home,
+        &[
+            "memory",
+            "search",
+            query,
+            "--agent",
+            "main",
+            "--type",
+            "message",
+            "--limit",
+            "5",
+            "--include-all-workspaces",
+        ],
+        &envs,
+    );
+    assert_parity("filtered", &cli_filtered, &http_filtered);
+    assert_eq!(cli_filtered["limit"], 5);
+
+    let mut command = isolated_holon_command(&home);
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    let output = command
+        .args(["memory", "search", query, "--output", "text"])
+        .output()
+        .expect("run holon memory search --output text");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert_eq!(output.status.code(), Some(0), "stderr:\n{stderr}");
+    assert!(stderr.is_empty(), "stderr should stay empty: {stderr}");
+    assert!(stdout.contains(&format!("query: {query}")), "{stdout}");
+    assert!(stdout.contains("results: "), "{stdout}");
+    assert!(stdout.contains("index_status: "), "{stdout}");
+
+    let (stdout, stderr) = run_failure_with_env(&home, &["memory", "search", "   "], &envs);
+    assert!(stdout.is_empty(), "stdout should stay empty: {stdout}");
+    let error: Value = serde_json::from_str(stderr.trim())
+        .unwrap_or_else(|error| panic!("stderr should be structured JSON: {error}\n{stderr}"));
+    assert_eq!(error["code"], "bad_request");
+    assert_eq!(error["retryable"], false);
+
+    let missing_ref = "message:msg-memory-cli-missing-5424";
+    let (stdout, stderr) = run_failure_with_env(&home, &["memory", "get", missing_ref], &envs);
+    assert!(
+        stdout.is_empty(),
+        "failed get should not emit stdout: {stdout}"
+    );
+    let error: Value = serde_json::from_str(stderr.trim())
+        .unwrap_or_else(|error| panic!("stderr should be structured JSON: {error}\n{stderr}"));
+    assert_eq!(error["code"], "not_found");
+    assert_eq!(error["retryable"], false);
+    assert_eq!(error["details"]["status"], 404);
+    assert_eq!(error["details"]["path"], "/api/memory/get");
+    assert!(error["message"]
+        .as_str()
+        .is_some_and(|message| message.contains(missing_ref)));
+
+    let mut command = isolated_holon_command(&home);
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    let output = command
+        .args(["memory", "get", missing_ref, "--output", "text"])
+        .output()
+        .expect("run holon memory get --output text");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains(missing_ref));
+
+    for max_chars in ["0", "50001"] {
+        let mut command = isolated_holon_command(&home);
+        for (key, value) in envs {
+            command.env(key, value);
+        }
+        let output = command
+            .args(["memory", "get", missing_ref, "--max-chars", max_chars])
+            .output()
+            .expect("run holon memory get with invalid max-chars");
+        assert_eq!(output.status.code(), Some(2), "max_chars={max_chars}");
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("1") && stderr.contains("50000"),
+            "max_chars={max_chars}: {stderr}"
+        );
+    }
+
+    for max_chars in ["1", "50000"] {
+        let mut command = isolated_holon_command(&home);
+        for (key, value) in envs {
+            command.env(key, value);
+        }
+        let output = command
+            .args(["memory", "get", missing_ref, "--max-chars", max_chars])
+            .output()
+            .expect("run holon memory get with valid max-chars");
+        assert_eq!(output.status.code(), Some(1), "max_chars={max_chars}");
+        assert!(output.stdout.is_empty());
+        let error: Value = serde_json::from_str(String::from_utf8_lossy(&output.stderr).trim())
+            .unwrap_or_else(|error| panic!("max_chars={max_chars}: {error}"));
+        assert_eq!(error["code"], "not_found", "max_chars={max_chars}");
+        assert_eq!(error["details"]["status"], 404, "max_chars={max_chars}");
+    }
+
+    let (stdout, stderr) = run_failure_with_env(
+        &home,
+        &["memory", "get", missing_ref, "--agent", "missing-agent"],
+        &envs,
+    );
+    assert!(stdout.is_empty());
+    let error: Value = serde_json::from_str(stderr.trim())
+        .unwrap_or_else(|error| panic!("stderr should be structured JSON: {error}\n{stderr}"));
+    assert_eq!(error["code"], "not_found");
+    assert_eq!(error["details"]["status"], 404);
+    assert!(error["message"]
+        .as_str()
+        .is_some_and(|message| message.contains("missing-agent")));
+
+    let malformed = [
+        ("HOLON_HTTP_ADDR", addr.as_str()),
+        ("HOLON_AGENT_ID", "main"),
+        ("HOLON_CALLER_AGENT_ID", "bad/id"),
+        ("HOLON_CALLER_AUTHORITY_CLASS", "runtime_instruction"),
+    ];
+    for args in [
+        vec!["memory", "search", query, "--agent", "main"],
+        vec!["memory", "get", missing_ref],
+        vec!["memory", "get", missing_ref, "--agent", "main"],
+    ] {
+        let (stdout, stderr) = run_failure_with_env(&home, &args, &malformed);
+        assert!(stdout.is_empty());
+        let error: Value = serde_json::from_str(stderr.trim())
+            .unwrap_or_else(|error| panic!("stderr should be structured JSON: {error}\n{stderr}"));
+        assert_eq!(error["code"], "invalid_caller_context", "args={args:?}");
+        assert_eq!(error["retryable"], false, "args={args:?}");
+        assert!(error["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("HOLON_CALLER_AGENT_ID")));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// #5646 phase two: `models-dev refresh|validate --json`
+// ---------------------------------------------------------------------------
+
+/// One-shot snapshot stub: answers a single request with `status` and `body`,
+/// then closes the connection. The refresh tests never reach upstream network.
+fn serve_snapshot_once(status: u16, body: String) -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind snapshot stub");
+    let url = format!(
+        "http://{}/api.json",
+        listener.local_addr().expect("snapshot stub address")
+    );
+    thread::spawn(move || {
+        let (mut socket, _) = listener.accept().expect("snapshot request");
+        let mut request = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+            match socket.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(read) => request.extend_from_slice(&chunk[..read]),
+            }
+        }
+        let _ = write!(
+            socket,
+            "HTTP/1.1 {status} Stub\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+    });
+    url
+}
+
+/// A loopback port with no listener, for an unreachable upstream.
+fn closed_loopback_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind closed port probe");
+    listener
+        .local_addr()
+        .expect("closed port probe address")
+        .port()
+}
+
+/// `models-dev refresh --url` uses the default HTTP client, which honors
+/// proxy environment variables; the snapshot stub is always loopback.
+fn loopback_holon_command(home: &tempfile::TempDir) -> Command {
+    let mut command = isolated_holon_command(home);
+    for key in [
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ] {
+        command.env_remove(key);
+    }
+    command
+}
+
+struct ModelsDevFixture {
+    output: tempfile::TempDir,
+    input_dir: PathBuf,
+    supplement_copy: PathBuf,
+    snapshot: Value,
+}
+
+/// The checked-in inputs plus a scratch output directory, so a refresh never
+/// rewrites repository files.
+fn models_dev_fixture() -> ModelsDevFixture {
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let output = tempfile::tempdir().expect("create models.dev output directory");
+    let supplement_copy = output.path().join("supplemental_catalog.json");
+    std::fs::copy(
+        repo.join("crates/holon-model-catalog/data/supplemental_catalog.json"),
+        &supplement_copy,
+    )
+    .expect("copy the supplement under test");
+    let snapshot = serde_json::from_slice(
+        &std::fs::read(repo.join("models.dev/snapshot.json")).expect("read checked-in snapshot"),
+    )
+    .expect("checked-in snapshot is JSON");
+    ModelsDevFixture {
+        output,
+        input_dir: repo.join("models.dev"),
+        supplement_copy,
+        snapshot,
+    }
+}
+
+fn utf8_path(path: &std::path::Path) -> String {
+    path.to_str().expect("UTF-8 fixture path").to_owned()
+}
+
+#[test]
+fn models_dev_validate_json_is_one_object_with_structured_warnings() {
+    let home = tempfile::tempdir().expect("create isolated HOLON_HOME");
+    let fixture = models_dev_fixture();
+    let input_dir = utf8_path(&fixture.input_dir);
+    let leading = run_json(
+        &home,
+        &[
+            "--json",
+            "models-dev",
+            "validate",
+            "--input-dir",
+            &input_dir,
+        ],
+    );
+    let trailing = run_json(
+        &home,
+        &[
+            "models-dev",
+            "validate",
+            "--input-dir",
+            &input_dir,
+            "--json",
+        ],
+    );
+    assert_eq!(
+        leading, trailing,
+        "leading and trailing --json name the same request"
+    );
+
+    let mut keys: Vec<&str> = leading
+        .as_object()
+        .expect("validate reports one result object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "artifact_model_count",
+            "mapped_providers",
+            "stale_mappings",
+            "supplement_model_count",
+            "unmapped_upstream_providers",
+            "valid",
+            "warnings",
+        ]
+    );
+    assert_eq!(leading["valid"], json!(true));
+    assert!(leading["artifact_model_count"]
+        .as_u64()
+        .is_some_and(|count| count > 0));
+    let warnings = leading["warnings"]
+        .as_array()
+        .expect("warnings is always an array");
+    assert_eq!(
+        leading["stale_mappings"],
+        json!(warnings.len()),
+        "every stale mapping is reported as a warning"
+    );
+    for warning in warnings {
+        assert_eq!(warning["code"], json!("stale_mapping"));
+        assert!(warning["models_dev_id"].is_string());
+        assert!(warning["holon_provider_id"].is_string());
+    }
+
+    // Without `--json` the human summary is unchanged and stdout stays text.
+    let output = isolated_holon_command(&home)
+        .args(["models-dev", "validate", "--input-dir", &input_dir])
+        .output()
+        .expect("run holon models-dev validate");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}");
+    assert!(stdout.starts_with("Artifact valid ("), "{stdout}");
+}
+
+#[test]
+fn models_dev_refresh_json_reports_stale_mappings_as_warnings() {
+    use holon::model_catalog::models_dev::{
+        supplement::AUTO_SUPPLEMENT_PROVIDERS, ProviderMapping,
+    };
+
+    let home = tempfile::tempdir().expect("create isolated HOLON_HOME");
+    let fixture = models_dev_fixture();
+    let output_dir = utf8_path(&fixture.output.path().join("models.dev"));
+    let supplement = utf8_path(&fixture.supplement_copy);
+    let refresh = |url: &str| {
+        let args = [
+            "models-dev",
+            "refresh",
+            "--json",
+            "--url",
+            url,
+            "--output-dir",
+            &output_dir,
+            "--supplement-path",
+            &supplement,
+        ];
+        let output = loopback_holon_command(&home)
+            .args(args)
+            .output()
+            .unwrap_or_else(|error| panic!("run holon {args:?}: {error}"));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "holon {args:?} failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        // Progress is a diagnostic: stdout holds only the result object.
+        assert!(
+            stderr.contains("Fetching models.dev snapshot"),
+            "progress belongs on stderr: {stderr}"
+        );
+        serde_json::from_str::<Value>(&stdout).unwrap_or_else(|error| {
+            panic!("stdout should be one JSON object for {args:?}: {error}\n{stdout}")
+        })
+    };
+
+    // The checked-in snapshot is the upstream shape: the top-level object
+    // maps provider IDs to providers. Its stale count is the baseline, so the
+    // test does not depend on which mappings an upstream refresh retires.
+    let current = refresh(&serve_snapshot_once(200, fixture.snapshot.to_string()));
+    assert_eq!(current["valid"], json!(true), "{current}");
+    let baseline_stale = current["stale_mappings"]
+        .as_u64()
+        .expect("stale_mappings is a count");
+    let current_warnings = current["warnings"]
+        .as_array()
+        .expect("warnings is always an array");
+    assert_eq!(current_warnings.len() as u64, baseline_stale, "{current}");
+
+    // A stale mapping is a dead Holon mapping, not a failed generation.
+    // Drop a mapped provider that the supplement does not draft from: a
+    // retained supplement model losing its upstream provider fails the
+    // refresh for a different reason.
+    let stale = ProviderMapping::default_mappings()
+        .iter()
+        .map(|mapping| mapping.models_dev_id.as_str())
+        .find(|id| fixture.snapshot.get(*id).is_some() && !AUTO_SUPPLEMENT_PROVIDERS.contains(id))
+        .expect("a mapped provider outside the supplement allowlist")
+        .to_owned();
+    let mut snapshot = fixture.snapshot.clone();
+    assert!(
+        snapshot
+            .as_object_mut()
+            .expect("snapshot providers")
+            .remove(stale.as_str())
+            .is_some(),
+        "{stale} is in the checked-in snapshot"
+    );
+    let value = refresh(&serve_snapshot_once(200, snapshot.to_string()));
+    assert_eq!(value["valid"], json!(true), "{value}");
+    assert_eq!(
+        value["stale_mappings"],
+        json!(baseline_stale + 1),
+        "{value}"
+    );
+    let warnings = value["warnings"]
+        .as_array()
+        .expect("warnings is always an array");
+    assert_eq!(warnings.len() as u64, baseline_stale + 1, "{value}");
+    assert!(warnings
+        .iter()
+        .all(|warning| warning["code"] == json!("stale_mapping")));
+    let warning = warnings
+        .iter()
+        .find(|warning| warning["models_dev_id"] == json!(stale))
+        .unwrap_or_else(|| panic!("the removed provider is reported: {value}"));
+    assert!(warning["holon_provider_id"].is_string());
+    assert_eq!(
+        value["paths"]["artifact"],
+        json!(fixture
+            .output
+            .path()
+            .join("models.dev")
+            .join("artifact.json")),
+        "generated files land in the requested output directory"
+    );
+}
+
+#[test]
+fn models_dev_json_failures_exit_non_zero_without_a_partial_result() {
+    let home = tempfile::tempdir().expect("create isolated HOLON_HOME");
+    let fixture = models_dev_fixture();
+    let empty_input = tempfile::tempdir().expect("create empty models.dev input");
+    let validate = isolated_holon_command(&home)
+        .args([
+            "models-dev",
+            "validate",
+            "--json",
+            "--input-dir",
+            &utf8_path(empty_input.path()),
+        ])
+        .output()
+        .expect("run holon models-dev validate");
+    assert_eq!(validate.status.code(), Some(1));
+    assert!(
+        validate.stdout.is_empty(),
+        "a failed validation must not print a result: {}",
+        String::from_utf8_lossy(&validate.stdout)
+    );
+
+    let output_dir = utf8_path(&fixture.output.path().join("models.dev"));
+    let supplement = utf8_path(&fixture.supplement_copy);
+    let url = format!("http://127.0.0.1:{}/api.json", closed_loopback_port());
+    let refresh = loopback_holon_command(&home)
+        .args([
+            "models-dev",
+            "refresh",
+            "--json",
+            "--url",
+            &url,
+            "--output-dir",
+            &output_dir,
+            "--supplement-path",
+            &supplement,
+        ])
+        .output()
+        .expect("run holon models-dev refresh");
+    assert_eq!(refresh.status.code(), Some(1));
+    assert!(
+        refresh.stdout.is_empty(),
+        "a failed refresh must not print a result: {}",
+        String::from_utf8_lossy(&refresh.stdout)
+    );
+    let canonical = std::fs::read(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("crates/holon-model-catalog/data/supplemental_catalog.json"),
+    )
+    .expect("read canonical supplement");
+    assert_eq!(
+        std::fs::read(&fixture.supplement_copy).expect("read supplement copy"),
+        canonical,
+        "a failed refresh leaves the supplement untouched"
     );
 }

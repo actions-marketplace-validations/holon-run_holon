@@ -27,23 +27,23 @@
 
 :root {
   color-scheme: light;
-  --sidebar: #e8eef3;
-  --sidebar-soft: #dce8ef;
-  --page: #f8fafb;
+  --sidebar: #f7f7f8;
+  --sidebar-soft: #eceef0;
+  --page: #ffffff;
   --surface: #ffffff;
   --surface-soft: #f3f7fa;
   --surface-hover: #edf4f7;
-  --bubble: #e9eef2;
-  --line: #d8e0e7;
+  --bubble: #f0f1f3;
+  --line: #e6e7e9;
   --line-strong: #c3d0da;
-  --text: #182230;
+  --text: #242628;
   --muted: #5c6b7a;
   --faint: #8794a3;
   --accent: #087ea4;
   --accent-soft: #e2f3f8;
   --danger: #c24158;
   --success: #16834f;
-  --warning: #a16207;
+  --warning: #d97706;
   --shadow: 0 18px 50px rgba(24, 34, 48, 0.08);
   --shadow-soft: 0 8px 24px rgba(24, 34, 48, 0.06);
   --shadow-card: 0 1px 2px rgba(24, 34, 48, 0.05), 0 10px 26px rgba(24, 34, 48, 0.04);

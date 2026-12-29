@@ -7,6 +7,22 @@ post-commit bootstrap reconciliation.
 This RFC defines the contract shared by `SpawnAgent` and operator/control plane
 creation entrypoints.
 
+## Per-incarnation initialization (2026-10-23)
+
+User creation initializes each new incarnation, including a replacement for a
+fully deleted id. The canonical creation transaction binds its bootstrap intent
+and message id (`agent_bootstrap_message:{agent_id}:{incarnation}`) to that
+identity. Explicit initial text takes precedence over the default introduction.
+Arbitrary conversation history is not an initialization-completion marker.
+Admission is idempotent within the incarnation, including a crash before the
+bootstrap step receipt is saved. A succeeded step means admission, not successful
+model execution. No-ready-provider and duplicate-create behavior is unchanged.
+
+Reconciliation may neither enqueue into a replacement nor overwrite its
+bootstrap. Step writes compare the current identity, bootstrap revision and
+creation record. Legacy records do not acquire a guessed incarnation; already
+succeeded legacy steps are not replayed.
+
 ## 1. Terms and invariants
 
 - `agent_id` is the stable technical identity used by scheduling, permissions,
@@ -36,6 +52,7 @@ CreateAgentRequest {
   requested_agent_id?: string
   requested_name?: string       // Phase 2; validation contract only in Phase 0
   initial_message?: string
+  initial_response_language?: string  // one-time bootstrap reply hint
   template?: template reference
   workspace_mode?: inherit | worktree
   model?: model request
@@ -64,6 +81,7 @@ remain the input boundary until the canonical service is introduced.
 | `preset` | optional, defaults to `private_child` | required when selecting public creation | Unknown values reject |
 | `agent_id` | reject | required, non-empty, valid technical id | Never silently generate or reinterpret a supplied id |
 | `initial_message` | required and non-empty for tool delegation | optional at request shape, but never delivered to an existing identity | No duplicate-create injection |
+| `initial_response_language` | reject | optional; only shapes the default bootstrap instruction | One-time hint, never an agent preference; ignored when `initial_message` is present or absent on private delegation |
 | `template` | supported subject to capability/authorization | supported subject to capability/authorization | Resolution is after reservation |
 | `workspace_mode=inherit` | supported | supported | Default |
 | `workspace_mode=worktree` | supported | reject as unsupported | Public identity cannot select an isolated child worktree |
@@ -75,6 +93,15 @@ Whitespace-only optional strings normalize to absent before validation.
 Technical ids are validated by the existing `validate_agent_id_format`
 contract. Normalization must not cause two distinct supplied ids to become the
 same identity without returning an explicit conflict.
+
+`initial_response_language` is normalized to a strict language tag (BCP-47
+style, or a POSIX locale mapped to one). Values that cannot be mapped to a
+language tag are dropped rather than rejected so creation never fails on an
+unrecognized locale. The normalized hint is stored as runtime-owned bootstrap
+metadata and only shapes the synthesized default initialization instruction: it
+never becomes an identity field, an agent file, operator memory, or a lasting
+response-language preference, and it does not change the stable
+`response_language` priority rules.
 
 ## 4. Creation state machine
 
@@ -156,21 +183,21 @@ contents, provider credentials, workspace secrets, and task trace are never
 included. A failure receipt must still be safe to log and expose to an
 authorized caller.
 
-## 7. Name contract reserved for Phase 2
+## 7. Display name contract
 
-`name` is a display identity, not an allocation key for scheduling. The Phase 2
-implementation must use one namespace per owner/runtime scope, trim surrounding
-whitespace, apply Unicode-aware case folding for uniqueness, and reject empty,
-overlong, control-character, and separator-containing values. The exact maximum
-length and allowed character vector must be implemented from the tests below,
-not inferred from UI rendering.
+`name` is a display label, not a routing or allocation key. Create and rename
+trim surrounding whitespace and reject empty values, more than 64 Unicode
+scalar values, and control characters. Separators such as `/`, `\`, and `:`
+are allowed. Display names may repeat, including names on deleted identities.
 
-Create and rename use an atomic uniqueness check. A conflict returns
-`identity_conflict`; it never silently changes the requested name. Rename does
-not change `agent_id`, owner, authority, task target, or historical references.
-Names associated with `Deleting` or `Deleted` identities remain unavailable
-until the lifecycle/tombstone policy explicitly releases them; technical ids
-are never reused.
+`InvokeAgent(new_subagent)` accepts an optional display name. Without one,
+clients fall back to the Agent ID. New subagent IDs start with `subagent_`;
+existing IDs, including `tmp_child_` IDs, are unchanged.
+
+Authenticated control callers can rename any active Agent. Rename does not
+change its `agent_id`, incarnation, owner, authority, task target, or
+historical references. A declared caller is recorded for audit, not used as
+an authorization grant.
 
 ## 8. Phase 0 executable test vectors
 
@@ -192,8 +219,8 @@ transport adapters:
 | bootstrap failure | failure after core commit | successful create result identifies the active Agent as `degraded`; explicit repair retries incomplete steps |
 | repair replay | repeat or concurrent repair | successful steps are skipped and initial message is enqueued at most once |
 | repair conflict | user changed managed file/workspace/model before repair | degraded conflict; user state is not overwritten |
-| name normalization | equivalent normalized names in one namespace | First succeeds, second is `identity_conflict` |
-| tombstone name | name belongs to deleted/tombstoned identity | Conflict; no silent reuse |
+| name normalization | equivalent normalized display names | Both succeed; Agent IDs remain distinct |
+| tombstone name | name belongs to deleted/tombstoned identity | Display name is reusable; the tombstone is unchanged |
 
 These vectors are contract tests, not permission to add storage or endpoint
 behavior in Phase 0.

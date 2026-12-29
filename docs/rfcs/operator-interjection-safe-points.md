@@ -76,8 +76,11 @@ made model-visible without corrupting provider protocol state.
 
 A claim-time typed fact attached to the running turn:
 
-- `Canonical(scenario_class, activation_id)`, or
-- `LegacyCompat(scenario_class?, effective_mode)`.
+- `Canonical(scenario_class, activation_id)`.
+
+The published `LegacyCompat(scenario_class?, effective_mode)` serde shape is
+retained only for reading historical turn and state records. It has no current
+admission authority and must not start or control a new turn.
 
 Safe points must not infer this provenance from current rollout configuration.
 
@@ -107,25 +110,18 @@ placeholder WorkItem.
 Queue consumption, attachment persistence, incoming transcript evidence, and
 `operator_interjection_admitted` remain one atomic transition.
 
-### Legacy-Compatible Running Turn
+### Retired Legacy-Compatible Running Turn
 
-If the running turn has explicit claim-time `LegacyCompat` provenance and no
-canonical activation, the safe point must:
+The former `LegacyCompat` safe-point defer path is retired. A current running
+turn must have canonical provenance whose activation matches the unified
+execution attempt. Missing execution binding, missing typed provenance,
+historical `LegacyCompat` provenance, canonical provenance without its
+activation, unknown activation, or owner/generation/Turn mismatch must fail
+closed.
 
-1. leave the interjection queue entry `Queued`;
-2. emit no `operator_interjection_admitted` evidence;
-3. append no provider-visible follow-up;
-4. record at most one deferred diagnostic per
-   `(turn_id, message_id, boundary)`;
-5. let the current turn settle normally.
-
-The scheduler subsequently claims that same high-priority message as ordinary
-input. This path must remain exactly-once and restart-safe. It is a compatibility
-defer, not a successful interjection.
-
-Missing execution binding, missing typed provenance, canonical provenance
-without its activation, unknown activation, or owner/generation/Turn mismatch
-must fail closed rather than defer.
+New runtime execution must not emit
+`operator_interjection_deferred_no_canonical_activation`. Historical events of
+that kind remain readable as audit evidence.
 
 ### Before Provider Request
 
@@ -180,6 +176,18 @@ Operator interjections admitted after tool results are appended as follow-up
 user text in the same round. They should be visible to the next provider request
 after the tool results.
 
+This boundary is no longer a safe point once any tool result in the round
+declares `terminal_transition`. The current execution has already chosen its
+terminal path, so an interjection arriving in that window must remain queued for
+a later activation rather than being attached to a turn that will not run
+another provider round. This rule applies uniformly to terminal transitions
+from `WaitFor`, `PickWorkItem`, `CompleteWorkItem`, and future tools with the
+same result contract.
+
+The runtime must not weaken open-attempt, source-message, activation, or owner
+checks to accommodate this race. Those checks remain fail-closed diagnostics
+for invalid direct admission attempts.
+
 ### Explicit Cancel Or Abort
 
 Skipping pending tool calls is only valid for an explicit cancel or abort action,
@@ -219,6 +227,9 @@ The current code has three relevant anchors:
   emits `operator_interjection_admitted`.
 - The turn loop currently drains interjections at `after_provider_round`,
   `before_tool_execution`, and `after_tool_results`.
+- `after_tool_results` is conditional: a terminal tool result closes that safe
+  point, leaving newly arrived interjections under scheduler ownership for a
+  later activation.
 
 Canonical rollout has an additional dependency invariant:
 `operator_interjection` may be authoritative only while all model-running
@@ -277,3 +288,16 @@ Also cover:
 - rollout upgrade rejection when dependencies are not authoritative;
 - dependency downgrade and hard-blocker rollback cascade interjection to
   shadow.
+
+## Conversation visibility of admitted input
+
+The conversation projection must publish queue consumption and input attachment
+atomically. Admission persists the interjected message id on the already-started
+TurnRecord in the same queue transition as incoming transcript and audit evidence;
+this uses the validated current execution binding and does not rewrite the
+immutable message envelope or change scheduler authority. The incoming transcript
+and `operator_interjection_admitted` audit event record the owning turn, round,
+and boundary. Terminal record assembly preserves the admitted input ids.
+
+See [Conversation Read Model](./conversation-read-model.md#operator-interjections-in-the-conversation-projection)
+for additive per-input provenance and stable ordering fields used by the GUI.

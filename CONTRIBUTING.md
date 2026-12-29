@@ -2,8 +2,14 @@
 
 Thanks for contributing to Holon. This file captures the baseline expectations for PRs and validation.
 
+Joining through Winter of Code 6.0? Start with the [WoC contributor guide](docs/contributing/winter-of-code.md) to find a task, set up your fork, and ask a mentor for review.
+
 ## Pull Requests
 
+- Write new PR titles and the subject lines of commits that land on `main` in
+  English (for example, `docs: clarify the contributor workflow`). If you squash
+  a branch, only the final commit subject needs to be in English.
+- PR descriptions, issues, and review discussions can use English, Chinese, or both.
 - Link the relevant issue or clearly describe the motivation.
 - Summarize behavior changes and highlight any user-visible impact.
 - Validation:
@@ -25,8 +31,15 @@ Web GUI development and validation require Node.js 24 LTS. The root `.nvmrc`
 selects the supported version.
 
 ```bash
-# Run the full local CI suite, including Web GUI tests and build
+# Run local CI, including Web GUI checks and all independent Rust crate tests
 make ci
+
+# Run just the independent Rust crate tests (all by default)
+make test-crates
+make test-crates CRATES='holon-inbox holon-http-api'
+
+# Filter only the independent crate step; all other local CI gates still run
+make ci CRATES=holon-inbox
 
 # Build main CLI
 make build
@@ -66,6 +79,25 @@ make fmt
 # Type-check without producing binaries
 make check
 ```
+
+`make test-crates` discovers independent crates from `crates/*/Cargo.toml` and
+runs their regular locked tests, including integration and doc tests where
+available. It runs `holon-runtime` through the two memory-bounded runtime-only
+shards and `decision-local-onnx` with default features. It does not enable
+ignored, live, or optional model-evaluation tests.
+
+`CRATES` takes exact, space-separated crate names. Repeated names run once;
+an empty value or unknown name fails before any independent crate test starts.
+Omit `CRATES` for the full crate list. GitHub CI's change-based selection is
+unchanged and does not limit the local crate list.
+
+## Crate publishing
+
+Holon releases distribute the CLI and daemon through GitHub Release assets and
+container images. Set `publish = false` in the application and internal crate
+manifests. The standalone `holon-model-client` library and the `decision-*`
+libraries can be published independently for third-party Rust consumers.
+Keep their Cargo dependencies on publishable packages.
 
 ## Reference Docs
 

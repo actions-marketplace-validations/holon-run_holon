@@ -8,6 +8,7 @@
 // provider implementations and shared harness helpers have been moved to
 // runtime_providers.rs and runtime_helpers.rs respectively.
 
+use crate::support::runtime_helpers::ready_agent_summary;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -19,7 +20,6 @@ use holon::{
     config::{AppConfig, ControlAuthMode},
     host::RuntimeHost,
     ingress::{WakeDisposition, WakeHint},
-    policy::validate_message_kind_for_origin,
     provider::{
         AgentProvider, ConversationMessage, ModelBlock, ProviderTurnRequest, ProviderTurnResponse,
         StubProvider,
@@ -55,6 +55,7 @@ use crate::support::runtime_providers::{
     VerboseRuntimeFailureProvider, WakeHintProvider, WorktreeCapturingProvider,
     WorktreeLifecycleProvider,
 };
+use crate::support::runtime_tasks::TaskResultReentryProvider;
 use crate::support::{attach_default_workspace, TestConfigBuilder};
 
 // ============================================================================
@@ -65,8 +66,10 @@ pub async fn task_output_returns_worktree_subagent_result_text() -> Result<()> {
     std::fs::create_dir_all(&workspace)?;
     init_git_repo(&workspace)?;
 
-    let provider = Arc::new(WorktreeCapturingProvider::new("worktree subagent result"));
-    let host = RuntimeHost::new_with_provider(config, provider)?;
+    let provider = Arc::new(TaskResultReentryProvider::new(Arc::new(
+        WorktreeCapturingProvider::new("worktree subagent result"),
+    )));
+    let host = RuntimeHost::new_with_provider(config, provider.clone())?;
     attach_default_workspace(&host).await?;
     let runtime = host.default_runtime().await?;
     let registry = ToolRegistry::new(runtime.workspace_root());
@@ -80,6 +83,9 @@ pub async fn task_output_returns_worktree_subagent_result_text() -> Result<()> {
         )
         .await?;
 
+    provider
+        .observe_result(&runtime, &task.id, "worktree subagent result")
+        .await?;
     let (result, _) = registry
         .execute(
             &runtime,
@@ -87,20 +93,19 @@ pub async fn task_output_returns_worktree_subagent_result_text() -> Result<()> {
             &AuthorityClass::OperatorInstruction,
             &ToolCall {
                 id: "tool-task-output-worktree".into(),
-                name: "TaskOutput".into(),
-                input: json!({ "task_id": task.id, "timeout_ms": 10_000 }),
+                name: "TaskStatus".into(),
+                input: json!({ "task_id": task.id }),
             },
         )
         .await?;
     let value: serde_json::Value = parse_tool_result_payload(&result)?;
-    assert_eq!(value["retrieval_status"], "success");
+    assert_eq!(value["task"]["task_id"], task.id);
     assert_eq!(value["task"]["kind"], "child_agent_task");
-    assert!(value["task"]["output_preview"]
-        .as_str()
-        .expect("worktree task output should be text")
-        .contains("worktree subagent result"));
+    assert_eq!(value["task"]["status"], "completed");
+    assert!(value["task"].get("output_preview").is_none());
     Ok(())
 }
+
 pub async fn enter_worktree_tool_switches_workspace_and_restores_on_reload() -> Result<()> {
     let config = test_config();
     let workspace = config.workspace_dir.clone();
@@ -237,7 +242,7 @@ pub async fn use_workspace_path_adopts_attached_parent_for_existing_git_worktree
     assert!(state.worktree_session.is_none());
     assert!(matches!(
         active.projection_metadata.as_ref(),
-        Some(WorkspaceProjectionMetadata::ExistingGitWorktree { .. })
+        Some(WorkspaceProjectionMetadata::ExistingGitWorktree(_))
     ));
     Ok(())
 }
@@ -275,7 +280,10 @@ pub async fn enter_workspace_conflict_preserves_existing_occupancy() -> Result<(
         )
         .await?;
 
-    let error = default_runtime
+    // #5844 cutover: write exclusivity is removed; a second authorized writer
+    // entering the same root succeeds concurrently without writing legacy
+    // workspace_occupancies rows.
+    default_runtime
         .enter_workspace(
             &workspace_entry,
             WorkspaceProjectionKind::CanonicalRoot,
@@ -283,23 +291,21 @@ pub async fn enter_workspace_conflict_preserves_existing_occupancy() -> Result<(
             Some(workspace.clone()),
             None,
         )
-        .await
-        .expect_err("exclusive_write conflict should fail");
-    assert!(error
-        .to_string()
-        .contains("already has an exclusive_write holder"));
+        .await?;
 
     let state = default_runtime.agent_state().await?;
     let active_entry = state
         .active_workspace_entry
-        .expect("shared_read entry should still be active");
-    assert_eq!(active_entry.access_mode, WorkspaceAccessMode::SharedRead);
+        .expect("second writer entry should be active");
+    assert_eq!(
+        active_entry.usage_intent(),
+        holon::types::WorkspaceUsageIntent::Write
+    );
+    assert!(active_entry.occupancy_id.is_none());
+    assert!(host.workspace_occupancies()?.is_empty());
 
-    let summary = default_runtime.agent_summary().await?;
-    let occupancy = summary
-        .active_workspace_occupancy
-        .expect("shared_read occupancy should still be held");
-    assert_eq!(occupancy.access_mode, WorkspaceAccessMode::SharedRead);
+    let summary = ready_agent_summary(&default_runtime).await?;
+    assert!(summary.active_workspace_occupancy.is_none());
     Ok(())
 }
 
@@ -749,50 +755,36 @@ pub async fn worktree_subagent_task_creates_dedicated_per_task_worktree() -> Res
     Ok(())
 }
 
-pub async fn subagent_task_returns_result_to_parent_session() -> Result<()> {
-    let host = RuntimeHost::new_with_provider(
-        test_config(),
-        Arc::new(StubProvider::new("subagent result payload")),
-    )?;
-    let runtime = host.default_runtime().await?;
-
-    let task = runtime
-        .schedule_child_agent_task(
-            "delegate work".into(),
-            "return a concise subagent result".into(),
-            AuthorityClass::OperatorInstruction,
-            holon::types::ChildAgentWorkspaceMode::Inherit,
-        )
-        .await?;
-    wait_until(|| {
-        let briefs = runtime.storage().read_recent_briefs(20)?;
-        Ok(briefs
-            .iter()
-            .any(|brief| brief.text.contains("subagent result payload")))
-    })
-    .await?;
-
-    let tasks = runtime.recent_tasks(10).await?;
-    assert!(tasks
-        .iter()
-        .any(|record| record.id == task.id && record.kind.as_str() == "child_agent_task"));
-    let briefs = runtime.recent_briefs(10).await?;
-    assert!(briefs
-        .iter()
-        .any(|brief| brief.text.contains("subagent result payload")));
-    Ok(())
-}
-
 pub async fn worktree_child_agent_task_records_workspace_mode() -> Result<()> {
+    struct GatedWorktreeProvider {
+        started: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl AgentProvider for GatedWorktreeProvider {
+        async fn complete_turn(
+            &self,
+            request: ProviderTurnRequest,
+        ) -> Result<ProviderTurnResponse> {
+            self.started.notify_one();
+            self.release.notified().await;
+            StubProvider::new("worktree subagent result")
+                .complete_turn(request)
+                .await
+        }
+    }
+
     let config = test_config();
     let workspace = config.workspace_dir.clone();
     std::fs::create_dir_all(&workspace)?;
     init_git_repo(&workspace)?;
 
-    let host = RuntimeHost::new_with_provider(
-        config,
-        Arc::new(StubProvider::new("worktree subagent result")),
-    )?;
+    let provider = Arc::new(GatedWorktreeProvider {
+        started: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+    });
+    let host = RuntimeHost::new_with_provider(config, provider.clone())?;
     attach_default_workspace(&host).await?;
     let runtime = host.default_runtime().await?;
 
@@ -804,19 +796,14 @@ pub async fn worktree_child_agent_task_records_workspace_mode() -> Result<()> {
             holon::types::ChildAgentWorkspaceMode::Worktree,
         )
         .await?;
-    wait_until_async_for(Duration::from_secs(10), || async {
-        let briefs = runtime.storage().read_recent_briefs(20)?;
-        Ok(briefs
-            .iter()
-            .any(|brief| brief.text.contains("worktree subagent result")))
-    })
-    .await?;
+    tokio::time::timeout(Duration::from_secs(10), provider.started.notified()).await?;
 
     let tasks = runtime.recent_tasks(10).await?;
     let record = tasks
         .iter()
         .find(|record| record.id == task.id)
         .expect("worktree child task record");
+    assert_eq!(record.status, TaskStatus::Running);
     assert_eq!(record.kind.as_str(), "child_agent_task");
     assert_eq!(
         record
@@ -826,24 +813,10 @@ pub async fn worktree_child_agent_task_records_workspace_mode() -> Result<()> {
             .and_then(|value| value.as_str()),
         Some("worktree")
     );
-    let messages = runtime.storage().read_recent_messages(20)?;
-    let running_status = messages
-        .iter()
-        .find(|message| {
-            matches!(message.kind, MessageKind::TaskStatus)
-                && message
-                    .metadata
-                    .as_ref()
-                    .and_then(|metadata| metadata.get("task_id"))
-                    .and_then(|value| value.as_str())
-                    == Some(task.id.as_str())
-        })
-        .expect("worktree child task should emit a running task status message");
-    let running_detail = running_status
-        .metadata
+    let running_detail = record
+        .detail
         .as_ref()
-        .and_then(|metadata| metadata.get("task_detail"))
-        .expect("running task status should carry task detail");
+        .expect("running task record should carry task detail");
     assert_eq!(
         running_detail
             .get("workspace_mode")
@@ -854,6 +827,14 @@ pub async fn worktree_child_agent_task_records_workspace_mode() -> Result<()> {
         running_detail.get("worktree").is_some(),
         "running task status should preserve task-owned worktree metadata"
     );
+    provider.release.notify_one();
+    wait_until_async_for(Duration::from_secs(10), || async {
+        let briefs = runtime.storage().read_recent_briefs(20)?;
+        Ok(briefs
+            .iter()
+            .any(|brief| brief.text.contains("worktree subagent result")))
+    })
+    .await?;
     let briefs = runtime.recent_briefs(10).await?;
     assert!(briefs
         .iter()
@@ -931,15 +912,59 @@ pub async fn worktree_subagent_task_returns_metadata_to_parent_session() -> Resu
 
     Ok(())
 }
-pub fn policy_blocks_mismatched_origin() {
-    let mismatch = validate_message_kind_for_origin(
-        &MessageKind::WebhookEvent,
-        &MessageOrigin::Operator {
-            actor_id: None,
-            actor_display_name: None,
-        },
-    );
-    assert!(!mismatch.allowed);
+pub async fn worktree_subagent_task_persists_cleanup_before_publishing_completed() -> Result<()> {
+    let config = test_config();
+    let workspace = config.workspace_dir.clone();
+    let db_path = config.runtime_db_path();
+    std::fs::create_dir_all(&workspace)?;
+    init_git_repo(&workspace)?;
+    let host =
+        RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("no changes made")))?;
+    attach_default_workspace(&host).await?;
+    let runtime = host.default_runtime().await?;
+
+    // Sample the outcome at the first terminal write, not after a polling loop
+    // has given a misplaced cleanup step time to catch up.
+    rusqlite::Connection::open(&db_path)?.execute_batch(
+        "CREATE TABLE test_completion_observations (
+            task_id TEXT PRIMARY KEY, cleanup_status TEXT
+         );
+         CREATE TRIGGER test_observe_first_completion AFTER UPDATE OF status ON tasks
+         WHEN OLD.status <> 'completed' AND NEW.status = 'completed'
+         BEGIN
+            INSERT INTO test_completion_observations (task_id, cleanup_status)
+            VALUES (NEW.task_id, (
+                SELECT json_extract(outcome_json, '$.metadata.cleanup_status')
+                FROM task_worktree_settlements
+                WHERE task_id = NEW.task_id AND parent_id = NEW.owner_agent_id
+            ));
+         END;",
+    )?;
+
+    let task = runtime
+        .schedule_child_agent_task(
+            "do nothing in worktree".into(),
+            "return a result without making changes".into(),
+            AuthorityClass::OperatorInstruction,
+            holon::types::ChildAgentWorkspaceMode::Worktree,
+        )
+        .await?;
+    wait_until_async_for(Duration::from_secs(10), || async {
+        Ok(runtime
+            .storage()
+            .latest_task_records()?
+            .iter()
+            .any(|record| record.id == task.id && record.status == TaskStatus::Completed))
+    })
+    .await?;
+
+    let observed: Option<String> = rusqlite::Connection::open(&db_path)?.query_row(
+        "SELECT cleanup_status FROM test_completion_observations WHERE task_id = ?1",
+        [&task.id],
+        |row| row.get(0),
+    )?;
+    assert_eq!(observed.as_deref(), Some("cleaned"));
+    Ok(())
 }
 
 pub async fn worktree_subagent_task_auto_removes_worktree_when_no_changes_wt104() -> Result<()> {
@@ -1202,6 +1227,420 @@ pub async fn worktree_subagent_task_retains_worktree_when_changes_detected_wt105
     assert!(
         content.contains("This file was changed in the worktree"),
         "changed file should have the expected content"
+    );
+
+    Ok(())
+}
+
+struct MidTurnCliWorkspaceProvider {
+    switch_cmd: Mutex<Option<String>>,
+    patch_text: String,
+    probe_cmd: String,
+    observed_tool_names: Mutex<Vec<String>>,
+    observed_results: Mutex<Vec<String>>,
+}
+
+impl MidTurnCliWorkspaceProvider {
+    fn new(patch_text: String, probe_cmd: String) -> Self {
+        Self {
+            switch_cmd: Mutex::new(None),
+            patch_text,
+            probe_cmd,
+            observed_tool_names: Mutex::new(Vec::new()),
+            observed_results: Mutex::new(Vec::new()),
+        }
+    }
+
+    async fn set_switch_cmd(&self, cmd: String) {
+        *self.switch_cmd.lock().await = Some(cmd);
+    }
+
+    async fn observed_results(&self) -> Vec<String> {
+        self.observed_results.lock().await.clone()
+    }
+
+    async fn observed_tool_names(&self) -> Vec<String> {
+        self.observed_tool_names.lock().await.clone()
+    }
+}
+
+struct AbortServerOnDrop(tokio::task::JoinHandle<Result<()>>);
+
+impl Drop for AbortServerOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+#[async_trait]
+impl AgentProvider for MidTurnCliWorkspaceProvider {
+    async fn complete_turn(&self, request: ProviderTurnRequest) -> Result<ProviderTurnResponse> {
+        let tool_results = request
+            .conversation
+            .iter()
+            .filter_map(|message| match message {
+                ConversationMessage::UserToolResults(blocks) => Some(blocks),
+                _ => None,
+            })
+            .flatten()
+            .collect::<Vec<_>>();
+
+        let (blocks, stop_reason) = match tool_results.len() {
+            0 => {
+                *self.observed_tool_names.lock().await =
+                    request.tools.iter().map(|tool| tool.name.clone()).collect();
+                let cmd = self
+                    .switch_cmd
+                    .lock()
+                    .await
+                    .clone()
+                    .expect("switch_cmd must be configured before enqueuing turn");
+                (
+                    vec![ModelBlock::ToolUse {
+                        id: "cli-switch-1".into(),
+                        name: "ExecCommand".into(),
+                        input: json!({
+                            "cmd": cmd,
+                            "yield_time_ms": 15_000,
+                        }),
+                        kind: holon::provider::ModelToolCallKind::Function,
+                        provider_data: None,
+                    }],
+                    Some("tool_use".into()),
+                )
+            }
+            1 => {
+                self.observed_results
+                    .lock()
+                    .await
+                    .push(tool_results[0].content.clone());
+                (
+                    vec![ModelBlock::ToolUse {
+                        id: "relative-patch-2".into(),
+                        name: "ApplyPatch".into(),
+                        input: json!({
+                            "patch": self.patch_text,
+                        }),
+                        kind: holon::provider::ModelToolCallKind::Function,
+                        provider_data: None,
+                    }],
+                    Some("tool_use".into()),
+                )
+            }
+            2 => {
+                self.observed_results
+                    .lock()
+                    .await
+                    .push(tool_results[1].content.clone());
+                (
+                    vec![ModelBlock::ToolUse {
+                        id: "default-cwd-probe-3".into(),
+                        name: "ExecCommand".into(),
+                        input: json!({
+                            "cmd": self.probe_cmd,
+                            "yield_time_ms": 10_000,
+                        }),
+                        kind: holon::provider::ModelToolCallKind::Function,
+                        provider_data: None,
+                    }],
+                    Some("tool_use".into()),
+                )
+            }
+            _ => {
+                if let Some(last) = tool_results.last() {
+                    self.observed_results
+                        .lock()
+                        .await
+                        .push(last.content.clone());
+                }
+                (
+                    vec![ModelBlock::Text {
+                        text: "mid-turn workspace switch verified".into(),
+                    }],
+                    Some("end_turn".into()),
+                )
+            }
+        };
+
+        Ok(ProviderTurnResponse {
+            normalized_token_usage: None,
+            blocks,
+            stop_reason,
+            input_tokens: 100,
+            output_tokens: 50,
+            cache_usage: None,
+            provider_message_id: None,
+            provider_request_id: None,
+            request_diagnostics: None,
+        })
+    }
+}
+
+async fn spawn_unix_host_with_provider(
+    provider: Arc<dyn AgentProvider>,
+) -> Result<(RuntimeHost, AbortServerOnDrop, PathBuf, PathBuf)> {
+    let config = test_config();
+    let workspace_a = config.workspace_dir.clone();
+    std::fs::create_dir_all(&workspace_a)?;
+    std::fs::write(workspace_a.join("target.txt"), "alpha-initial\n")?;
+    init_git_repo(&workspace_a)?;
+    git(&workspace_a, &["add", "target.txt"])?;
+    git(
+        &workspace_a,
+        &[
+            "-c",
+            "user.name=Holon Test",
+            "-c",
+            "user.email=holon@example.com",
+            "commit",
+            "-m",
+            "add target.txt",
+        ],
+    )?;
+    if let Some(parent) = config.socket_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let socket_path = config.socket_path.clone();
+    let host = RuntimeHost::new_with_provider(config, provider)?;
+    attach_default_workspace(&host).await?;
+    let router = holon::http::router(holon::http::AppState::for_unix(host.clone()));
+    let listener = tokio::net::UnixListener::bind(&socket_path)?;
+    let server = tokio::spawn(async move {
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        holon::http::serve_unix(listener, router, rx).await?;
+        Ok(())
+    });
+    Ok((host, AbortServerOnDrop(server), workspace_a, socket_path))
+}
+
+pub async fn mid_turn_cli_workspace_switch_updates_apply_patch_and_exec_command_root() -> Result<()>
+{
+    let patch = "\
+--- a/target.txt
++++ b/target.txt
+@@ -1,1 +1,1 @@
+-beta-initial
++beta-patched-mid-turn
+";
+    let provider = Arc::new(MidTurnCliWorkspaceProvider::new(
+        patch.into(),
+        "pwd && cat target.txt".into(),
+    ));
+    let (host, _server, workspace_a, socket_path) =
+        spawn_unix_host_with_provider(provider.clone()).await?;
+    let runtime = host.default_runtime().await?;
+
+    let workspace_b_dir = tempfile::tempdir()?;
+    let workspace_b = std::fs::canonicalize(workspace_b_dir.path())?;
+    std::fs::write(workspace_b.join("target.txt"), "beta-initial\n")?;
+    init_git_repo(&workspace_b)?;
+    let workspace_b_entry = host.ensure_workspace_entry(workspace_b.clone())?;
+    runtime.attach_workspace(&workspace_b_entry).await?;
+    let ws_b_id = workspace_b_entry.workspace_id.clone();
+
+    let holon_bin = env!("CARGO_BIN_EXE_holon");
+    provider
+        .set_switch_cmd(format!(
+            "HOLON_SOCKET_PATH='{}' HOLON_MODEL='openai/gpt-5.4' '{holon_bin}' workspace switch --workspace-id '{ws_b_id}'",
+            socket_path.display()
+        ))
+        .await;
+
+    let initial_turn_index = runtime.agent_state().await?.turn_index;
+    runtime
+        .enqueue(MessageEnvelope::new(
+            "default",
+            MessageKind::OperatorPrompt,
+            MessageOrigin::Operator {
+                actor_id: None,
+                actor_display_name: None,
+            },
+            AuthorityClass::OperatorInstruction,
+            Priority::Normal,
+            MessageBody::Text {
+                text: "switch workspace via holon cli then patch and probe in same turn".into(),
+            },
+        ))
+        .await?;
+
+    wait_until_async_for(Duration::from_secs(20), || {
+        let runtime = runtime.clone();
+        async move {
+            let state = runtime.agent_state().await?;
+            Ok(state.turn_index > initial_turn_index && state.status == AgentStatus::Asleep)
+        }
+    })
+    .await?;
+
+    let observed_tools = provider.observed_tool_names().await;
+    assert!(observed_tools.iter().any(|name| name == "ExecCommand"));
+    assert!(observed_tools.iter().any(|name| name == "ApplyPatch"));
+    for &hidden in holon::tool::names::SHELL_HIDDEN_MODEL_TOOLS {
+        assert!(
+            !observed_tools.iter().any(|name| name == hidden),
+            "active shell turn must not expose {hidden}"
+        );
+    }
+
+    let results = provider.observed_results().await;
+    assert_eq!(
+        results.len(),
+        3,
+        "expected 3 tool rounds in the same turn: {results:?}"
+    );
+    assert!(
+        results[0].contains("Process exited with code 0")
+            && results[0].contains("\"disposition\": \"switched\""),
+        "CLI workspace switch must succeed: {}",
+        results[0]
+    );
+    assert!(
+        results[1].contains("target.txt"),
+        "relative ApplyPatch must succeed: {}",
+        results[1]
+    );
+    assert!(
+        results[2].contains("Process exited with code 0")
+            && results[2].contains(&workspace_b.display().to_string())
+            && results[2].contains("beta-patched-mid-turn"),
+        "subsequent ExecCommand without workdir must run in workspace_b: {}",
+        results[2]
+    );
+
+    assert_eq!(
+        std::fs::read_to_string(workspace_a.join("target.txt"))?,
+        "alpha-initial\n",
+        "original workspace_a must remain untouched"
+    );
+    assert_eq!(
+        std::fs::read_to_string(workspace_b.join("target.txt"))?,
+        "beta-patched-mid-turn\n",
+        "relative ApplyPatch must modify the newly switched workspace_b"
+    );
+    assert_eq!(
+        runtime.agent_state().await?.turn_index,
+        initial_turn_index + 1,
+        "all three rounds must complete within a single turn"
+    );
+
+    Ok(())
+}
+
+pub async fn mid_turn_cli_worktree_create_updates_apply_patch_and_exec_command_root() -> Result<()>
+{
+    let patch = "\
+--- a/target.txt
++++ b/target.txt
+@@ -1,1 +1,1 @@
+-alpha-initial
++worktree-patched-mid-turn
+";
+    let provider = Arc::new(MidTurnCliWorkspaceProvider::new(
+        patch.into(),
+        "pwd && git rev-parse --abbrev-ref HEAD && cat target.txt".into(),
+    ));
+    let (host, _server, workspace_a, socket_path) =
+        spawn_unix_host_with_provider(provider.clone()).await?;
+    let runtime = host.default_runtime().await?;
+    let active_ws_id = runtime
+        .agent_state()
+        .await?
+        .active_workspace_entry
+        .expect("default workspace must be active")
+        .workspace_id;
+
+    let holon_bin = env!("CARGO_BIN_EXE_holon");
+    let branch = "feat/mid-turn-cli-worktree";
+    provider
+        .set_switch_cmd(format!(
+            "HOLON_SOCKET_PATH='{}' HOLON_MODEL='openai/gpt-5.4' '{holon_bin}' workspace worktree create --workspace-id '{active_ws_id}' --branch '{branch}' --base-ref HEAD",
+            socket_path.display()
+        ))
+        .await;
+
+    let initial_turn_index = runtime.agent_state().await?.turn_index;
+    runtime
+        .enqueue(MessageEnvelope::new(
+            "default",
+            MessageKind::OperatorPrompt,
+            MessageOrigin::Operator {
+                actor_id: None,
+                actor_display_name: None,
+            },
+            AuthorityClass::OperatorInstruction,
+            Priority::Normal,
+            MessageBody::Text {
+                text: "create worktree via holon cli then patch and probe in same turn".into(),
+            },
+        ))
+        .await?;
+
+    wait_until_async_for(Duration::from_secs(20), || {
+        let runtime = runtime.clone();
+        async move {
+            let state = runtime.agent_state().await?;
+            Ok(state.turn_index > initial_turn_index && state.status == AgentStatus::Asleep)
+        }
+    })
+    .await?;
+
+    let active = runtime
+        .agent_state()
+        .await?
+        .active_workspace_entry
+        .expect("active workspace entry after worktree create");
+    assert_eq!(
+        active.projection_kind,
+        WorkspaceProjectionKind::GitWorktreeRoot
+    );
+    let worktree_root = std::fs::canonicalize(&active.execution_root)?;
+    let canonical_a = std::fs::canonicalize(&workspace_a)?;
+    assert_ne!(
+        worktree_root, canonical_a,
+        "worktree root must differ from canonical workspace_a"
+    );
+
+    let results = provider.observed_results().await;
+    assert_eq!(
+        results.len(),
+        3,
+        "expected 3 tool rounds in the same turn: {results:?}"
+    );
+    assert!(
+        results[0].contains("Process exited with code 0")
+            && results[0].contains("\"disposition\": \"created\""),
+        "CLI worktree create must succeed: {}",
+        results[0]
+    );
+    assert!(
+        results[1].contains("target.txt"),
+        "relative ApplyPatch must succeed: {}",
+        results[1]
+    );
+    assert!(
+        results[2].contains("Process exited with code 0")
+            && results[2].contains(&worktree_root.display().to_string())
+            && results[2].contains(branch)
+            && results[2].contains("worktree-patched-mid-turn"),
+        "subsequent ExecCommand without workdir must run in newly created worktree: {}",
+        results[2]
+    );
+
+    assert_eq!(
+        std::fs::read_to_string(workspace_a.join("target.txt"))?,
+        "alpha-initial\n",
+        "canonical workspace_a must remain untouched"
+    );
+    assert_eq!(
+        std::fs::read_to_string(worktree_root.join("target.txt"))?,
+        "worktree-patched-mid-turn\n",
+        "relative ApplyPatch must modify the newly created worktree"
+    );
+    assert_eq!(
+        runtime.agent_state().await?.turn_index,
+        initial_turn_index + 1,
+        "all three rounds must complete within a single turn"
     );
 
     Ok(())

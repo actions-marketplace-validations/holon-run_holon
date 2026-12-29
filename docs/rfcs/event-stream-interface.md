@@ -1,5 +1,9 @@
 # Event Stream Interface Design
 
+Related draft: [Conversation Read Model](./conversation-read-model.md) proposes
+an additional lightweight Web GUI projection. It does not change this raw stream
+contract and is not yet implemented.
+
 ## Summary
 
 This document proposes a native Holon event stream for first-party clients such
@@ -215,9 +219,68 @@ transport-local response sequence numbers.
 
 Runtime events should have clear, standard payload schemas that first-party
 clients and integrations can consume directly. Event payloads are the protocol
-standard and are included in full. Event pages may use `max_level` to filter
-which events are returned; live streams remain the raw event feed so clients can
-reconnect and maintain local state without losing lower-visibility events.
+standard and are included in full. Event pages may select an `event_kind`;
+display-level filtering belongs in clients. Unfiltered pages and live streams
+remain the raw event feed so clients can reconnect and maintain local state
+without losing lower-visibility events.
+
+### Bounded Event Pages
+
+`GET /agents/:id/events` scans a bounded number of durable candidates within the
+exclusive `before_seq` / `after_seq` bounds, in the requested `order`, optionally
+filtered by `event_kind`. A scan or payload budget may end a page before `limit`
+matching events are returned. A short or empty page is not proof of exhaustion.
+
+- `oldest_seq` / `newest_seq` are the minimum/maximum `event_seq` of returned
+  events, or `null` when `events` is empty.
+- `cursor_seq` remains the raw event-log high-watermark for SSE handoff; it is
+  not a bounded-page continuation.
+- `next_before_seq` is non-null only for `order=desc` when `has_older` is true
+  and the scan advanced. `next_after_seq` is non-null only for `order=asc` when
+  `has_newer` is true and the scan advanced. Each points to the last consumed
+  candidate, which need not be a returned event. Unconsumed lookahead is never
+  included in that cursor.
+- The scan-direction cursor is `null` on exhaustion; the other direction's
+  cursor is always `null`. A null cursor says nothing about the other
+  direction's `has_older` / `has_newer` flag.
+
+Continue descending pages with `before_seq=next_before_seq`, or ascending pages
+with `after_seq=next_after_seq`, preserving `order`, `event_kind`, and the other
+bound. Follow a non-null continuation even on an empty page; never substitute
+`oldest_seq`, `newest_seq`, or `cursor_seq`. Reject non-advancing continuations
+rather than repeating the same request. Older responses may omit the new
+nullable fields; Rust clients deserialize either missing field as `None`.
+
+Each page consumes at most **256 candidates** after safe SQL kind selection and
+at most **8 MiB** (`8 * 1024 * 1024`) of canonical JSON's original UTF-8 bytes.
+Candidates include legacy or normalized/canonical disagreement rows that require
+canonical verification, even when they do not match the requested kind. Raw
+input length is admitted before hash, `json_tree`/node traversal, and typed
+decode; it is not a character count, normalized-column length, reserialized
+size, or response size. Equality with either budget is allowed.
+
+If another candidate cannot fit after the scan has advanced, leave it
+unconsumed and return the last consumed candidate's continuation. At most one
+unconsumed lookahead is used to establish continuation; it is not hashed or
+decoded and never advances the watermark. This also applies to empty pages.
+The fixed input budget is not a total-memory or wall-clock bound; existing
+qualification, material accounting and cancellation remain in force.
+
+Finite pages bind the admitted incarnation before queuing. Each page validates
+that exact active identity, recovery window, bounds and rows in one committed
+SQLite snapshot. A stable, clean owner publication across snapshot acquisition
+allows the page to proceed during input preparation. Otherwise the reader is
+released before reserving and reconciling as usual, before any candidate scan.
+Later commits are visible only to subsequent requests. Stream bootstrap retains
+its owner reservation.
+
+If the first candidate itself exceeds 8 MiB, fail the entire request with the
+existing error envelope: `code=event_page_resource_exhausted`, `domain=runtime`,
+`retryable=false`, HTTP **500**. No successful-page continuation or event body is
+included. Do not skip, truncate, relax the limit, or automatically retry the
+same cursor. A prior page may have succeeded before deferring this candidate;
+that oversized record cannot currently be read through this fixed-budget
+interface. This is a deliberate behavior boundary, not only an optimization.
 
 ## Event Envelope
 
@@ -417,6 +480,14 @@ operator-delivery router share a classifier while still preserving the original
 audit events.
 
 ## Event Payload Strategy
+
+Canonical HTTP operator prompt messages may include
+`metadata.control_prompt_caption_utf8_bytes`, the length of the original
+operator text in UTF-8 bytes. Any text after this boundary consists of
+server-appended attachment markup and its separating newlines. The message body
+remains plain text for existing clients. Absence means provenance is unknown
+(including historical records); zero is valid for attachment-only prompts.
+This metadata does not grant access to the referenced files.
 
 The stream envelope should remain raw and explicit about provenance and cursor.
 Event payloads are the documented standard payloads and are delivered in full.

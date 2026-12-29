@@ -1,0 +1,3 @@
+Generate one image under `agent_home/media/generated` from `prompt` (call multiple times when multiple distinct images are needed). Optional `model` (`provider@endpoint/model`) applies to this call only without fallback; omit `size` or `aspect_ratio`/`resolution` (never combine `size` with `aspect_ratio`/`resolution`) to use route defaults unless the selected model's contract is known.
+
+Optional `background` (`auto`|`transparent`|`opaque`), `output_format` (`png` default, `jpeg`, or `webp`; `transparent`+`jpeg` is rejected before generation), and `name` control local delivery. Source bytes are saved before local conversion—if local delivery fails after generation succeeded, recover the saved source file rather than regenerating.

@@ -1,0 +1,861 @@
+//! Durable source resolution shared by recovery admission and context assembly.
+use std::collections::BTreeSet;
+
+use anyhow::{anyhow, bail, Result};
+
+use crate::{
+    domain::execution_protocol::{
+        ExecutionAttempt, ExecutionAttemptState, ExecutionBinding, ExecutionOutcomeRecord,
+        ExecutionProtocolState, ExecutionSourceIdentity,
+    },
+    storage::AppStorage,
+    types::{
+        MessageEnvelope, TurnRecord, TurnTerminalKind, WaitConditionRecord, WaitConditionStatus,
+    },
+};
+
+pub(crate) fn is_recoverable_terminal(kind: TurnTerminalKind) -> bool {
+    matches!(
+        kind,
+        TurnTerminalKind::DeferredToFallback | TurnTerminalKind::ProviderFailedNeedsRecovery
+    )
+}
+
+/// Typed, provenance-checked raw source IDs; callers resolve records coherently.
+pub(crate) fn continuity_sources(
+    message: &MessageEnvelope,
+) -> Result<Option<(String, String, TurnTerminalKind)>> {
+    if !super::turn::TurnModelSelection::message_has_provider_recovery_provenance(message) {
+        return Ok(None);
+    }
+    let selection = super::turn::TurnModelSelection::from_message(message)?;
+    let directive = selection
+        .recovery
+        .ok_or_else(|| anyhow!("provider recovery directive missing"))?;
+    if directive.source_turn_id.is_empty()
+        || directive.source_message_id.is_empty()
+        || !is_recoverable_terminal(directive.source_terminal_kind)
+        || message.source_refs.get("source_turn_id") != Some(&directive.source_turn_id)
+        || message.source_refs.get("source_message_id") != Some(&directive.source_message_id)
+        || message.causation_id.as_deref() != Some(directive.source_message_id.as_str())
+    {
+        bail!("provider recovery continuity source references mismatch");
+    }
+    Ok(Some((
+        directive.source_turn_id,
+        directive.source_message_id,
+        directive.source_terminal_kind,
+    )))
+}
+
+pub(crate) fn successor_budget_root(message: &MessageEnvelope) -> Result<String> {
+    let selection = super::turn::TurnModelSelection::from_message(message)?;
+    selection
+        .recovery
+        .as_ref()
+        .and_then(super::turn::ProviderRecoveryDirective::budget_root)
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow!("provider recovery successor missing budget root"))
+}
+
+pub(crate) fn explicit_successor_budget_root(message: &MessageEnvelope) -> Result<Option<String>> {
+    let selection = super::turn::TurnModelSelection::from_message(message)?;
+    Ok(selection
+        .recovery
+        .map(|directive| directive.root_message_id)
+        .filter(|root| !root.is_empty()))
+}
+
+/// Recheck an earlier authority rejection against the newly captured owner
+/// view. None means the source is now valid and the scheduler must replan.
+pub(crate) fn invalid_source_reason_from_captured(
+    inputs: &super::resident_input_evidence::CapturedInputEvidence,
+    message: &MessageEnvelope,
+) -> Result<Option<String>> {
+    let state = inputs
+        .execution_state_if_initialized()?
+        .unwrap_or_else(|| ExecutionProtocolState::empty(message.agent_id.clone()));
+    match resolve_from_captured(inputs, message, &state) {
+        Ok(_) => Ok(None),
+        Err(error) if is_preparation_error(&error) => Err(error),
+        Err(error) => Ok(Some(error.to_string())),
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ProviderRecoverySource {
+    pub predecessor: ExecutionAttempt,
+    pub predecessors: Vec<ExecutionAttempt>,
+    pub source_turns: Vec<TurnRecord>,
+    pub root_message: MessageEnvelope,
+}
+
+impl ProviderRecoverySource {
+    pub fn exact_wait_id(&self) -> Option<&str> {
+        self.predecessors
+            .iter()
+            .find_map(|attempt| match &attempt.source.identity {
+                ExecutionSourceIdentity::TriggeredWait {
+                    wait_id,
+                    trigger_message_id,
+                    ..
+                } if trigger_message_id == &self.root_message.id => Some(wait_id.as_str()),
+                _ => None,
+            })
+    }
+
+    pub fn source_turn(&self) -> &TurnRecord {
+        self.source_turns
+            .last()
+            .expect("validated provider recovery lineage is nonempty")
+    }
+
+    pub fn is_initial_attempt(
+        &self,
+        message: &MessageEnvelope,
+        attempt: &ExecutionAttempt,
+    ) -> bool {
+        attempt.agent_id == message.agent_id
+            && attempt.source_message_id.as_deref() == Some(message.id.as_str())
+            && attempt
+                .binding
+                .matches_in_agent(&self.predecessor.binding, &message.agent_id)
+            && attempt.recovery_of_attempt_id.as_deref()
+                == Some(self.predecessor.attempt_id.as_str())
+    }
+
+    pub fn matches_attempt(
+        &self,
+        message: &MessageEnvelope,
+        turn: &TurnRecord,
+        attempt: &ExecutionAttempt,
+        state: &ExecutionProtocolState,
+        mut read_turn: impl FnMut(&str) -> Result<Option<TurnRecord>>,
+    ) -> Result<bool> {
+        if state.agent_id != message.agent_id
+            || turn.agent_id != message.agent_id
+            || turn.effective_owner() != self.source_turn().effective_owner()
+            || turn
+                .trigger
+                .as_ref()
+                .and_then(|trigger| trigger.message_id.as_deref())
+                != Some(message.id.as_str())
+        {
+            return Ok(false);
+        }
+        if self.is_initial_attempt(message, attempt) {
+            return Ok(true);
+        }
+        // Only the bounded, same-message interrupted replay may bridge the
+        // current attempt to this recovery directive's exact predecessor.
+        Ok(initial_source_attempt(
+            message,
+            message.turn_id.as_deref(),
+            turn,
+            attempt,
+            RecoveryExecutionLookup::Protocol(state),
+            &mut read_turn,
+        )?
+        .is_some_and(|initial| self.is_initial_attempt(message, initial)))
+    }
+
+    pub fn interrupted_initial_attempt<'a>(
+        &self,
+        message: &MessageEnvelope,
+        state: &'a ExecutionProtocolState,
+    ) -> Option<&'a ExecutionAttempt> {
+        let mut candidates = state.attempts.values().filter(|attempt| {
+            attempt.state == ExecutionAttemptState::Interrupted
+                && self.is_initial_attempt(message, attempt)
+                && !state.attempts.values().any(|successor| {
+                    successor.recovery_of_attempt_id.as_deref() == Some(attempt.attempt_id.as_str())
+                })
+        });
+        let attempt = candidates.next()?;
+        candidates.next().is_none().then_some(attempt)
+    }
+}
+
+pub(crate) fn resolve(
+    storage: &AppStorage,
+    message: &MessageEnvelope,
+    state: &ExecutionProtocolState,
+) -> Result<ProviderRecoverySource> {
+    resolve_with(
+        message,
+        state,
+        |id| storage.read_message_by_id(id),
+        |id| storage.read_turn_by_id(id),
+    )
+}
+
+pub(crate) fn resolved_exact_wait(
+    storage: &AppStorage,
+    root_message: &MessageEnvelope,
+    work_item_id: &str,
+    wait_id: &str,
+) -> Result<Option<WaitConditionRecord>> {
+    Ok(storage
+        .latest_wait_conditions_for_agent(&root_message.agent_id)?
+        .into_iter()
+        .find(|wait| {
+            wait.id == wait_id
+                && wait.work_item_id.as_deref() == Some(work_item_id)
+                && wait.status == WaitConditionStatus::Resolved
+                && wait.trigger_message_id() == Some(root_message.id.as_str())
+                && super::scheduler::message_matches_wait_condition(root_message, wait)
+        }))
+}
+
+fn source_terminal_candidates<'a>(
+    state: &'a ExecutionProtocolState,
+    source: &MessageEnvelope,
+) -> Vec<&'a ExecutionAttempt> {
+    state
+        .attempts
+        .values()
+        .filter(|attempt| {
+            attempt.agent_id == source.agent_id
+                && attempt.source_message_id.as_deref() == Some(source.id.as_str())
+                && matches!(
+                    attempt.state,
+                    ExecutionAttemptState::Settled | ExecutionAttemptState::Interrupted
+                )
+                && attempt.terminal_outcome_id.is_some()
+        })
+        .collect()
+}
+
+/// Transactional callers validate their own canonical message/turn relation.
+pub(crate) fn resolve_with<'a>(
+    message: &MessageEnvelope,
+    state: &'a ExecutionProtocolState,
+    read_message: impl FnMut(&str) -> Result<Option<MessageEnvelope>>,
+    read_turn: impl FnMut(&str) -> Result<Option<TurnRecord>>,
+) -> Result<ProviderRecoverySource> {
+    resolve_with_source_relation(
+        message,
+        RecoveryExecutionLookup::Protocol(state),
+        read_message,
+        read_turn,
+        |_, _| Ok(SourceIngressTurn::LegacyHint),
+        |source, _| {
+            Ok(source_terminal_candidates(state, source)
+                .into_iter()
+                .filter(|attempt| attempt.turn_id == source.turn_id)
+                .collect())
+        },
+        |_| Ok(()),
+    )
+}
+
+enum SourceIngressTurn {
+    LegacyHint,
+    AssignedTurn,
+    AssignedReplaySource,
+}
+
+fn canonical_source_ingress(
+    source: &MessageEnvelope,
+    turn: &TurnRecord,
+    assigned: Option<&str>,
+) -> Result<SourceIngressTurn> {
+    if !turn.input_message_ids.iter().any(|id| id == &source.id) {
+        bail!("provider recovery source turn mismatch");
+    }
+    if assigned == Some(turn.turn_id.as_str()) {
+        return Ok(SourceIngressTurn::AssignedTurn);
+    }
+    if turn.replay.as_ref().is_some_and(|replay| {
+        assigned == Some(replay.source_turn_id.as_str())
+            && replay.source_message_id == source.id
+            && replay.reason == "interrupted_queue_claim_reentry"
+    }) {
+        return Ok(SourceIngressTurn::AssignedReplaySource);
+    }
+    bail!("provider recovery source turn mismatch");
+}
+
+/// Context borrows exact captured allocations instead of materializing the
+/// complete execution partition for the shared lineage validator.
+#[derive(Clone, Copy)]
+enum RecoveryExecutionLookup<'a> {
+    Protocol(&'a ExecutionProtocolState),
+    Captured(&'a super::resident_input_evidence::CapturedInputEvidence),
+}
+
+impl<'a> RecoveryExecutionLookup<'a> {
+    fn agent_id(self) -> &'a str {
+        match self {
+            Self::Protocol(state) => &state.agent_id,
+            Self::Captured(inputs) => &inputs.scope.agent_id,
+        }
+    }
+
+    fn attempt(self, id: &str) -> Result<Option<&'a ExecutionAttempt>> {
+        use super::resident_input_evidence::{
+            InputEvidenceFamily as Family, PreparedInputEvidence,
+        };
+        match self {
+            Self::Protocol(state) => Ok(state.attempts.get(id)),
+            Self::Captured(inputs) => match captured_execution_record(inputs, Family::Attempt, id)?
+            {
+                Some(PreparedInputEvidence::Attempt(attempt)) if attempt.attempt_id == id => {
+                    Ok(Some(attempt))
+                }
+                None => Ok(None),
+                _ => bail!("captured Attempt family or ID differs from its key"),
+            },
+        }
+    }
+
+    fn outcome(self, id: &str) -> Result<Option<&'a ExecutionOutcomeRecord>> {
+        use super::resident_input_evidence::{
+            InputEvidenceFamily as Family, PreparedInputEvidence,
+        };
+        match self {
+            Self::Protocol(state) => Ok(state.outcomes.get(id)),
+            Self::Captured(inputs) => match captured_execution_record(inputs, Family::Outcome, id)?
+            {
+                Some(PreparedInputEvidence::Outcome(outcome)) if outcome.outcome_id == id => {
+                    Ok(Some(outcome))
+                }
+                None => Ok(None),
+                _ => bail!("captured Outcome family or ID differs from its key"),
+            },
+        }
+    }
+}
+
+fn captured_execution_record<'a>(
+    inputs: &'a super::resident_input_evidence::CapturedInputEvidence,
+    family: super::resident_input_evidence::InputEvidenceFamily,
+    id: &str,
+) -> Result<Option<&'a super::resident_input_evidence::PreparedInputEvidence>> {
+    inputs
+        .lookup_borrowed(family, id)?
+        .map(|evidence| {
+            if evidence.locator.scope != inputs.scope {
+                bail!("provider recovery captured execution scope mismatch");
+            }
+            Ok(&evidence.record)
+        })
+        .transpose()
+}
+
+fn resolve_with_source_relation<'a>(
+    message: &MessageEnvelope,
+    state: RecoveryExecutionLookup<'a>,
+    mut read_message: impl FnMut(&str) -> Result<Option<MessageEnvelope>>,
+    mut read_turn: impl FnMut(&str) -> Result<Option<TurnRecord>>,
+    mut read_source_ingress: impl FnMut(&MessageEnvelope, &TurnRecord) -> Result<SourceIngressTurn>,
+    mut predecessor_candidates: impl FnMut(
+        &MessageEnvelope,
+        &TurnRecord,
+    ) -> Result<Vec<&'a ExecutionAttempt>>,
+    mut validate_source_presence: impl FnMut(&MessageEnvelope) -> Result<()>,
+) -> Result<ProviderRecoverySource> {
+    let mut cursor = message.clone();
+    let mut seen = BTreeSet::new();
+    let mut first = None;
+    let mut source_turns = Vec::new();
+    let mut predecessors = Vec::new();
+    let mut expected_binding: Option<ExecutionBinding> = None;
+    let mut expected_predecessor = None;
+    loop {
+        if seen.len() >= 64 || !seen.insert(cursor.id.clone()) {
+            bail!("provider recovery lineage is cyclic or exceeds its bound");
+        }
+        let selection = super::turn::TurnModelSelection::from_message(&cursor)
+            .map_err(|_| anyhow!("provider recovery directive malformed"))?;
+        let directive = selection
+            .recovery
+            .as_ref()
+            .ok_or_else(|| anyhow!("provider recovery directive missing"))?;
+        if state.agent_id() != message.agent_id
+            || cursor.agent_id != message.agent_id
+            || !is_recoverable_terminal(directive.source_terminal_kind)
+            || cursor.source_refs.get("source_turn_id") != Some(&directive.source_turn_id)
+            || cursor.source_refs.get("source_message_id") != Some(&directive.source_message_id)
+            || cursor.causation_id.as_deref() != Some(directive.source_message_id.as_str())
+        {
+            bail!("provider recovery source references mismatch");
+        }
+        validate_source_presence(&cursor)?;
+        let source_message = read_message(&directive.source_message_id)?
+            .ok_or_else(|| anyhow!("provider recovery source message missing"))?;
+        let source_turn = read_turn(&directive.source_turn_id)?
+            .ok_or_else(|| anyhow!("provider recovery source turn missing"))?;
+        if source_message.agent_id != message.agent_id
+            || source_turn.agent_id != message.agent_id
+            || source_turn
+                .trigger
+                .as_ref()
+                .and_then(|trigger| trigger.message_id.as_deref())
+                != Some(source_message.id.as_str())
+        {
+            bail!("provider recovery source turn mismatch");
+        }
+        let ingress = read_source_ingress(&source_message, &source_turn)?;
+        let expected = directive.source_terminal_kind;
+        let actual = source_turn.terminal.as_ref().map(|terminal| terminal.kind);
+        if actual != Some(expected) && matches!(ingress, SourceIngressTurn::LegacyHint) {
+            bail!("provider recovery source turn mismatch");
+        }
+        if !actual.is_some_and(is_recoverable_terminal) {
+            bail!(
+                "provider recovery source terminal does not permit recovery: expected={expected:?}, actual={actual:?}"
+            );
+        }
+        let ingress_turn = match ingress {
+            SourceIngressTurn::LegacyHint => source_message.turn_id.as_deref(),
+            SourceIngressTurn::AssignedTurn => Some(source_turn.turn_id.as_str()),
+            SourceIngressTurn::AssignedReplaySource => source_turn
+                .replay
+                .as_ref()
+                .map(|replay| replay.source_turn_id.as_str()),
+        };
+        let candidates = predecessor_candidates(&source_message, &source_turn)?;
+        let mut resolved = Vec::new();
+        for attempt in candidates {
+            let Some(outcome_id) = attempt.terminal_outcome_id.as_deref() else {
+                continue;
+            };
+            if !state
+                .outcome(outcome_id)?
+                .is_some_and(|outcome| outcome.attempt_id == attempt.attempt_id)
+            {
+                continue;
+            }
+            if let Some(initial) = initial_source_attempt(
+                &source_message,
+                ingress_turn,
+                &source_turn,
+                attempt,
+                state,
+                &mut read_turn,
+            )? {
+                resolved.push((attempt, initial));
+            }
+        }
+        let (predecessor, initial) = source_turn_predecessor(&source_turn, &resolved)?;
+        if expected_predecessor
+            .as_ref()
+            .is_some_and(|id| id != &predecessor.attempt_id)
+        {
+            bail!("provider recovery predecessor lineage mismatch");
+        }
+        let owner = predecessor.turn_owner();
+        if source_turn.owner.as_ref() != Some(&owner)
+            || cursor.work_item_id.as_deref() != owner.work_item_id()
+            || expected_binding.as_ref().is_some_and(|binding| {
+                !binding.matches_in_agent(&predecessor.binding, &predecessor.agent_id)
+            })
+        {
+            bail!("provider recovery binding mismatch");
+        }
+        expected_binding = Some(predecessor.binding.clone());
+        if first.is_none() {
+            first = Some(predecessor.clone());
+        }
+        predecessors.push(predecessor.clone());
+        if initial.attempt_id != predecessor.attempt_id {
+            predecessors.push(initial.clone());
+        }
+        source_turns.push(source_turn);
+        if matches!(
+            predecessor.source.identity,
+            ExecutionSourceIdentity::RuntimeRecovery { .. }
+        ) {
+            let prior_id = initial
+                .recovery_of_attempt_id
+                .as_ref()
+                .ok_or_else(|| anyhow!("provider recovery predecessor lineage missing"))?;
+            let prior = state
+                .attempt(prior_id)?
+                .ok_or_else(|| anyhow!("provider recovery prior attempt missing"))?;
+            let prior_selection = super::turn::TurnModelSelection::from_message(&source_message)
+                .map_err(|_| anyhow!("provider recovery prior directive malformed"))?;
+            let prior_directive = prior_selection
+                .recovery
+                .as_ref()
+                .ok_or_else(|| anyhow!("provider recovery prior directive missing"))?;
+            if prior.source_message_id.as_deref()
+                != Some(prior_directive.source_message_id.as_str())
+            {
+                bail!("provider recovery predecessor lineage mismatch");
+            }
+            expected_predecessor = Some(prior.attempt_id.clone());
+            cursor = source_message;
+        } else {
+            if super::turn::TurnModelSelection::message_has_provider_recovery_provenance(
+                &source_message,
+            ) {
+                bail!("provider recovery root has inconsistent execution identity");
+            }
+            let predecessor = first.expect("first source is resolved");
+            source_turns.reverse();
+            predecessors.reverse();
+            return Ok(ProviderRecoverySource {
+                predecessor,
+                predecessors,
+                source_turns,
+                root_message: source_message,
+            });
+        }
+    }
+}
+
+fn source_turn_predecessor<'a>(
+    turn: &TurnRecord,
+    candidates: &[(&'a ExecutionAttempt, &'a ExecutionAttempt)],
+) -> Result<(&'a ExecutionAttempt, &'a ExecutionAttempt)> {
+    let mut actual = candidates.iter().copied().filter(|(attempt, _)| {
+        // A message-wide assignment belongs to the validated resumed claim,
+        // not its exact unstarted predecessor. Both share the original hint.
+        !(turn.replay.is_none()
+            && turn.idle_input_batch.is_none()
+            && attempt.state == ExecutionAttemptState::Interrupted
+            && attempt.run_id.is_none()
+            && attempt.turn_id.is_none()
+            && candidates.iter().any(|(resumed, initial)| {
+                resumed.attempt_id != attempt.attempt_id && initial.attempt_id == attempt.attempt_id
+            }))
+    });
+    let predecessor = actual
+        .next()
+        .ok_or_else(|| anyhow!("provider recovery predecessor missing"))?;
+    if actual.next().is_some() {
+        bail!("provider recovery predecessor ambiguous");
+    }
+    Ok(predecessor)
+}
+
+/// The caller must first resolve the source through its authoritative assignment.
+/// Reuse recovery's bounded same-message replay checks rather than treating hints
+/// or a later Turn as an execution identity.
+pub(crate) fn attempt_turn_relation_matches(
+    message: &MessageEnvelope,
+    turn: &TurnRecord,
+    assigned_turn_id: &str,
+    attempt: &ExecutionAttempt,
+    state: &ExecutionProtocolState,
+    mut read_turn: impl FnMut(&str) -> Result<Option<TurnRecord>>,
+) -> Result<bool> {
+    let owner = attempt.turn_owner();
+    if state.agent_id != attempt.agent_id
+        || message.agent_id != attempt.agent_id
+        || turn.agent_id != attempt.agent_id
+        || attempt.source_message_id.as_deref() != Some(message.id.as_str())
+        || !turn.input_message_ids.contains(&message.id)
+        || turn.trigger.as_ref() != Some(&crate::types::TurnTriggerSummary::from_message(message))
+        || turn.owner.as_ref() != Some(&owner)
+        || attempt
+            .run_id
+            .as_ref()
+            .is_some_and(|id| turn.run_id.as_ref() != Some(id))
+        || turn.idle_input_batch.as_ref().is_some_and(|batch| {
+            batch.activation_id.as_deref() != Some(attempt.attempt_id.as_str())
+        })
+    {
+        return Ok(false);
+    }
+    canonical_source_ingress(message, turn, Some(assigned_turn_id))?;
+    if turn.replay.as_ref().is_some_and(|replay| {
+        replay.source_message_id != message.id
+            || replay.source_turn_id.trim().is_empty()
+            || replay.source_turn_id == turn.turn_id
+            || replay.reason != "interrupted_queue_claim_reentry"
+    }) || attempt.turn_id.as_deref().is_some_and(|hint| {
+        hint != turn.turn_id
+            && turn
+                .replay
+                .as_ref()
+                .map(|replay| replay.source_turn_id.as_str())
+                != Some(hint)
+    }) {
+        return Ok(false);
+    }
+    // Validate replay even when a present hint happens to equal the actual Turn.
+    let ingress_turn = turn
+        .replay
+        .as_ref()
+        .map(|replay| replay.source_turn_id.as_str())
+        .or(attempt.turn_id.as_deref());
+    Ok(initial_source_attempt(
+        message,
+        ingress_turn,
+        turn,
+        attempt,
+        RecoveryExecutionLookup::Protocol(state),
+        &mut read_turn,
+    )?
+    .is_some())
+}
+
+fn initial_source_attempt<'a>(
+    message: &MessageEnvelope,
+    ingress_turn: Option<&str>,
+    turn: &TurnRecord,
+    attempt: &'a ExecutionAttempt,
+    state: RecoveryExecutionLookup<'a>,
+    read_turn: &mut impl FnMut(&str) -> Result<Option<TurnRecord>>,
+) -> Result<Option<&'a ExecutionAttempt>> {
+    let provider_hop = matches!(
+        &attempt.source.identity,
+        ExecutionSourceIdentity::RuntimeRecovery { recovery_id }
+            if recovery_id == &message.id
+    )
+        && super::turn::TurnModelSelection::message_has_provider_recovery_provenance(message);
+    if provider_hop && turn.replay.is_none() {
+        if let Some(prior) = attempt
+            .recovery_of_attempt_id
+            .as_deref()
+            .map(|id| state.attempt(id))
+            .transpose()?
+            .flatten()
+            .filter(|prior| prior.source_message_id == attempt.source_message_id)
+        {
+            // An unstarted claim has no prior Turn to declare as replay. Its
+            // exact same-message edge still precedes this actual provider hop.
+            if prior.state != ExecutionAttemptState::Interrupted
+                || prior.agent_id != attempt.agent_id
+                || prior.run_id.is_some()
+                || prior.turn_id.is_some()
+                || attempt.turn_id.is_some()
+                || prior.source != attempt.source
+                || !prior
+                    .binding
+                    .matches_in_agent(&attempt.binding, &attempt.agent_id)
+                || prior.provenance != attempt.provenance
+            {
+                return Ok(None);
+            }
+            if let Some(id) = prior.recovery_of_attempt_id.as_deref() {
+                if state
+                    .attempt(id)?
+                    .is_some_and(|ancestor| ancestor.source_message_id == prior.source_message_id)
+                {
+                    return Ok(None);
+                }
+            }
+            return Ok(Some(prior));
+        }
+    }
+    // Unstamped recovery hops keep their real predecessor. The caller validates
+    // that whole lineage; an ordinary unstamped root still cannot invent one.
+    if ingress_turn.is_none() && turn.replay.is_none() {
+        return Ok((attempt.recovery_of_attempt_id.is_none() || provider_hop).then_some(attempt));
+    }
+    // A real Message→Turn assignment does not bypass the Turn's replay lineage.
+    let Some(ingress_turn) = turn
+        .replay
+        .as_ref()
+        .map(|replay| replay.source_turn_id.as_str())
+        .or(ingress_turn)
+    else {
+        return Ok(None);
+    };
+    if turn.replay.is_none() && turn.turn_id == ingress_turn {
+        return Ok(Some(attempt));
+    }
+    let Some(replay) = turn.replay.as_ref() else {
+        return Ok(None);
+    };
+    let Some(prior_id) = attempt.recovery_of_attempt_id.as_deref() else {
+        return Ok(None);
+    };
+    let Some(prior) = state.attempt(prior_id)? else {
+        return Ok(None);
+    };
+    if replay.source_message_id != message.id
+        || replay.source_turn_id != ingress_turn
+        || replay.source_turn_id == turn.turn_id
+        || replay.reason != "interrupted_queue_claim_reentry"
+        || prior.state != ExecutionAttemptState::Interrupted
+        || prior.agent_id != attempt.agent_id
+        || prior.source_message_id != attempt.source_message_id
+        || prior.turn_id != attempt.turn_id
+        || prior.source != attempt.source
+        || !prior
+            .binding
+            .matches_in_agent(&attempt.binding, &attempt.agent_id)
+        || prior.provenance != attempt.provenance
+    {
+        return Ok(None);
+    }
+    // Provider hops do not spend the one same-message replay allowance.
+    if let Some(id) = prior.recovery_of_attempt_id.as_deref() {
+        if state
+            .attempt(id)?
+            .is_some_and(|ancestor| ancestor.source_message_id == prior.source_message_id)
+        {
+            return Ok(None);
+        }
+    }
+    if let Some(interrupted) = read_turn(ingress_turn)? {
+        if interrupted.agent_id != turn.agent_id
+            || interrupted.effective_owner() != turn.effective_owner()
+            || interrupted
+                .trigger
+                .as_ref()
+                .and_then(|trigger| trigger.message_id.as_deref())
+                != Some(message.id.as_str())
+            || interrupted.terminal.as_ref().map(|terminal| terminal.kind)
+                != Some(TurnTerminalKind::Interrupted)
+        {
+            return Ok(None);
+        }
+    } else if replay.prior_terminal.is_some() {
+        return Ok(None);
+    }
+    Ok(Some(prior))
+}
+
+/// Ordinary loaded admission uses one owner-captured finite domain. Source
+/// indexes prove the candidate set complete; actual input assignment still
+/// proves the Message→Turn relation, independently of payload replay hints.
+pub(crate) fn resolve_from_captured<'a>(
+    inputs: &'a super::resident_input_evidence::CapturedInputEvidence,
+    message: &MessageEnvelope,
+    state: &'a ExecutionProtocolState,
+) -> Result<ProviderRecoverySource> {
+    resolve_captured_with_lookup(inputs, message, RecoveryExecutionLookup::Protocol(state))
+}
+
+fn resolve_captured_with_lookup<'a>(
+    inputs: &'a super::resident_input_evidence::CapturedInputEvidence,
+    message: &MessageEnvelope,
+    state: RecoveryExecutionLookup<'a>,
+) -> Result<ProviderRecoverySource> {
+    use super::resident_input_evidence::{
+        InputEvidenceFamily as Family, InputEvidenceKey as Key, InputEvidenceReadError,
+    };
+    if inputs.scope.agent_id != message.agent_id || state.agent_id() != message.agent_id {
+        bail!("provider recovery captured scope mismatch");
+    }
+    resolve_with_source_relation(
+        message,
+        state,
+        |id| captured_message(inputs, id),
+        |id| captured_turn(inputs, id),
+        |source, turn| {
+            let assigned = inputs.message_turn_keys.get(&source.id).ok_or_else(|| {
+                InputEvidenceReadError::NeedsPreparation(Key::new(Family::Message, &source.id))
+            })?;
+            canonical_source_ingress(source, turn, assigned.as_deref())
+        },
+        |source, turn| inputs.execution_predecessor_candidates(source, &turn.turn_id),
+        |cursor| inputs.reject_proven_missing_recovery_source(cursor),
+    )
+}
+
+pub(crate) fn resolve_for_context_from_captured(
+    inputs: &super::resident_input_evidence::CapturedInputEvidence,
+    message: &MessageEnvelope,
+) -> Result<Option<ProviderRecoverySource>> {
+    if !super::turn::TurnModelSelection::message_has_provider_recovery_provenance(message) {
+        return Ok(None);
+    }
+    if !inputs.execution.initialized {
+        bail!("provider recovery execution state missing");
+    }
+    resolve_captured_with_lookup(inputs, message, RecoveryExecutionLookup::Captured(inputs))
+        .map(Some)
+}
+
+pub(super) fn captured_message(
+    inputs: &super::resident_input_evidence::CapturedInputEvidence,
+    id: &str,
+) -> Result<Option<MessageEnvelope>> {
+    use super::resident_input_evidence::{
+        InputEvidenceFamily as Family, InputEvidenceKey as Key, PreparedInputEvidence,
+    };
+    match inputs.lookup(&Key::new(Family::Message, id))? {
+        Some(record) => match &record.record {
+            PreparedInputEvidence::Message(message) => Ok(Some(message.clone())),
+            _ => bail!("captured Message family differs from its key"),
+        },
+        None => Ok(None),
+    }
+}
+
+pub(super) fn captured_turn(
+    inputs: &super::resident_input_evidence::CapturedInputEvidence,
+    id: &str,
+) -> Result<Option<TurnRecord>> {
+    use super::resident_input_evidence::{
+        InputEvidenceFamily as Family, InputEvidenceKey as Key, PreparedInputEvidence,
+    };
+    match inputs.lookup(&Key::new(Family::Turn, id))? {
+        Some(record) => match &record.record {
+            PreparedInputEvidence::Turn(turn) => Ok(Some(turn.clone())),
+            _ => bail!("captured Turn family differs from its key"),
+        },
+        None => Ok(None),
+    }
+}
+
+/// Preparation errors describe the loaded domain, rather than invalid incoming
+/// authority. A scheduler must not drop an accepted input for this condition.
+pub(super) fn is_preparation_error(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<super::resident_input_evidence::InputEvidenceReadError>()
+        .is_some()
+        || error
+            .downcast_ref::<crate::runtime_db::input_evidence_snapshot::InputEvidenceSnapshotError>(
+            )
+            .is_some()
+}
+
+#[cfg(test)]
+pub(crate) fn resolve_for_context(
+    storage: &AppStorage,
+    message: &MessageEnvelope,
+) -> Result<Option<ProviderRecoverySource>> {
+    resolve_for_context_with_sources(
+        message,
+        || {
+            let db = storage
+                .runtime_db()?
+                .ok_or_else(|| anyhow!("provider recovery database missing"))?;
+            db.transitions()
+                .load_execution_protocol_state_if_initialized(&message.agent_id)
+        },
+        |id| storage.read_message_by_id(id),
+        |id| storage.read_turn_by_id(id),
+        |id| crate::context::inputs::ContextInputs::assigned_turn_for_message(storage, id),
+    )
+}
+
+pub(crate) fn resolve_for_context_with_sources(
+    message: &MessageEnvelope,
+    load_state: impl FnOnce() -> Result<Option<ExecutionProtocolState>>,
+    read_message: impl FnMut(&str) -> Result<Option<MessageEnvelope>>,
+    read_turn: impl FnMut(&str) -> Result<Option<TurnRecord>>,
+    mut read_assignment: impl FnMut(&str) -> Result<Option<String>>,
+) -> Result<Option<ProviderRecoverySource>> {
+    if !super::turn::TurnModelSelection::message_has_provider_recovery_provenance(message) {
+        return Ok(None);
+    }
+    let state =
+        load_state()?.ok_or_else(|| anyhow!("provider recovery execution state missing"))?;
+    resolve_with_source_relation(
+        message,
+        RecoveryExecutionLookup::Protocol(&state),
+        read_message,
+        read_turn,
+        |source, turn| {
+            canonical_source_ingress(source, turn, read_assignment(&source.id)?.as_deref())
+        },
+        |source, _| Ok(source_terminal_candidates(&state, source)),
+        |_| Ok(()),
+    )
+    .map(Some)
+}
+
+// References are consumed only after durable resolution by context assembly.
+
+#[cfg(any(holon_lib_test_shard = "a", holon_lib_test_shard = "core-a"))]
+#[cfg(test)]
+mod context_assignment_tests;

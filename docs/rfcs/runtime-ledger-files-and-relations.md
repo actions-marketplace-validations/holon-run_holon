@@ -155,7 +155,7 @@ The current runtime storage creates the following files under
 ## Current implementation usage
 
 The current implementation centralizes ledger paths and basic append/read
-helpers in [`src/storage/mod.rs`](../../src/storage/mod.rs). Higher-level
+helpers in [`crates/holon-runtime/src/storage/mod.rs`](../../crates/holon-runtime/src/storage/mod.rs). Higher-level
 runtime modules decide when each domain record is created and how recent or
 latest-state views are reconstructed.
 
@@ -169,7 +169,7 @@ progress.
 | `queue_entries.jsonl` | `Runtime::enqueue`, dequeue/processing paths, interjection handling, and scheduler tests append queue lifecycle snapshots for a `message_id`. | Scheduler and work-queue projection use latest queue state to decide runnable/queued items. Delivery helpers use it to bind queued/admitted messages to later output. |
 | `turns.jsonl` | Turn finalization appends a lightweight `TurnRecord` after a terminal turn result or failure path has enough linkage evidence. | Prompt projection should increasingly use it as the recent-turn causal spine. Tests and diagnostics read it to verify turn linkage. |
 | `transcript.jsonl` | Runtime turn execution, message dispatch, failure handling, subagent handling, and host bootstrap append model-facing entries and assign `transcript_seq`. | Prompt context currently reads recent transcript as a compatibility/context source. Runtime lifecycle and tests use it for provider round recovery and model-facing trace assertions. |
-| `tools.jsonl` | Tool execution paths append `ToolExecutionRecord`; command-like tools also mark the memory index dirty. | Prompt context, work-ref extraction, task output, and tests read recent tool evidence so agents can recover side effects without rerunning tools. |
+| `tools.jsonl` | Tool execution paths append `ToolExecutionRecord`. Tool executions are not memory index sources. | Prompt context, work-ref extraction, task output, and tests read recent tool evidence so agents can recover side effects without rerunning tools. |
 | `briefs.jsonl` | Runtime delivery, memory refresh, task reducer, tests, and completion paths append generated `BriefRecord` summaries. | Prompt context, delivery APIs, memory indexing, scheduler signals, and turn finalization read briefs as result/failure/status evidence. Current code still includes `Ack` briefs, but this RFC treats ordinary acks as a design gap. |
 | `delivery_summaries.jsonl` | Retired legacy completion evidence; new WorkItem completion promotion should not append `DeliverySummaryRecord`. | Legacy fallback readers may use it for old local data. Active WorkItem query, run-once, and turn projection should prefer `BriefRecord(kind=Result)` via `WorkItemRecord.result_brief_id` / `produced_brief_ids`. |
 | `events.jsonl` | `Runtime::append_audit_event`, HTTP/operator surfaces, scheduler, wait mirroring, turn finalization, command-task handling, and lifecycle paths append audit events and assign `event_seq`. | HTTP event streams, diagnostics, lifecycle counters, scheduler signals, recovery tests, and TUI/debug views use it for cursorable audit evidence. It is not the canonical domain store. |
@@ -194,8 +194,12 @@ Implementation-level observations:
   monotonic sequence assignment in `AppStorage`; most other ledgers rely on
   record ids, revisions, timestamps, or append history.
 - Appending briefs, tasks, work items, selected command tool executions,
-  context episodes, and workspace entries marks the memory index dirty because
-  memory search/projection may need to rebuild from those ledgers.
+  context episodes, and workspace entries commits the matching memory-index
+  outbox changes in the same transaction, and the index consumes those changes
+  incrementally. The dirty marker is a fallback for a failed enqueue and for
+  missing backfill checkpoints, not the normal propagation path. Workspace
+  activation and projection switches append no index source, so they must not
+  invalidate the whole agent index.
 - `waiting_intents.jsonl` is already a compatibility layer in code:
   `append_waiting_intent` writes the legacy intent and mirrors a derived
   `WaitConditionRecord`.
@@ -722,6 +726,18 @@ signals, and TUI/debug views. It is not a safe canonical state source because:
 The target model should therefore rename or document `events.jsonl` as
 `audit_events`. It may reference state rows and evidence rows, but it must not
 be promoted into the state-recovery source of truth.
+
+Agent-scoped Current reads use the generation and revision on the canonical
+`queue_entries` and `audit_events` rows. Queue requires both columns to be
+positive integers or both to be `NULL`. An Event may also have a positive
+generation and a `NULL` revision: same-generation cold pagination can read
+it, but live Current treats it as unprepared and rejects any live interval
+that selects it. An unbound row cannot authorize a read in either path. The
+live reader and cold Event pagination do not recompute historical payload
+digests.
+Retention records the address and prune revision before removing an owned
+row, so reinserting the same old body cannot make it visible again. These
+tombstones carry no body and are removed with the agent's private data.
 
 ### Canonical current-state tables
 

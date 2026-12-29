@@ -11,6 +11,28 @@ and runner functions live in the shared Docker E2E infrastructure:
 
 ## Scenario Matrix
 
+### Opt-in timer admission recovery
+
+`scheduler-timer-admission-recovery` is a standalone, stub-only acceptance
+case; it is deliberately absent from `scheduler-required`. Run it with
+`python3 scripts/docker-e2e.py --image <candidate-image> --skip-build --case scheduler-timer-admission-recovery`.
+The deterministic provider drives a real daemon through its production
+admission path: one WorkItem, one 30-second repeating timer, two exact
+`WaitFor(timer)` continuations, two business-todo updates, timer cancellation,
+and WorkItem completion. The harness gracefully stops/restarts the daemon
+only after the first wait is committed. A stopped, read-only database snapshot
+requires zero timer fires, proving both business dispatches happen after restart.
+It polls state barriers rather than sleeping for an estimated dispatch time.
+
+`timer-admission-oracle.json` links each distinct wait and owned timer message
+to its settled canonical attempt, source/generation/admitted fences, consumed
+timer wake, actual provider request evidence, and deterministic stub phase.
+The intermediate snapshot requires the old wait resolved and a different new
+wait active, with only the first todo completed. Final acceptance requires
+both todos and the WorkItem completed, the repeating timer cancelled, and
+zero extra stub requests. Timer fire counts alone never satisfy acceptance;
+SQL snapshots are read-only and do not create business progress.
+
 Cases tagged `e2e-tier-1` in `manifest.json` map to the Tier-1 core
 scheduling scenarios. Existing cases cover additional Tier-1 scenarios
 implicitly.
@@ -19,7 +41,7 @@ implicitly.
 |---|---|---|---|
 | SCHED-E2E-001 | `scheduler-task-wait-resume` | Autonomous task-result and external-wait continuity across an in-flight daemon crash | promoted command interruption; deterministic restart TaskResult; exact rejoin; brief binding; waits resolved |
 | SCHED-E2E-002 | `scheduler-multi-workitem-scheduling` | Multi-WorkItem concurrent scheduling | both complete; no conflicts; 2 activations; 2 settlements; restart persistence |
-| SCHED-E2E-003 | `scheduler-provider-failure-work-queue-retry` | Provider failure recovery | recovery turn scheduled; final brief; no death loop; idempotency key preserved |
+| SCHED-E2E-003 | `scheduler-provider-failure-work-queue-retry` | Provider failure recovery | real retryable connection failure; source deferred; same-root recovery parked unclaimed during chain cooldown; exact parked source completes after endpoint restoration; source owner/idempotency and canonical attempt lineage preserved; no fabricated turn or death loop |
 | SCHED-E2E-005 | `scheduler-external-wait-resume` | WaitFor external trigger + resume | wait state correct; external callback wakes; WorkItem resumes; wait resolved |
 | SCHED-E2E-006 | `scheduler-operator-wait-resume` | WaitFor operator_input + resume | wait state correct; operator message wakes; WorkItem resumes; wait resolved |
 
@@ -32,6 +54,7 @@ implicitly.
 | SCHED-E2E-012 | `scheduler-compaction-continuity` | WorkItem survives compaction and restart | compaction triggered; WorkItem completes; brief intact; restart persistence |
 | SCHED-E2E-013 | `scheduler-worktree-isolation` | Agent creates and removes a worktree through model tools | worktree lifecycle; execution binding; clean git state; restart persistence |
 | SCHED-E2E-014 | `scheduler-spawn-agent-supervision` | Agent invokes a new supervised subagent and completes parent WorkItem | InvokeAgent returns agent_id + task_id; brief intact; restart persistence |
+| SCHED-E2E-014 note | `scheduler-spawn-agent-supervision` | Retryable storage busy tolerance (issue #4577) | retryable `runtime_db_busy` (`domain=storage`, `retryable=true`) tool failures tolerated within bounded caps (≤2 events, ≤60s window); each tolerated busy recorded to `<label>-tolerated-storage-busy.json`; non-retryable or over-cap failures still fail |
 | SCHED-E2E-015 | `scheduler-checkpoint-replay` | Multiple WorkItems survive restart and converge | B completes; A waits; restart preserves states; both converge; exactly-once |
 
 ### Tier-3 (Release)

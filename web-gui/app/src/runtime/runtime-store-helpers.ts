@@ -11,45 +11,59 @@ import type {
   RuntimeTranscriptEntry,
   DisplayLevel,
   WorkItemDetailState,
+  WorkItemSummary,
   TaskDetailState,
   ToolExecutionDetailState,
 } from "./types";
 import type { SessionProjectionState } from "./session-projection";
-import type { SessionEventEnvelope } from "./session-events";
 
 export type { WorkItemDetailState, TaskDetailState, ToolExecutionDetailState };
 
 export type AgentLiveStatus = "idle" | "connecting" | "streaming" | "reconnecting" | "recovering" | "stale" | "error";
 export type AgentCacheStatus = "unchecked" | "loading" | "hit" | "miss" | "unavailable";
-export type AgentContentStatus = "unknown" | "available" | "confirmed-empty";
-export type AgentSyncStatus = "idle" | "refreshing" | "streaming" | "recovering" | "stale" | "error";
 
-export interface SemanticHistoryState {
-  eventLogEpoch?: string;
-  cursorSeq?: number;
-  hasOlder: boolean;
-  loading: boolean;
-  error?: string;
+/**
+ * Operator prompt submitted from this client that the server conversation
+ * view has not echoed yet. Rendered locally so the sent message stays
+ * visible between composer submit and the server-driven pending/turn input.
+ */
+export interface PendingOperatorPrompt {
+  clientId: string;
+  text: string;
+  senderName?: string;
+  createdAt: string;
+  /** Number of attachments when the prompt was submitted without text. */
+  attachmentCount?: number;
+  /** Server message id, set once the enqueue request is accepted. */
+  messageId?: string;
 }
 
-export interface TimelineEventsState {
-  eventLogEpoch?: string;
-  eventsBySeq: Record<number, SessionEventEnvelope>;
-  eventSeqs: number[];
-  oldestSeq?: number;
-  newestSeq?: number;
-  hasOlder: boolean;
+export type AgentContentStatus = "unknown" | "available" | "confirmed-empty";
+export type AgentSyncStatus =
+  | "idle"
+  | "refreshing"
+  | "streaming"
+  | "recovering"
+  | "reconnecting"
+  | "stale"
+  | "error";
+
+export interface AgentResourceRefreshState {
   loading: boolean;
-  loadingOlder: boolean;
+  stale: boolean;
   error?: string;
+  lastSuccessAt?: number;
+  dataRequestId?: number;
 }
 
 export interface AgentSessionState extends SessionProjectionState {
+  /** Independent HTTP resources must not change conversation sync health. */
+  resourceRefresh?: Partial<Record<"state" | "workItems", AgentResourceRefreshState>>;
+  resourceScopeKey?: string;
+  /** Independent membership also exists for admitted Agents outside the roster. */
+  workItemsSnapshot?: WorkItemSummary[];
   loading: boolean;
-  semanticHistoryByDisplayLevel: Partial<Record<DisplayLevel, SemanticHistoryState>>;
-  targetEventLoading: boolean;
   liveStatus: AgentLiveStatus;
-  cacheStatus: AgentCacheStatus;
   contentStatus: AgentContentStatus;
   syncStatus: AgentSyncStatus;
   lastValidatedAt?: number;
@@ -61,16 +75,16 @@ export interface AgentSessionState extends SessionProjectionState {
   /** Last non-conflict abort failure surfaced to the composer. */
   abortError?: string;
   detail: AgentDetail | null;
-  targetEventSeq?: number;
   lastStreamActivityAt?: string;
   reconnectAttempt?: number;
   error?: string;
   syncError?: string;
   syncRetryAttempt?: number;
   syncRetryAt?: number;
-  targetEventError?: string;
   promptError?: string;
   modelError?: string;
+  /** Prompts awaiting their server echo, keyed by client-generated id. */
+  pendingOperatorPrompts: PendingOperatorPrompt[];
   workItemDetailsById: Record<string, WorkItemDetailState>;
   taskDetailsById: Record<string, TaskDetailState>;
   toolExecutionDetailsById: Record<string, ToolExecutionDetailState>;

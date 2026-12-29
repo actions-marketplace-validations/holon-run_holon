@@ -1,14 +1,16 @@
-import { FormEvent, useEffect, useMemo, useState } from "react";
+import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import { Search } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import i18next from "i18next";
 
+import { PageHeading } from "../../components/ui/PageHeading";
 import { Button } from "../../components/ui/Button";
 import { EmptyState } from "../../components/ui/EmptyState";
 import type { AgentSummary, MemorySourceContent, RuntimeSearchOptions, SearchResponse, SearchResultItem } from "../../runtime/types";
 
 interface SearchPageProps {
   agents: AgentSummary[];
+  selectedAgentId: string;
   search: SearchResponse | null;
   loading: boolean;
   error?: string;
@@ -17,7 +19,9 @@ interface SearchPageProps {
   resultContentErrorBySourceRef: Record<string, string | undefined>;
   onSearch: (query: string, options?: RuntimeSearchOptions) => Promise<void>;
   onLoadResultContent: (sourceRef: string) => Promise<void>;
-  onOpenAgent: (agentId: string, eventSeq?: number) => void;
+  onOpenAgent: (agentId: string, sourceRef?: string) => void;
+  externalQuery?: { text: string; nonce: number };
+  onConsumeExternalQuery?: (nonce: number) => void;
 }
 
 function extractMessageBodyPreview(value: string): string | undefined {
@@ -45,9 +49,11 @@ function extractMessageBodyPreview(value: string): string | undefined {
 }
 
 const DEFAULT_LIMIT = 20;
+export type SearchScope = "conversation" | "all";
 
 export function SearchPage({
   agents,
+  selectedAgentId,
   search,
   loading,
   error,
@@ -57,37 +63,83 @@ export function SearchPage({
   onSearch,
   onLoadResultContent,
   onOpenAgent,
+  externalQuery,
+  onConsumeExternalQuery,
 }: SearchPageProps) {
   const { t } = useTranslation();
-  const [query, setQuery] = useState(() => search?.query ?? readInitialQuery());
-  const [agentId, setAgentId] = useState("all");
+  const [query, setQuery] = useState(() => {
+    if (externalQuery !== undefined) return externalQuery.text.trim();
+    const urlQuery = readInitialQuery();
+    if (urlQuery) return urlQuery;
+    return search?.query ?? "";
+  });
+  const [agentId, setAgentId] = useState(() => defaultSearchAgentId(selectedAgentId, agents));
   const [limit, setLimit] = useState(String(search?.limit || DEFAULT_LIMIT));
+  const [scope, setScope] = useState<SearchScope>(() => readInitialScope());
+  const handledExternalNonceRef = useRef<number | null>(null);
+  const initialUrlQueryHandledRef = useRef(false);
   const trimmedQuery = query.trim();
   const hasResults = Boolean(search?.results.length);
   const resultCount = search?.results.length ?? 0;
   const indexWarningKey = search ? searchIndexWarningKey(search) : undefined;
   const agentOptions = useMemo(() => [...agents].sort((left, right) => left.id.localeCompare(right.id)), [agents]);
+  const defaultAgentId = defaultSearchAgentId(selectedAgentId, agents);
 
   useEffect(() => {
-    const initialQuery = readInitialQuery();
-    if (!initialQuery || search || loading) return;
-    if (!canSearchSelection("all", agents)) return;
-    void onSearch(initialQuery, searchOptionsForSelection("all", agents, limit));
-  }, [agents, limit, loading, onSearch, search]);
+    if (externalQuery && handledExternalNonceRef.current !== externalQuery.nonce) {
+      const next = externalQuery.text.trim();
+      setQuery(next);
+      writeQueryParam(next, scope);
+      if (!next) {
+        handledExternalNonceRef.current = externalQuery.nonce;
+        initialUrlQueryHandledRef.current = true;
+        onConsumeExternalQuery?.(externalQuery.nonce);
+        return;
+      }
+      if (!canSearchSelection(agentId, agents)) return;
+      handledExternalNonceRef.current = externalQuery.nonce;
+      initialUrlQueryHandledRef.current = true;
+      onConsumeExternalQuery?.(externalQuery.nonce);
+      void onSearch(next, searchOptionsForSelection(agentId, agents, limit, scope));
+      return;
+    }
+
+    if (initialUrlQueryHandledRef.current) return;
+    const initialQuery = readInitialQuery().trim();
+    if (!initialQuery) {
+      initialUrlQueryHandledRef.current = true;
+      return;
+    }
+    if (loading || (search && search.query === initialQuery)) {
+      initialUrlQueryHandledRef.current = true;
+      return;
+    }
+    if (!canSearchSelection(defaultAgentId, agents)) return;
+    initialUrlQueryHandledRef.current = true;
+    void onSearch(initialQuery, searchOptionsForSelection(defaultAgentId, agents, limit, scope));
+  }, [
+    agentId,
+    agents,
+    defaultAgentId,
+    externalQuery,
+    limit,
+    loading,
+    onConsumeExternalQuery,
+    onSearch,
+    scope,
+    search,
+  ]);
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    writeQueryParam(trimmedQuery);
-    void onSearch(trimmedQuery, searchOptionsForSelection(agentId, agents, limit));
+    writeQueryParam(trimmedQuery, scope);
+    void onSearch(trimmedQuery, searchOptionsForSelection(agentId, agents, limit, scope));
   }
 
   return (
-    <section className="page search-page" aria-label="Search">
-      <div className="page-inner search-inner">
-        <section className="search-hero">
-          <span className="eyebrow">{t("searchPage.runtimeSearch")}</span>
-          <h1>{t("searchPage.title")}</h1>
-        </section>
+    <section className="page search-page workspace-page" aria-label="Search">
+      <div className="page-inner search-inner workspace-page-content">
+        <PageHeading title={t("searchPage.title")} />
 
         <form className="search-form" onSubmit={submit}>
           <label className="search-query">
@@ -105,9 +157,16 @@ export function SearchPage({
               <option value="all">{t("searchPage.allAgents")}</option>
               {agentOptions.map((agent) => (
                 <option key={agent.id} value={agent.id}>
-                  {agent.id}
+                  {agent.name && agent.name !== agent.id ? `${agent.name} (${agent.id})` : agent.id}
                 </option>
               ))}
+            </select>
+          </label>
+          <label>
+            <span>{t("searchPage.scope")}</span>
+            <select value={scope} onChange={(event) => setScope(event.target.value as SearchScope)}>
+              <option value="conversation">{t("searchPage.conversationScope")}</option>
+              <option value="all">{t("searchPage.allRecordsScope")}</option>
             </select>
           </label>
           <label>
@@ -196,11 +255,11 @@ function SearchResultCard({
   contentLoading?: boolean;
   contentError?: string;
   onLoadResultContent: (sourceRef: string) => Promise<void>;
-  onOpenAgent: (agentId: string, eventSeq?: number) => void;
+  onOpenAgent: (agentId: string, sourceRef?: string) => void;
 }) {
   const { t } = useTranslation();
   const preview = formatSearchPreview(result.preview);
-  const sourceRef = result.locator.sourceRef ?? result.locator.evidenceId;
+  const sourceRef = result.locator.sourceRef;
   const locator = [
     result.locator.eventSeq != null ? `event #${result.locator.eventSeq}` : undefined,
     result.locator.turnId ? `turn ${shortId(result.locator.turnId)}` : undefined,
@@ -208,7 +267,7 @@ function SearchResultCard({
     result.locator.workItemId ? `work ${shortId(result.locator.workItemId)}` : undefined,
     result.locator.messageId ? `message ${shortId(result.locator.messageId)}` : undefined,
   ].filter(Boolean);
-  const canLocate = result.locator.eventSeq != null;
+  const locateLabel = searchLocateLabel(result);
 
   return (
     <article className="search-result-card">
@@ -217,9 +276,9 @@ function SearchResultCard({
           {result.agentId}
         </button>
         <span>{result.kind}</span>
-        {canLocate ? (
-          <button type="button" onClick={() => onOpenAgent(result.agentId, result.locator.eventSeq)}>
-            Locate event
+        {locateLabel ? (
+          <button type="button" onClick={() => onOpenAgent(result.agentId, sourceRef)}>
+            {t(locateLabel)}
           </button>
         ) : null}
         <time>{formatTimestamp(result.createdAt)}</time>
@@ -464,7 +523,12 @@ function readInitialQuery(): string {
   return new URLSearchParams(window.location.search).get("q") ?? "";
 }
 
-function writeQueryParam(query: string): void {
+function readInitialScope(): SearchScope {
+  if (typeof window === "undefined") return "conversation";
+  return new URLSearchParams(window.location.search).get("scope") === "all" ? "all" : "conversation";
+}
+
+function writeQueryParam(query: string, scope: SearchScope): void {
   if (typeof window === "undefined") return;
   const url = new URL(window.location.href);
   if (query) {
@@ -472,16 +536,33 @@ function writeQueryParam(query: string): void {
   } else {
     url.searchParams.delete("q");
   }
+  if (scope === "all") url.searchParams.set("scope", scope);
+  else url.searchParams.delete("scope");
   window.history.replaceState(null, "", url);
 }
 
-export function searchOptionsForSelection(agentId: string, agents: AgentSummary[], limit: string): RuntimeSearchOptions {
+export function searchOptionsForSelection(agentId: string, agents: AgentSummary[], limit: string, scope: SearchScope = "conversation"): RuntimeSearchOptions {
   const selectedAgentIds = agentId === "all" ? agents.map((agent) => agent.id).filter(Boolean) : [agentId];
   return {
     agentIds: selectedAgentIds.length > 0 ? selectedAgentIds : undefined,
     includeAllWorkspaces: agentId === "all",
     limit: numberFromInput(limit, DEFAULT_LIMIT),
+    types: scope === "all" ? [] : ["message", "brief"],
   };
+}
+
+export function searchLocateLabel(result: SearchResultItem): string | undefined {
+  const sourceRef = result.locator.sourceRef;
+  if (!sourceRef) return undefined;
+  if (/^message:.+/.test(sourceRef)) return "searchPage.locateMessage";
+  if (/^brief:.+/.test(sourceRef)) return "searchPage.locateBrief";
+  return undefined;
+}
+
+export function defaultSearchAgentId(selectedAgentId: string, agents: AgentSummary[]): string {
+  return selectedAgentId && agents.some((agent) => agent.id === selectedAgentId)
+    ? selectedAgentId
+    : "all";
 }
 
 export function canSearchSelection(agentId: string, agents: AgentSummary[]): boolean {

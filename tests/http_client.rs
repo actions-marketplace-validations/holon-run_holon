@@ -12,6 +12,8 @@ macro_rules! http_async_tests {
 }
 
 http_async_tests!(
+    local_client_resolves_configured_default_over_http,
+    agent_summary_routes_default_to_compact_and_allow_full_detail,
     agent_list_entries_are_slim_for_tui_bootstrap,
     explicit_model_refresh_discovers_credential_free_ollama_models,
     http_success_response_shapes_follow_route_class_policy,
@@ -20,6 +22,8 @@ http_async_tests!(
     local_client_over_http_can_read_agent_state_snapshot,
     local_client_over_http_can_stream_events_with_cursor_query,
     local_client_over_http_stream_without_cursor_starts_at_tail,
+    agent_list_parent_filter_is_not_served_from_foreign_query_cache,
+    observer_get_retries_only_retryable_projection_failures,
 );
 
 #[cfg(unix)]

@@ -44,6 +44,8 @@ runtime_async_tests!(
     exit_worktree_keep_restores_workspace_and_persists_state,
     exit_worktree_does_not_remove_clean_worktree,
     exit_worktree_does_not_remove_dirty_worktree,
+    mid_turn_cli_workspace_switch_updates_apply_patch_and_exec_command_root,
+    mid_turn_cli_worktree_create_updates_apply_patch_and_exec_command_root,
 );
 
 serial_worktree_child_agent_tests!(
@@ -53,4 +55,5 @@ serial_worktree_child_agent_tests!(
     worktree_subagent_task_returns_metadata_to_parent_session,
     worktree_subagent_task_auto_removes_worktree_when_no_changes_wt104,
     worktree_subagent_task_retains_worktree_when_changes_detected_wt105,
+    worktree_subagent_task_persists_cleanup_before_publishing_completed,
 );

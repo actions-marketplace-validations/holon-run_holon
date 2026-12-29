@@ -4,6 +4,16 @@ on:
   push:
     tags:
       - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish; must match the dispatch ref (daily beta train handoff).'
+        required: false
+        default: ''
+      reason:
+        description: 'Dispatch reason (recorded for the operator).'
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -18,7 +28,25 @@ jobs:
     outputs:
       candidate_image: ${{ steps.gate.outputs.candidate_image }}
       e2e_run_id: ${{ steps.gate.outputs.e2e_run_id }}
+      promotion_source_tag: ${{ steps.gate.outputs.promotion_source_tag }}
     steps:
+      - name: Check out release ref
+        uses: actions/checkout@v4
+
+      - name: Validate dispatch handoff
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        env:
+          DISPATCH_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          set -euo pipefail
+          # The train dispatches this workflow on the tag ref, so the
+          # checkout/GITHUB_REF_NAME/GITHUB_SHA identity comes from the tag.
+          # Refuse a handoff whose tag input disagrees with that ref.
+          if [ -n "$DISPATCH_TAG" ] && [ "$DISPATCH_TAG" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::dispatch tag '${DISPATCH_TAG}' does not match the dispatch ref '${GITHUB_REF_NAME}'; refusing to publish" >&2
+            exit 1
+          fi
+
       - name: Verify matching Release E2E attestation
         id: gate
         env:
@@ -31,27 +59,71 @@ jobs:
           api="https://api.github.com/repos/${GITHUB_REPOSITORY}"
           mkdir -p release-e2e-gate
 
-          runs_json="$(curl -fsSL \
-            -H "Authorization: Bearer ${GH_TOKEN}" \
-            -H "Accept: application/vnd.github+json" \
-            "${api}/actions/workflows/release-e2e.yml/runs?event=workflow_dispatch&status=success&per_page=100")"
+          # A stable tag may promote a beta built from the identical commit:
+          # promotion requires the beta tag to point at this exact SHA and to
+          # share the stable version base (v0.62.0 <- v0.62.0-beta.*). Beta
+          # tags still require the attestation named for that exact tag.
+          artifact_names=("${artifact_name}")
+          if [[ "${tag}" != *-beta.* ]]; then
+            beta_refs="$(git ls-remote --tags origin "refs/tags/${tag}-beta.*")"
+            while IFS= read -r beta_tag; do
+              [ -z "${beta_tag}" ] && continue
+              artifact_names+=("release-e2e-attestation-${sha}-${beta_tag}")
+            done < <(
+              awk -v sha="${sha}" '
+                {
+                  object=$1
+                  ref=$2
+                  if (substr(ref, length(ref) - 2) == "^{}") {
+                    ref = substr(ref, 1, length(ref) - 3)
+                  }
+                  if (object == sha) {
+                    sub("refs/tags/", "", ref)
+                    print ref
+                  }
+                }' <<<"${beta_refs}" | sort -r
+            )
+          fi
 
+          # release-e2e.yml dispatches run against a harness_ref checkout (#4357),
+          # so run head_sha is the harness branch SHA, not the release candidate
+          # SHA. The attestation artifact name already embeds the candidate SHA and
+          # tag, so discover it by exact artifact name, then bind it back to a
+          # successful workflow_dispatch run of release-e2e.yml.
           artifact_url=""
           e2e_run_id=""
-          for run_id in $(jq -r --arg sha "${sha}" '.workflow_runs[] | select(.head_sha == $sha and .conclusion == "success") | .id' <<<"${runs_json}"); do
-            artifacts_json="$(curl -fsSL \
+          attestation_tag=""
+          artifacts_json=""
+          for candidate_name in "${artifact_names[@]}"; do
+            candidate_json="$(curl -fsSL \
               -H "Authorization: Bearer ${GH_TOKEN}" \
               -H "Accept: application/vnd.github+json" \
-              "${api}/actions/runs/${run_id}/artifacts?per_page=100")"
-            artifact_url="$(jq -r --arg name "${artifact_name}" '.artifacts[] | select(.name == $name and .expired == false) | .archive_download_url' <<<"${artifacts_json}" | head -n1)"
-            if [ -n "${artifact_url}" ]; then
+              "${api}/actions/artifacts?name=${candidate_name}&per_page=100")"
+            for run_id in $(jq -r --arg name "${candidate_name}" \
+              '.artifacts[] | select(.name == $name and .expired == false and .workflow_run.id != null) | .workflow_run.id' <<<"${candidate_json}"); do
+            run_json="$(curl -fsSL \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              "${api}/actions/runs/${run_id}")"
+            if jq -e \
+              '(.path == ".github/workflows/release-e2e.yml")
+               and (.event == "workflow_dispatch")
+               and (.conclusion == "success")' <<<"${run_json}" >/dev/null; then
+              artifact_url="$(jq -r --arg name "${candidate_name}" --argjson run_id "${run_id}" \
+                '.artifacts[] | select(.name == $name and .expired == false and .workflow_run.id == $run_id) | .archive_download_url' <<<"${candidate_json}" | head -n1)"
               e2e_run_id="${run_id}"
-              break
+              artifacts_json="${candidate_json}"
+              attestation_tag="${candidate_name#release-e2e-attestation-${sha}-}"
+              break 2
             fi
+            done
           done
 
           if [ -z "${artifact_url}" ]; then
-            echo "No successful Release E2E attestation artifact named ${artifact_name} was found for ${sha}." >&2
+            echo "No successful Release E2E attestation artifact was found for ${sha}; checked: ${artifact_names[*]}" >&2
+            if [[ "${tag}" != *-beta.* ]]; then
+              echo "Stable promotion accepts only beta attestations whose tag points at ${sha} and starts with ${tag}-beta." >&2
+            fi
             exit 1
           fi
 
@@ -64,11 +136,14 @@ jobs:
             > release-e2e-gate/release-e2e-attestation.json
 
           jq -e \
-            --arg tag "${tag}" \
+            --arg release_tag "${tag}" \
+            --arg attestation_tag "${attestation_tag}" \
             --arg sha "${sha}" \
             --arg run_id "${e2e_run_id}" \
             '.schema_version == 1
-             and .release_tag == $tag
+             and .release_tag == $attestation_tag
+             and (($attestation_tag == $release_tag)
+                  or ($attestation_tag | startswith($release_tag + "-beta.")))
              and .git_sha == $sha
              and (.workflow_run_id | tostring) == $run_id
              and .status == "pass"
@@ -93,14 +168,57 @@ jobs:
             release-e2e-gate/release-e2e-attestation.json >/dev/null
 
           candidate_image="$(jq -r '.image.ref' release-e2e-gate/release-e2e-attestation.json)"
+          promotion_source_tag=""
+          if [ "${attestation_tag}" != "${tag}" ]; then
+            promotion_source_tag="${attestation_tag}"
+            echo "::notice::Stable tag ${tag} promotes the beta attestation for ${attestation_tag} at the identical commit ${sha}."
+          fi
           echo "candidate_image=${candidate_image}" >> "$GITHUB_OUTPUT"
           echo "e2e_run_id=${e2e_run_id}" >> "$GITHUB_OUTPUT"
+          echo "promotion_source_tag=${promotion_source_tag}" >> "$GITHUB_OUTPUT"
 
       - name: Upload verified release E2E attestation
         uses: actions/upload-artifact@v4
         with:
           name: verified-release-e2e-attestation
           path: release-e2e-gate/release-e2e-attestation.json
+          if-no-files-found: error
+
+      - name: Prepare and verify stable release notes
+        if: ${{ !contains(github.ref_name, '-beta.') }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Stable notes are generated from this tag's own commit window (the
+          # previous stable release..tagged commit), so a stable tag promoted
+          # onto a beta candidate with no release-prep commit still gets notes
+          # for its own version. Generating and verifying them here fails the
+          # release before any build job starts.
+          mkdir -p release-notes-gate
+          bash scripts/release_notes.sh generate \
+            --repo "$GITHUB_REPOSITORY" \
+            --tag "$GITHUB_REF_NAME" \
+            --sha "$GITHUB_SHA" \
+            --summary-file "docs/release-notes/${GITHUB_REF_NAME}.md" \
+            --out release-notes-gate/stable-release-notes.md \
+            --previous-tag-out release-notes-gate/previous-tag.txt
+          previous_tag="$(cat release-notes-gate/previous-tag.txt)"
+          gh release view "$previous_tag" --repo "$GITHUB_REPOSITORY" \
+            --json body --jq '.body' > release-notes-gate/previous-body.md
+          bash scripts/release_notes.sh verify \
+            --tag "$GITHUB_REF_NAME" \
+            --sha "$GITHUB_SHA" \
+            --body release-notes-gate/stable-release-notes.md \
+            --previous-tag "$previous_tag" \
+            --previous-body release-notes-gate/previous-body.md
+
+      - name: Upload verified stable release notes
+        if: ${{ !contains(github.ref_name, '-beta.') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: stable-release-notes
+          path: release-notes-gate
           if-no-files-found: error
 
   build:
@@ -115,12 +233,9 @@ jobs:
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             asset: holon-linux-amd64
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            asset: holon-darwin-amd64
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            asset: holon-darwin-arm64
+    # macOS binaries and the macOS app are built by macos-build and attached
+    # by macos-backfill after publication, so a macOS runner queue never
+    # blocks the release path.
 
     steps:
       - uses: actions/checkout@v4
@@ -128,7 +243,7 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '24'
+          node-version: '24.22.1'
 
       - name: Build web GUI
         run: make web
@@ -139,7 +254,11 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: Build release binary
-        run: cargo build --release --locked --target "${{ matrix.target }}"
+        env:
+          # Report the full release identity (including beta date suffixes)
+          # in `holon --version`; stable tags match Cargo.toml exactly.
+          HOLON_PKG_VERSION_OVERRIDE: ${{ github.ref_name }}
+        run: cargo build --release --locked --features local-onnx --target "${{ matrix.target }}"
 
       - name: Package release archive
         run: |
@@ -148,7 +267,7 @@ jobs:
           tmpdir="$(mktemp -d)"
           cp "target/${{ matrix.target }}/release/holon" "$tmpdir/holon"
           mkdir -p "$tmpdir/agent_templates"
-          cp -R agent_templates/holon-github-solve "$tmpdir/agent_templates/"
+          cp -R agent_templates/github-solver "$tmpdir/agent_templates/"
           tar -czf "dist/${{ matrix.asset }}.tar.gz" -C "$tmpdir" holon agent_templates
           shasum -a 256 "dist/${{ matrix.asset }}.tar.gz" > "dist/${{ matrix.asset }}.tar.gz.sha256"
 
@@ -159,9 +278,14 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-  macos-app:
-    name: Build macOS menu app
-    runs-on: macos-latest
+  macos-build:
+    name: Build macOS assets
+    # macOS-hosted runners are scarce and queue-cancelled jobs must never
+    # block publication. Both darwin CLI targets and the stable menu app share
+    # one macOS job so each release queues at most one macOS runner. The
+    # published Release workflow never needs this job; macos-backfill attaches
+    # its output to the release once it succeeds.
+    runs-on: ${{ vars.HOLON_MACOS_RUNNER || 'macos-latest' }}
     needs: e2e-gate
     env:
       MACOS_DEVELOPER_ID_APPLICATION: ${{ secrets.MACOS_DEVELOPER_ID_APPLICATION }}
@@ -170,7 +294,7 @@ jobs:
       MACOS_NOTARY_APPLE_ID: ${{ secrets.MACOS_NOTARY_APPLE_ID }}
       MACOS_NOTARY_PASSWORD: ${{ secrets.MACOS_NOTARY_PASSWORD }}
       MACOS_NOTARY_TEAM_ID: ${{ secrets.MACOS_NOTARY_TEAM_ID }}
-      HOLON_SPARKLE_FEED_URL: ${{ vars.HOLON_SPARKLE_FEED_URL }}
+      HOLON_SPARKLE_FEED_URL: https://github.com/${{ github.repository }}/releases/latest/download/appcast.xml
       HOLON_SPARKLE_PUBLIC_KEY: ${{ secrets.HOLON_SPARKLE_PUBLIC_KEY }}
       HOLON_SPARKLE_PRIVATE_KEY: ${{ secrets.HOLON_SPARKLE_PRIVATE_KEY }}
     steps:
@@ -179,18 +303,57 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '24'
+          node-version: '24.22.1'
 
       - name: Build web GUI
         run: make web
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin,aarch64-apple-darwin
 
-      - name: Install both macOS Rust targets
-        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - name: Build release binaries
+        env:
+          # Report the full release identity (including beta date suffixes)
+          # in `holon --version`; stable tags match Cargo.toml exactly.
+          HOLON_PKG_VERSION_OVERRIDE: ${{ github.ref_name }}
+        run: cargo build --release --locked --features local-onnx --target x86_64-apple-darwin --target aarch64-apple-darwin
+
+      - name: Package macOS release archives
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          for pair in "x86_64-apple-darwin:holon-darwin-amd64" "aarch64-apple-darwin:holon-darwin-arm64"; do
+            target="${pair%%:*}"
+            asset="${pair##*:}"
+            tmpdir="$(mktemp -d)"
+            cp "target/${target}/release/holon" "$tmpdir/holon"
+            mkdir -p "$tmpdir/agent_templates"
+            cp -R agent_templates/github-solver "$tmpdir/agent_templates/"
+            tar -czf "dist/${asset}.tar.gz" -C "$tmpdir" holon agent_templates
+            shasum -a 256 "dist/${asset}.tar.gz" > "dist/${asset}.tar.gz.sha256"
+          done
+
+      - name: Upload macOS CLI artifact (amd64)
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-holon-darwin-amd64
+          path: dist/holon-darwin-amd64.tar.gz*
+          if-no-files-found: error
+
+      - name: Upload macOS CLI artifact (arm64)
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-holon-darwin-arm64
+          path: dist/holon-darwin-arm64.tar.gz*
+          if-no-files-found: error
+
+      # Daily beta trains ship the CLI binaries only; signed desktop/mobile
+      # apps and their appcast stay on the stable channel.
 
       - name: Validate macOS release credentials
+        if: ${{ !contains(github.ref_name, '-beta.') }}
         run: |
           set -euo pipefail
           required=(
@@ -200,7 +363,6 @@ jobs:
             MACOS_NOTARY_APPLE_ID
             MACOS_NOTARY_PASSWORD
             MACOS_NOTARY_TEAM_ID
-            HOLON_SPARKLE_FEED_URL
             HOLON_SPARKLE_PUBLIC_KEY
             HOLON_SPARKLE_PRIVATE_KEY
           )
@@ -212,6 +374,7 @@ jobs:
           done
 
       - name: Import Developer ID certificate
+        if: ${{ !contains(github.ref_name, '-beta.') }}
         run: |
           set -euo pipefail
           keychain="$RUNNER_TEMP/holon-signing.keychain-db"
@@ -234,10 +397,8 @@ jobs:
             -k "$keychain_password" \
             "$keychain"
 
-      - name: Build bundled Holon runtime
-        run: cargo build --release --locked --target aarch64-apple-darwin --target x86_64-apple-darwin
-
       - name: Merge universal Holon runtime
+        if: ${{ !contains(github.ref_name, '-beta.') }}
         run: |
           set -euo pipefail
           mkdir -p target/universal-macos/release
@@ -247,9 +408,11 @@ jobs:
             -output target/universal-macos/release/holon
 
       - name: Test macOS menu app
+        if: ${{ !contains(github.ref_name, '-beta.') }}
         run: swift test --package-path apps/macos/HolonMenu
 
       - name: Package macOS app and DMG
+        if: ${{ !contains(github.ref_name, '-beta.') }}
         run: |
           set -euo pipefail
           version="${GITHUB_REF_NAME#v}"
@@ -259,13 +422,16 @@ jobs:
             "$version"
 
       - name: Generate signed Sparkle appcast
+        if: ${{ !contains(github.ref_name, '-beta.') }}
         run: |
           set -euo pipefail
           scripts/generate-macos-appcast.sh \
             dist \
-            "https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/"
+            "https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/" \
+            "Holon-${GITHUB_REF_NAME#v}.dmg"
 
       - name: Upload macOS app artifact
+        if: ${{ !contains(github.ref_name, '-beta.') }}
         uses: actions/upload-artifact@v4
         with:
           name: release-holon-macos-app
@@ -275,26 +441,53 @@ jobs:
             dist/appcast.xml
           if-no-files-found: error
 
+  android-app:
+    name: Build signed Android app
+    if: ${{ !contains(github.ref_name, '-beta.') }}
+    needs: e2e-gate
+    uses: ./.github/workflows/android-release.yml
+    with:
+      version: ${{ github.ref_name }}
+    secrets:
+      ANDROID_SIGNING_KEYSTORE_BASE64: ${{ secrets.ANDROID_SIGNING_KEYSTORE_BASE64 }}
+      ANDROID_SIGNING_STORE_PASSWORD: ${{ secrets.ANDROID_SIGNING_STORE_PASSWORD }}
+      ANDROID_SIGNING_KEY_ALIAS: ${{ secrets.ANDROID_SIGNING_KEY_ALIAS }}
+      ANDROID_SIGNING_KEY_PASSWORD: ${{ secrets.ANDROID_SIGNING_KEY_PASSWORD }}
+
   release:
     name: Publish GitHub release
     runs-on: ubuntu-latest
     needs:
       - build
-      - macos-app
+      - android-app
       - e2e-gate
+    # Beta trains skip the signed Android app job above; a skipped `needs`
+    # job would normally skip this one too, so re-gate explicitly. macOS
+    # assets never gate publication: macos-build runs in parallel and
+    # macos-backfill attaches them once they exist.
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.e2e-gate.result == 'success' && (contains(github.ref_name, '-beta.') || needs.android-app.result == 'success') }}
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v4
 
-      - name: Download release artifacts
+      - name: Download Linux release artifacts
         uses: actions/download-artifact@v4
         with:
           path: dist-artifacts
-          pattern: release-*
+          pattern: release-holon-linux-*
+          merge-multiple: true
+
+      - name: Download Android release artifacts
+        if: ${{ !contains(github.ref_name, '-beta.') }}
+        uses: actions/download-artifact@v4
+        with:
+          path: dist-artifacts
+          pattern: release-holon-android
           merge-multiple: true
 
       - name: Validate release version
+        if: ${{ !contains(github.ref_name, '-beta.') }}
         run: |
           set -euo pipefail
           crate_version="$(awk -F '"' '/^version = / { print $2; exit }' Cargo.toml)"
@@ -304,94 +497,215 @@ jobs:
             exit 1
           fi
 
-      - name: Prepare checksums and Homebrew formula
+      - name: Validate beta tag format
+        if: ${{ contains(github.ref_name, '-beta.') }}
+        run: |
+          set -euo pipefail
+          crate_version="$(awk -F '"' '/^version = / { print $2; exit }' Cargo.toml)"
+          tag_version="${GITHUB_REF_NAME#v}"
+          case "$tag_version" in
+            "$crate_version"-beta.*) ;;
+            *)
+              echo "Beta tag $tag_version must be v${crate_version}-beta.<date> (Cargo.toml declares $crate_version)." >&2
+              exit 1
+              ;;
+          esac
+
+      - name: Prepare checksums
         run: |
           set -euo pipefail
           (
             cd dist-artifacts
             rm -f ./*.tar.gz.sha256
-            shasum -a 256 ./*.tar.gz ./*.dmg | sort -k2 > checksums.txt
+            shopt -s nullglob
+            files=(./*.tar.gz ./*.dmg ./*.apk ./*.aab ./*android*.json)
+            if [ "${#files[@]}" -eq 0 ]; then
+              echo "No release artifacts found to checksum." >&2
+              exit 1
+            fi
+            shasum -a 256 "${files[@]}" | sort -k2 > checksums.txt
           )
+
+      - name: Download verified stable release notes
+        if: ${{ !contains(github.ref_name, '-beta.') }}
+        uses: actions/download-artifact@v4
+        with:
+          name: stable-release-notes
+          path: release-notes
+
+      - name: Verify stable release notes before publishing
+        if: ${{ !contains(github.ref_name, '-beta.') }}
+        run: |
+          set -euo pipefail
+          # The E2E gate job generated these notes from this tag's own commit
+          # window and verified them before any build started. Re-check the
+          # downloaded body so the publish step can never upload notes that
+          # belong to another version.
+          bash scripts/release_notes.sh verify \
+            --tag "$GITHUB_REF_NAME" \
+            --sha "$GITHUB_SHA" \
+            --body release-notes/stable-release-notes.md \
+            --previous-tag "$(cat release-notes/previous-tag.txt)" \
+            --previous-body release-notes/previous-body.md
+
+      - name: Prepare beta release notes
+        if: ${{ contains(github.ref_name, '-beta.') }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          prev="$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --limit 1 --json tagName --jq '.[0].tagName')"
+          {
+            echo "Daily beta train build \`${GITHUB_REF_NAME}\` (candidate \`${GITHUB_SHA}\`)."
+            echo
+            echo "Channel contract: beta-channel machines install this prerelease only after the Release E2E attestation and the real-library smoke check both pass. The \`[smoke: ...]\` line below is that smoke marker; \`[smoke: pending]\` means do not upgrade yet."
+            echo
+            echo "## Commits since ${prev}"
+            gh api "repos/${GITHUB_REPOSITORY}/compare/${prev}...${GITHUB_SHA}" \
+              --jq '.commits[:40][] | "- [" + (.sha | .[0:8]) + "] " + (.commit.message | split("\n")[0])'
+            echo
+            echo "[smoke: pending]"
+          } > beta-release-notes.md
+
+      - name: Stage install script as a release asset
+        if: ${{ !contains(github.ref_name, '-beta.') }}
+        run: |
+          set -euo pipefail
+          # The install script and its sha256 are published as release assets
+          # so get.holon.run (and any HOLON_DOWNLOAD_BASE mirror) can host the
+          # exact script shipped with each stable release. Beta trains do not
+          # publish the installer channel.
+          cp install.sh dist-artifacts/install.sh
+          shasum -a 256 dist-artifacts/install.sh > dist-artifacts/install.sh.sha256
+
+      - name: Publish GitHub release
+        if: ${{ !contains(github.ref_name, '-beta.') }}
+        uses: softprops/action-gh-release@v2
+        with:
+          body_path: release-notes/stable-release-notes.md
+          fail_on_unmatched_files: true
+          files: |
+            dist-artifacts/*.tar.gz
+            dist-artifacts/*.apk
+            dist-artifacts/*.aab
+            dist-artifacts/*android*.json
+            dist-artifacts/*android*.sha256
+            dist-artifacts/checksums.txt
+            dist-artifacts/install.sh
+            dist-artifacts/install.sh.sha256
+
+      - name: Resume check for an existing beta prerelease
+        if: ${{ contains(github.ref_name, '-beta.') }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Re-dispatching Release for the same beta tag (an interrupted train)
+          # must be idempotent: the publish step below updates the existing
+          # prerelease in place, replacing same-named assets, instead of
+          # creating a duplicate or failing the resume.
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "existing prerelease for ${GITHUB_REF_NAME}; this run will update it in place (resume)"
+          else
+            echo "no existing prerelease for ${GITHUB_REF_NAME}; creating it"
+          fi
+
+      - name: Publish GitHub beta prerelease
+        if: ${{ contains(github.ref_name, '-beta.') }}
+        uses: softprops/action-gh-release@v2
+        with:
+          body_path: beta-release-notes.md
+          prerelease: true
+          fail_on_unmatched_files: true
+          files: |
+            dist-artifacts/*.tar.gz
+            dist-artifacts/checksums.txt
+
+  macos-backfill:
+    name: Attach macOS assets and finish macOS channels
+    # Runs once the macOS build succeeds. Refreshes checksums.txt (now with
+    # the darwin binaries and stable DMG), attaches the macOS assets to the
+    # already-published GitHub Release, and finishes the macOS-dependent
+    # channels (Homebrew formula). A capacity-cancelled macOS job never blocks
+    # publication: re-run the failed workflow jobs to retry this backfill.
+    needs:
+      - macos-build
+      - release
+    if: ${{ !cancelled() && needs.macos-build.result == 'success' && needs.release.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: backfill-artifacts
+          pattern: release-*
+          merge-multiple: true
+
+      - name: Recompute checksums with macOS assets
+        run: |
+          set -euo pipefail
+          (
+            cd backfill-artifacts
+            rm -f ./*.tar.gz.sha256
+            shopt -s nullglob
+            files=(./*.tar.gz ./*.dmg ./*.apk ./*.aab ./*android*.json)
+            if [ "${#files[@]}" -eq 0 ]; then
+              echo "No release artifacts found to checksum." >&2
+              exit 1
+            fi
+            shasum -a 256 "${files[@]}" | sort -k2 > checksums.txt
+          )
+
+      - name: Upload macOS assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          assets=(
+            backfill-artifacts/holon-darwin-amd64.tar.gz
+            backfill-artifacts/holon-darwin-arm64.tar.gz
+            backfill-artifacts/checksums.txt
+          )
+          if [[ "$GITHUB_REF_NAME" != *-beta.* ]]; then
+            version="${GITHUB_REF_NAME#v}"
+            assets+=(
+              "backfill-artifacts/Holon-${version}.dmg"
+              "backfill-artifacts/Holon-${version}.dmg.sha256"
+              backfill-artifacts/appcast.xml
+            )
+          fi
+          for asset in "${assets[@]}"; do
+            if [ ! -f "${asset}" ]; then
+              echo "Missing backfill asset: ${asset}" >&2
+              exit 1
+            fi
+          done
+          gh release upload "$GITHUB_REF_NAME" "${assets[@]}" \
+            --repo "$GITHUB_REPOSITORY" --clobber
+
+      - name: Generate Homebrew formula
+        if: ${{ !contains(github.ref_name, '-beta.') }}
+        run: |
+          set -euo pipefail
           bash scripts/generate-homebrew-formula.sh \
             "$GITHUB_REF_NAME" \
-            dist-artifacts/checksums.txt \
+            backfill-artifacts/checksums.txt \
             homebrew-tap/Formula/holon.rb
 
       - name: Upload Homebrew formula artifact
+        if: ${{ !contains(github.ref_name, '-beta.') }}
         uses: actions/upload-artifact@v4
         with:
           name: homebrew-formula
           path: homebrew-tap/Formula/holon.rb
           if-no-files-found: error
 
-      - name: Prepare release notes
-        run: |
-          set -euo pipefail
-          cat > release-notes.md <<EOF
-          This release completes the current Agent identity model with canonical detail, rename, recreation, and incarnation-aware surfaces, removes the legacy identity compatibility model after its migration window, adds budget-aware semantic tool projections with recoverable full artifacts and segmented command reads, enables peer invocation of independent agents, adds read-side performance attribution, and strengthens long-lived Agent lifecycle, delivery, timer, workspace, and Web GUI behavior.
-
-          Supported binary assets for this release are Linux amd64, macOS amd64, and macOS arm64. The macOS app DMG is a universal binary supporting both x86_64 and arm64. The Linux amd64 binary supports Ubuntu 22.04 or newer (glibc 2.35 or newer).
-
-          ## Changes
-
-          - Add canonical Agent detail and rename surfaces across HTTP, CLI, native tools, and the Web GUI ([#2842](https://github.com/holon-run/holon/pull/2842), [#2843](https://github.com/holon-run/holon/pull/2843), [#2844](https://github.com/holon-run/holon/pull/2844), [#2846](https://github.com/holon-run/holon/pull/2846)).
-          - Make fully deleted Agent IDs safely recreatable as new incarnations and expose incarnation state in the Web GUI ([#2851](https://github.com/holon-run/holon/pull/2851), [#2855](https://github.com/holon-run/holon/pull/2855)).
-          - Remove the legacy Agent identity model after the v0.38.0 migration bridge, while retaining stable upgrade and typed-error boundaries ([#2856](https://github.com/holon-run/holon/pull/2856)).
-          - Strengthen Agent and WorkItem lifecycle behavior with pre-delivery turn sampling, deeper WorkItem-scoped history, and detached WorkItem completion support ([#2845](https://github.com/holon-run/holon/pull/2845), [#2848](https://github.com/holon-run/holon/pull/2848), [#2854](https://github.com/holon-run/holon/pull/2854)).
-          - Harden Agent workspace handling by rejecting symlinked homes during deletion and initializing an explicit agent-local temporary directory ([#2839](https://github.com/holon-run/holon/pull/2839), [#2849](https://github.com/holon-run/holon/pull/2849)).
-          - Return canonical workspace URIs from ViewImage for Web GUI consumption and add crates.io publishing to the release pipeline ([#2836](https://github.com/holon-run/holon/pull/2836), [#2853](https://github.com/holon-run/holon/pull/2853)).
-          - Preserve semantic tool results under projection budgets: queue and history projections keep identity, scheduling state, and omission counts, MemoryGet restores real message and command artifacts with explicit incompleteness marking, and command results support segmented recovery ([#2898](https://github.com/holon-run/holon/pull/2898)).
-          - Allow independent agents to invoke each other as peers ([#2868](https://github.com/holon-run/holon/pull/2868)).
-          - Add read-side performance attribution for runtime read paths ([#2889](https://github.com/holon-run/holon/pull/2889)).
-          - Make the projection gate capacity configurable and honor Retry-After responses in the Web GUI ([#2862](https://github.com/holon-run/holon/pull/2862)).
-          - Bind existing invocations to delivery execution and isolate delivery execution identities ([#2878](https://github.com/holon-run/holon/pull/2878), [#2885](https://github.com/holon-run/holon/pull/2885)).
-          - Bound timer wake admission and activate timer-only owners during startup recovery ([#2894](https://github.com/holon-run/holon/pull/2894), [#2897](https://github.com/holon-run/holon/pull/2897)).
-          - Improve runtime database reliability by preserving SQLite WAL sidecars and stabilizing sidecar FD inspection, skipping redundant scans when identities are unchanged ([#2867](https://github.com/holon-run/holon/pull/2867), [#2890](https://github.com/holon-run/holon/pull/2890), [#2892](https://github.com/holon-run/holon/pull/2892)).
-          - Scope wait-condition loads to a single agent instead of full-table scans ([#2891](https://github.com/holon-run/holon/pull/2891)).
-          - Show agent display names in the sidebar with two-line rows and summarized work objectives, and restore the rename button via rename eligibility reporting ([#2872](https://github.com/holon-run/holon/pull/2872), [#2886](https://github.com/holon-run/holon/pull/2886), [#2893](https://github.com/holon-run/holon/pull/2893)).
-          - Stop the current turn from the Web GUI chat composer ([#2869](https://github.com/holon-run/holon/pull/2869)).
-          - Remove periodic work item progress reminders ([#2879](https://github.com/holon-run/holon/pull/2879)).
-          - Improve Chinese PDF generation guidance and clarify delivery, skills, and docs guidance ([#2870](https://github.com/holon-run/holon/pull/2870), [#2871](https://github.com/holon-run/holon/pull/2871)).
-          - Make real-daemon Web E2E self-contained with a stub provider, run it on schedule and dispatch only, and refresh the models.dev snapshot and artifact ([#2880](https://github.com/holon-run/holon/pull/2880), [#2882](https://github.com/holon-run/holon/pull/2882), [#2884](https://github.com/holon-run/holon/pull/2884)).
-
-          ## Install
-
-          Homebrew:
-
-          \`\`\`bash
-          brew tap holon-run/tap
-          brew install holon
-          \`\`\`
-
-          Direct binary:
-
-          \`\`\`bash
-          curl -L "https://github.com/holon-run/holon/releases/download/${GITHUB_REF_NAME}/holon-linux-amd64.tar.gz" | tar -xz
-          chmod +x holon
-          ./holon --help
-          \`\`\`
-
-          Replace \`holon-linux-amd64.tar.gz\` with \`holon-darwin-amd64.tar.gz\` or \`holon-darwin-arm64.tar.gz\` on macOS.
-
-          Docker:
-
-          \`\`\`bash
-          docker pull ghcr.io/holon-run/holon:${GITHUB_REF_NAME#v}
-          \`\`\`
-          EOF
-
-      - name: Publish GitHub release
-        uses: softprops/action-gh-release@v2
-        with:
-          body_path: release-notes.md
-          files: |
-            dist-artifacts/*.tar.gz
-            dist-artifacts/*.dmg
-            dist-artifacts/*.dmg.sha256
-            dist-artifacts/appcast.xml
-            dist-artifacts/checksums.txt
-
       - name: Push Homebrew formula
+        if: ${{ !contains(github.ref_name, '-beta.') }}
         env:
           HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
         run: |
@@ -417,9 +731,142 @@ jobs:
           git commit -m "Update Holon formula for ${GITHUB_REF_NAME}"
           git push origin main
 
+  npm:
+    name: Publish npm platform packages
+    runs-on: ubuntu-latest
+    needs:
+      - build
+      - macos-build
+      - e2e-gate
+    # npm is a macOS-inclusive channel (the meta package pins the darwin
+    # platform packages), so it publishes once macos-build has produced every
+    # release artifact; it never gates the GitHub Release / container / smoke
+    # chain (the release job does not need this job). Beta trains never
+    # publish npm: stable tags publish the meta and platform packages at
+    # `latest`.
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.macos-build.result == 'success' && needs.e2e-gate.result == 'success' && !contains(github.ref_name, '-beta.') }}
+    permissions:
+      contents: read
+      # npm trusted publishing: exchange the GitHub Actions OIDC identity for
+      # a short-lived registry token (no stored npm secrets).
+      id-token: write
+    steps:
+      - name: Check out release ref
+        uses: actions/checkout@v4
+
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist-artifacts
+          pattern: release-*
+          merge-multiple: true
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.1'
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Validate stable version and stamp npm package versions
+        run: |
+          set -euo pipefail
+          crate_version="$(awk -F '"' '/^version = / { print $2; exit }' Cargo.toml)"
+          tag_version="${GITHUB_REF_NAME#v}"
+          if [ "$crate_version" != "$tag_version" ]; then
+            echo "Cargo.toml version ($crate_version) must match stable tag version ($tag_version)." >&2
+            exit 1
+          fi
+          node packages/npm/scripts/stamp-version.mjs "$tag_version"
+
+      - name: Materialize platform binaries from release archives
+        run: |
+          set -euo pipefail
+          materialize() {
+            asset="$1"; pkg_dir="$2"
+            tmpdir="$(mktemp -d)"
+            tar -xzf "dist-artifacts/${asset}.tar.gz" -C "$tmpdir"
+            test -f "$tmpdir/holon"
+            mkdir -p "$pkg_dir/bin" "$pkg_dir/agent_templates"
+            cp "$tmpdir/holon" "$pkg_dir/bin/holon"
+            chmod 0755 "$pkg_dir/bin/holon"
+            cp -R "$tmpdir/agent_templates/github-solver" "$pkg_dir/agent_templates/"
+          }
+          materialize holon-linux-amd64 packages/npm/holon-linux-x64-gnu
+          materialize holon-darwin-amd64 packages/npm/holon-darwin-x64
+          materialize holon-darwin-arm64 packages/npm/holon-darwin-arm64
+          test -x packages/npm/holon-linux-x64-gnu/bin/holon
+          test -x packages/npm/holon-darwin-x64/bin/holon
+          test -x packages/npm/holon-darwin-arm64/bin/holon
+
+      - name: Verify npm package shapes and scope allowlist
+        run: |
+          set -euo pipefail
+          node packages/npm/scripts/verify-packages.mjs "${GITHUB_REF_NAME#v}"
+
+      - name: Publish platform packages and the meta package
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          publish() {
+            pkg_dir="$1"; pkg_name="$2"
+            if npm view "${pkg_name}@${version}" version >/dev/null 2>&1; then
+              echo "${pkg_name}@${version} is already on the registry; skipping (idempotent re-run)."
+              return 0
+            fi
+            (cd "$pkg_dir" && npm publish --provenance --access public)
+          }
+          # Platform packages first so the meta package's optionalDependencies
+          # resolve on the registry from the moment the meta package appears.
+          publish packages/npm/holon-darwin-arm64 @holon-run/holon-darwin-arm64
+          publish packages/npm/holon-darwin-x64 @holon-run/holon-darwin-x64
+          publish packages/npm/holon-linux-x64-gnu @holon-run/holon-linux-x64-gnu
+          publish packages/npm/holon @holon-run/holon
+
+      - name: Verify the published npm release
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          # npm registry reads can lag behind a successful publish; retry bounded.
+          ATTEMPTS=12
+          DELAY=10
+          view_with_retry() {
+            pkg="$1"; shift
+            attempt=1
+            while true; do
+              if npm view "$pkg" "$@"; then
+                return 0
+              fi
+              if [ "$attempt" -ge "$ATTEMPTS" ]; then
+                echo "npm view ${pkg} $* failed after ${ATTEMPTS} attempts; expected ${version}." >&2
+                return 1
+              fi
+              echo "npm view ${pkg} $* failed (attempt ${attempt}/${ATTEMPTS}); retrying in ${DELAY}s." >&2
+              attempt=$((attempt + 1))
+              sleep "$DELAY"
+            done
+          }
+          view_with_retry "@holon-run/holon@${version}" version
+          latest="$(view_with_retry @holon-run/holon dist-tags.latest)"
+          if [ "$latest" != "$version" ]; then
+            echo "npm dist-tag latest is ${latest}; expected ${version}." >&2
+            exit 1
+          fi
+          if attestations="$(view_with_retry "@holon-run/holon@${version}" attestations --json)"; then
+            if [ -z "$attestations" ] || [ "$attestations" = "null" ]; then
+              echo "::warning::no provenance attestations visible for @holon-run/holon@${version}"
+            else
+              echo "provenance attestations: ${attestations}"
+            fi
+          else
+            echo "::warning::provenance attestations unavailable for @holon-run/holon@${version}"
+          fi
+
   smoke:
     name: Smoke published release
     needs: release
+    # Beta trains skip the signed app jobs upstream; a skipped `needs` job
+    # would normally skip this one too, so re-gate explicitly.
+    if: ${{ !cancelled() && needs.release.result == 'success' }}
     uses: ./.github/workflows/release-smoke.yml
     with:
       version: ${{ github.ref_name }}
@@ -432,10 +879,16 @@ jobs:
     needs:
       - release
       - e2e-gate
+    # Same re-gating as above so the beta train still publishes its image.
+    if: ${{ !cancelled() && needs.release.result == 'success' && needs.e2e-gate.result == 'success' }}
     permissions:
       contents: read
       packages: write
     steps:
+      - name: Check out release source for promotion rebuild
+        if: ${{ needs.e2e-gate.outputs.promotion_source_tag != '' }}
+        uses: actions/checkout@v4
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
 
@@ -447,44 +900,52 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Promote verified candidate image
+        if: ${{ needs.e2e-gate.outputs.promotion_source_tag == '' }}
         env:
           SOURCE_IMAGE: ${{ needs.e2e-gate.outputs.candidate_image }}
         run: |
           set -euo pipefail
           repository="$(printf '%s' "ghcr.io/${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
           version="${GITHUB_REF_NAME#v}"
-          docker buildx imagetools create \
-            --tag "${repository}:${version}" \
-            --tag "${repository}:latest" \
-            "${SOURCE_IMAGE}"
-
-  publish-crate:
-    name: Publish crate to crates.io
-    runs-on: ubuntu-latest
-    needs: release
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Validate crate version matches tag
-        run: |
-          set -euo pipefail
-          crate_version="$(awk -F '"' '/^version = / { print $2; exit }' Cargo.toml)"
-          tag_version="${GITHUB_REF_NAME#v}"
-          if [ "$crate_version" != "$tag_version" ]; then
-            echo "Cargo.toml version ($crate_version) must match tag version ($tag_version)." >&2
-            exit 1
+          channel_tags=(latest)
+          if [[ "$GITHUB_REF_NAME" == *-beta.* ]]; then
+            # Beta trains update the rolling `beta` tag and never move `latest`.
+            channel_tags=(beta)
           fi
+          args=(--tag "${repository}:${version}")
+          for channel in "${channel_tags[@]}"; do
+            args+=(--tag "${repository}:${channel}")
+          done
+          docker buildx imagetools create "${args[@]}" "${SOURCE_IMAGE}"
 
-      - name: Publish to crates.io
+      - name: Prepare promotion rebuild context
+        if: ${{ needs.e2e-gate.outputs.promotion_source_tag != '' }}
+        run: python3 scripts/prepare-identified-docker-context.py --destination "$RUNNER_TEMP/holon-promotion"
+
+      - name: Rebuild and verify promoted stable container
+        if: ${{ needs.e2e-gate.outputs.promotion_source_tag != '' }}
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          PROMOTION_SOURCE_TAG: ${{ needs.e2e-gate.outputs.promotion_source_tag }}
         run: |
           set -euo pipefail
-          if [ -z "${CARGO_REGISTRY_TOKEN}" ]; then
-            echo "CARGO_REGISTRY_TOKEN is not configured; skipping crates.io publish."
-            exit 0
-          fi
-          cargo publish --locked
+          repository="$(printf '%s' "ghcr.io/${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          version="${GITHUB_REF_NAME#v}"
+          image="${repository}:${version}"
+          echo "Promoting ${PROMOTION_SOURCE_TAG} (${GITHUB_SHA}) to stable container ${image}"
+          docker buildx build \
+            --load \
+            --platform linux/amd64 \
+            --file "${RUNNER_TEMP}/holon-promotion/Dockerfile" \
+            --build-arg "OCI_VERSION=${GITHUB_REF_NAME}" \
+            --build-arg "OCI_REVISION=${GITHUB_SHA}" \
+            --build-arg "OCI_SOURCE=https://github.com/${GITHUB_REPOSITORY}" \
+            --build-arg "HOLON_PKG_VERSION_OVERRIDE=${GITHUB_REF_NAME}" \
+            --cache-from type=gha,scope=holon-docker \
+            --tag "${image}" \
+            "${RUNNER_TEMP}/holon-promotion/context"
+          # The beta candidate image bakes the beta tag into the binary; rebuild
+          # the same commit with the stable identity and smoke it before
+          # publishing the channel tags.
+          scripts/docker-smoke.sh "${image}" "${version}"
+          docker push "${image}"
+          docker buildx imagetools create --tag "${repository}:latest" "${image}"

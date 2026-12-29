@@ -18,6 +18,11 @@ Prefer one decision per file. Keep each note short and focused:
 
 Current decision notes:
 
+- [GitHub Copilot OAuth Login Boundary](./github-copilot-oauth-login.md)
+- [Web Agent Creation Feedback Boundary](./web-agent-creation-feedback.md)
+- [Core Protocol And Transition Navigation Boundary](./core-transition-navigation-boundary.md)
+- [Android Release Signing And Cadence](./android-release-signing-and-cadence.md)
+- [Workspace Test Migration Script Boundary](./workspace-test-migration-script-boundary.md)
 - [001 Anthropic Compatibility](./001-anthropic-compatibility.md)
 - [002 Context V1 And Compaction](./002-context-v1-and-compaction.md)
 - [003 Background Task V1](./003-background-task-v1.md)
@@ -120,3 +125,6 @@ Current decision notes:
 - [125 Agent Id Reincarnation Same Row](./125-agent-id-reincarnation-same-row.md)
 - [126 Current-Run Abort Modes](./126-current-run-abort-modes.md)
 - [128 Durable Wait Obligation Selection](./128-durable-wait-obligation-selection.md)
+- [129 Linux Jemalloc And Tokio Worker Cap](./129-linux-jemalloc-and-worker-cap.md)
+- [130 Lifecycle Delivery Recovery Follows The Canonical Root](./130-lifecycle-delivery-recovery-follows-canonical-root.md)
+- [Inbox Webhook Degraded Status Remains Retryable](./webhook-degraded-status-remains-retryable.md)

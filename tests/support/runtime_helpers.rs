@@ -20,6 +20,24 @@ use tokio::time::sleep;
 // Import from parent mod.rs
 use super::{eventually, eventually_async, TestConfigBuilder};
 
+pub async fn ready_agent_summary(
+    runtime: &RuntimeHandle,
+) -> Result<holon::runtime::OwnedAgentSummaryRead> {
+    let deadline = tokio::time::Instant::now() + StdDuration::from_secs(3);
+    loop {
+        match tokio::time::timeout_at(deadline, runtime.agent_summary()).await? {
+            Ok(summary) => return Ok(summary),
+            Err(error)
+                if error.is::<holon::runtime_db::RuntimeDbRetryableError>()
+                    && holon::runtime_error::describe_runtime_error(&error).retryable =>
+            {
+                sleep(StdDuration::from_millis(20)).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 /// Parse a tool result content as JSON value
 pub fn parse_tool_result_value(result: &ToolResult) -> Result<serde_json::Value> {
     Ok(serde_json::from_str(&result.content_text()?)?)
@@ -177,12 +195,29 @@ pub fn git(path: &Path, args: &[&str]) -> Result<String> {
 
 /// Initialize a git repository in the given directory
 pub fn init_git_repo(path: &Path) -> Result<String> {
+    // `git init` is idempotent, so a mistaken call on a real checkout would
+    // rewrite its user identity, overwrite README.md, and add a stray commit.
+    if path.join(".git").exists() {
+        anyhow::bail!(
+            "init_git_repo refuses to reuse an existing git repository at {}",
+            path.display()
+        );
+    }
     git(path, &["init"])?;
-    git(path, &["config", "user.email", "holon@example.com"])?;
-    git(path, &["config", "user.name", "Holon Test"])?;
     std::fs::write(path.join("README.md"), "holon\n")?;
     git(path, &["add", "README.md"])?;
-    git(path, &["commit", "-m", "init"])?;
+    git(
+        path,
+        &[
+            "-c",
+            "user.name=Holon Test",
+            "-c",
+            "user.email=holon@example.com",
+            "commit",
+            "-m",
+            "init",
+        ],
+    )?;
     git(path, &["rev-parse", "--abbrev-ref", "HEAD"])
 }
 

@@ -10,7 +10,9 @@
 use serde::Serialize;
 use serde_json::Value;
 
-const HTTP_SOURCE_PATH: &str = "src/http/mod.rs";
+// Do not scan the management-only queue-degraded router. It reuses existing
+// endpoints; its reduced surface is exercised by the real-daemon tests.
+const HTTP_SOURCE_PATH: &str = "crates/holon-http-api/src/http/mod.rs";
 const SNAPSHOT_PATH: &str = "tests/snapshots/http_route_inventory.json";
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -25,9 +27,15 @@ fn is_openapi_route(route: &HttpRoute) -> bool {
         route.handler.as_str(),
         "web_or_not_found_handler"
             | "start_oidc_login"
+            | "start_native_oidc_login"
             | "complete_oidc_login"
             | "exchange_session"
             | "logout"
+            // #4713: the top-level `/health` liveness probe and the
+            // pre-recovery startup probe routes are deliberately outside the
+            // `/api` control-plane OpenAPI contract.
+            | "health"
+            | "startup_status"
     )
 }
 
@@ -93,7 +101,7 @@ fn render_live_inventory() -> String {
             route
         })
         .collect();
-    assert_eq!(routes.len(), 118, "unexpected parsed HTTP route count");
+    assert_eq!(routes.len(), 249, "unexpected parsed HTTP route count");
 
     let openapi = holon::openapi::generate_openapi_json();
     let mut entries = Vec::new();
@@ -119,7 +127,7 @@ fn parse_axum_routes(source: &str) -> Vec<HttpRoute> {
         let call_start = offset + relative_start + ".route(".len();
         let call_end = balanced_call_end(source, call_start)
             .unwrap_or_else(|| panic!("unterminated .route(...) call near byte {call_start}"));
-        routes.push(parse_route_call(&source[call_start..call_end]));
+        routes.extend(parse_route_call(&source[call_start..call_end]));
         offset = call_end;
     }
     routes.sort();
@@ -158,12 +166,16 @@ fn balanced_call_end(source: &str, start: usize) -> Option<usize> {
     None
 }
 
-fn parse_route_call(call: &str) -> HttpRoute {
+fn parse_route_call(call: &str) -> Vec<HttpRoute> {
     let (path, after_path) = parse_first_string(call);
     let call_tail = after_path.trim_start_matches(|ch: char| ch == ',' || ch.is_whitespace());
+    let mut routes = Vec::new();
     for method in ["delete", "get", "patch", "post", "put"] {
         let prefix = format!("{method}(");
         if let Some(handler_start) = call_tail.find(&prefix) {
+            if handler_start != 0 && !call_tail[..handler_start].ends_with('.') {
+                continue;
+            }
             let handler_start = handler_start + prefix.len();
             let handler_end = call_tail[handler_start..]
                 .find(')')
@@ -177,14 +189,15 @@ fn parse_route_call(call: &str) -> HttpRoute {
                 .next()
                 .unwrap_or_else(|| panic!("empty handler name for route {path}"))
                 .to_string();
-            return HttpRoute {
+            routes.push(HttpRoute {
                 method: method.to_string(),
-                path,
+                path: path.clone(),
                 handler,
-            };
+            });
         }
     }
-    panic!("unsupported route call: {call}");
+    assert!(!routes.is_empty(), "unsupported route call: {call}");
+    routes
 }
 
 fn parse_first_string(call: &str) -> (String, &str) {

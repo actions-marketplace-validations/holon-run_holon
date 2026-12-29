@@ -1,0 +1,141 @@
+name: Android Play internal testing
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Unpublished Internal candidate version newer than Cargo.toml (for example v0.64.2).'
+        required: true
+        type: string
+      status:
+        description: 'draft saves a release; completed makes it available to internal testers only.'
+        required: true
+        default: draft
+        type: choice
+        options:
+          - draft
+          - completed
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-play-upload
+  cancel-in-progress: false
+
+jobs:
+  upload:
+    name: Upload signed AAB to internal testing
+    # Never expose Play credentials to PRs or arbitrary branch code.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check upload credentials
+        env:
+          PLAY_CREDENTIALS: ${{ secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON }}
+          RELEASE_STATUS: ${{ inputs.status }}
+        run: |
+          case "$RELEASE_STATUS" in
+            draft|completed) ;;
+            *) echo 'Only draft or completed internal releases are allowed.' >&2; exit 1 ;;
+          esac
+          test -n "$PLAY_CREDENTIALS" || {
+            echo 'Configure GOOGLE_PLAY_SERVICE_ACCOUNT_JSON before uploading.' >&2
+            exit 1
+          }
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Prepare Internal candidate version
+        id: candidate
+        env:
+          VERSION_INPUT: ${{ inputs.version }}
+        run: python3 scripts/android-play-alpha.py prepare "$VERSION_INPUT" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+
+      - name: Install Android SDK packages
+        run: sdkmanager "platform-tools" "platforms;android-36" "build-tools;36.0.0"
+
+      - name: Build and verify signed Internal candidate
+        env:
+          VERSION_NAME: ${{ steps.candidate.outputs.version_name }}
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_SIGNING_KEYSTORE_BASE64 }}
+          HOLON_ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_SIGNING_STORE_PASSWORD }}
+          HOLON_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_SIGNING_KEY_ALIAS }}
+          HOLON_ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_SIGNING_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          export HOLON_ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/holon-release.jks"
+          trap 'rm -f "$HOLON_ANDROID_KEYSTORE_PATH"' EXIT
+          test -n "$KEYSTORE_BASE64" || { echo 'Android signing keystore secret is missing.' >&2; exit 1; }
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$HOLON_ANDROID_KEYSTORE_PATH"
+          unset KEYSTORE_BASE64
+          bash scripts/test-android-release-version.sh
+          bash scripts/test-android-release-packaging.sh
+          python3 scripts/test-android-release-channels.py
+          bash scripts/package-android-release.sh "$VERSION_NAME"
+
+      - name: Preserve verified Internal candidate
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-internal-${{ steps.candidate.outputs.version_name }}
+          path: dist/android/holon-android-*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Set upload outputs
+        id: bundle
+        env:
+          VERSION_NAME: ${{ steps.candidate.outputs.version_name }}
+          VERSION_CODE: ${{ steps.candidate.outputs.version_code }}
+        run: |
+          set -euo pipefail
+          asset="holon-android-v$VERSION_NAME"
+          test -f "dist/android/$asset.aab"
+          {
+            echo "path=dist/android/$asset.aab"
+            echo "name=$asset"
+            echo "version_code=$VERSION_CODE"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Upload to Google Play internal testing
+        uses: r0adkll/upload-google-play@e738b9dd8f2476ea806d921b64aacd24f34515a5 # v1
+        with:
+          serviceAccountJsonPlainText: ${{ secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON }}
+          packageName: run.holon.android
+          releaseFiles: ${{ steps.bundle.outputs.path }}
+          releaseName: ${{ steps.bundle.outputs.name }}
+          tracks: internal
+          status: ${{ inputs.status }}
+
+      - name: Record internal release
+        env:
+          CANDIDATE_NAME: ${{ steps.bundle.outputs.name }}
+          VERSION_CODE: ${{ steps.bundle.outputs.version_code }}
+          RELEASE_STATUS: ${{ inputs.status }}
+        run: |
+          {
+            echo '## Google Play internal testing'
+            echo "- Package: run.holon.android"
+            echo "- Candidate: $CANDIDATE_NAME"
+            echo "- versionCode: $VERSION_CODE"
+            echo "- Track: internal"
+            echo "- Status: $RELEASE_STATUS"
+            echo 'No production release was requested.'
+          } >> "$GITHUB_STEP_SUMMARY"

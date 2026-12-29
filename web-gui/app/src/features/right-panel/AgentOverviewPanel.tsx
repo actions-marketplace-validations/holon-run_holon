@@ -1,13 +1,39 @@
 import { useMemo, useState } from "react";
-import { Check, Inbox, Loader2, Pencil, Play, Square, Trash2, X } from "lucide-react";
+import {
+  CalendarClock,
+  Check,
+  ChevronRight,
+  Inbox,
+  Loader2,
+  MoreHorizontal,
+  Pencil,
+  Play,
+  Repeat2,
+  Square,
+  Timer,
+  Trash2,
+  X,
+} from "lucide-react";
 import type React from "react";
 
+import { MarkdownContent } from "../../components/MarkdownContent";
 import { EmptyState } from "../../components/ui/EmptyState";
-import { StatusBadge } from "../../components/ui/StatusChip";
+import { AgentStatusIndicator, StatusBadge } from "../../components/ui/StatusChip";
+import { deriveAgentDisplayStatus } from "../../runtime/agent-status";
 import { agentRenameErrorKey, isAgentRenameable, validateAgentDisplayName } from "./agent-rename";
-import { compactModelRouteDisplay } from "../../lib/model-route-ref";
+import { ObjectDetailRefreshFeedback } from "./ObjectDetailRefreshFeedback";
+import { formatAgentDriverDisplay, formatAgentModelDisplay } from "../../lib/agent-runtime-display";
 import { ToolExecutionContent } from "./ToolExecutionRenderers";
-import type { AgentSummary, AgentControlAction, AgentDeletionStatus, SkillCatalogEntry, SkillCatalogState, TaskSummary, ToolExecutionDetailState, WorkItemDetailState, WorkItemSummary } from "../../runtime/types";
+import { AgentTasksPanel } from "./AgentTasksPanel";
+import { TimerContentEditor, timerContentValues, timerDisplayName, type TimerContentPatch } from "./TimerContentEditor";
+import { AgentWorkItemsPanel } from "./AgentWorkItemsPanel";
+import { AgentConnectorsOverviewSection } from "./AgentConnectorManagerPanel";
+import { AgentWebhooksOverviewSection } from "./AgentWebhookManagerPanel";
+import { RuntimeHttpError } from "../../runtime/client";
+import { useRuntimeStore } from "../../runtime/runtime-store";
+import { isAgentHomeWorkspace } from "./RightSidePanel";
+import type { AgentSummary, AgentControlAction, AgentDeletionStatus, RuntimeConnection, SkillCatalogEntry, SkillCatalogState, TaskSummary, TaskTargetRef, ToolExecutionDetailState, WorkItemDetailState, WorkItemSummary } from "../../runtime/types";
+import type { components } from "../../runtime/generated/openapi";
 import { useTranslation } from "react-i18next";
 import i18next from "i18next";
 
@@ -18,17 +44,27 @@ interface AgentOverviewPanelProps {
   availableSkillCatalog?: SkillCatalogState;
   skillCatalogLoading?: boolean;
   skillCatalogError?: string;
-  onLoadWorkItemDetail: (workItemId: string) => void;
   onOpenWorkItemDetail: (workItem: WorkItemSummary) => void;
   onOpenTask: (task: TaskSummary) => void;
+  onOpenConversation?: (target: TaskTargetRef) => void;
   onRefreshAgentSkills: () => void;
-  onDisableAgentSkill: (name: string) => void;
+  onDisableAgentSkill?: (name: string) => void;
   onOpenSkill: (skillId: string) => void;
   onOpenSkillManager: () => void;
-  onBrowseFiles: (workspaceId: string, executionRootId?: string) => void;
+  connection?: RuntimeConnection;
+  onOpenConnectorManager?: () => void;
+  onOpenWebhookManager?: () => void;
+  onOpenConnectorSettings?: () => void;
+  onBrowseFiles: (location: import("../../runtime/types").WorkspaceFileLocation) => void;
   onControlAgent?: (action: AgentControlAction) => Promise<void>;
-  onDeleteAgent?: (cascadePrivateChildren: boolean) => Promise<void>;
+  onDeleteAgent?: () => Promise<void>;
   onRenameAgent?: (name: string) => Promise<void>;
+}
+
+function cleanSkillDescription(description: string | undefined): string | undefined {
+  const trimmed = description?.trim();
+  if (!trimmed || /^[>|][+-]?$/.test(trimmed)) return undefined;
+  return trimmed;
 }
 
 function AgentSkillItem({
@@ -39,7 +75,7 @@ function AgentSkillItem({
 }: {
   skill: SkillCatalogEntry;
   disabled?: boolean;
-  onDisable: (name: string) => void;
+  onDisable?: (name: string) => void;
   onOpen: (skillId: string) => void;
 }) {
   const { t } = useTranslation();
@@ -49,11 +85,11 @@ function AgentSkillItem({
       <button type="button" className="agent-skill-open" onClick={() => onOpen(skill.skillId)}>
         <div className="inspector-list-head">
           <strong>{skill.name}</strong>
-          <StatusBadge className="state-chip" kind="connection" value={skill.scope} />
+          <StatusBadge className="state-chip" kind="connection" value={skill.scope} showLabel />
         </div>
-        <small>{skill.description || skill.path || skill.name}</small>
+        <small>{cleanSkillDescription(skill.description) || skill.path || skill.name}</small>
       </button>
-      {canDisable ? (
+      {canDisable && onDisable ? (
         <div className="agent-skill-row-actions">
           <button type="button" disabled={disabled} onClick={() => onDisable(skill.name)}>
             {t("rightPanel.disable")}
@@ -71,22 +107,265 @@ function ManageAgentSkillItem({
 }: {
   skill: SkillCatalogEntry;
   disabled?: boolean;
-  onEnable: (name: string) => void;
+  onEnable?: (name: string) => void;
 }) {
   const { t } = useTranslation();
   return (
     <li>
       <div className="inspector-list-head">
         <strong>{skill.name}</strong>
-        <StatusBadge className="state-chip" kind="connection" value={skill.scope} />
+        <StatusBadge className="state-chip" kind="connection" value={skill.scope} showLabel />
       </div>
-      <small>{skill.description || skill.skillId}</small>
-      <div className="agent-skill-row-actions">
-        <button type="button" disabled={disabled} onClick={() => onEnable(skill.name)}>
-          {t("rightPanel.enable")}
-        </button>
-      </div>
+      <small>{cleanSkillDescription(skill.description) || skill.skillId}</small>
+      {onEnable ? (
+        <div className="agent-skill-row-actions">
+          <button type="button" disabled={disabled} onClick={() => onEnable(skill.name)}>
+            {t("rightPanel.enable")}
+          </button>
+        </div>
+      ) : null}
     </li>
+  );
+}
+
+type TimerRecord = components["schemas"]["TimerRecord"];
+type TimerAction = Parameters<ReturnType<typeof useRuntimeStore.getState>["controlAgentTimer"]>[2];
+
+function formatTimerDuration(milliseconds: number, locale: string): string {
+  const [size, unit] = ([[3_600_000, "hour"], [60_000, "minute"], [1_000, "second"]] as const)
+    .find(([size]) => milliseconds >= size && milliseconds % size === 0) ?? [1, "millisecond"];
+  return new Intl.NumberFormat(locale, { style: "unit", unit, unitDisplay: "long" }).format(milliseconds / size);
+}
+
+function formatTimerDate(value: string | null, locale: string, timezone?: string): string | null {
+  if (!value) return null;
+  try {
+    return new Date(value).toLocaleString(locale, {
+      year: "numeric",
+      month: "short",
+      day: "numeric",
+      hour: "numeric",
+      minute: "2-digit",
+      timeZoneName: "short",
+      ...(timezone ? { timeZone: timezone } : {}),
+    });
+  } catch {
+    return new Date(value).toLocaleString();
+  }
+}
+
+function isControllableTimer(timer: TimerRecord) {
+  return timer.status === "active" || timer.status === "paused";
+}
+
+function TimerRow({
+  timer,
+  disabled,
+  pendingAction,
+  onAction,
+  onSave,
+}: {
+  timer: TimerRecord;
+  disabled: boolean;
+  pendingAction?: TimerAction | "edit";
+  onAction?: (action: TimerAction) => void;
+  onSave?: (patch: TimerContentPatch) => Promise<boolean>;
+}) {
+  const { t, i18n } = useTranslation();
+  const locale = i18n.resolvedLanguage ?? i18n.language;
+  const [expanded, setExpanded] = useState(false);
+  const [actionsOpen, setActionsOpen] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const paused = timer.status === "paused";
+  const calendar = timer.calendar;
+  const timerType = calendar
+    ? t("rightPanel.timerTypeCron")
+    : timer.interval_ms
+      ? t("rightPanel.timerTypeInterval")
+      : t("rightPanel.timerTypeOneTime");
+  const schedule = calendar
+    ? `${calendar.expression} · ${calendar.timezone}`
+    : timer.interval_ms
+      ? t("rightPanel.timerInterval", { value: formatTimerDuration(timer.interval_ms, locale) })
+      : t("rightPanel.timerRelative", { value: formatTimerDuration(timer.duration_ms, locale) });
+  const ScheduleIcon = calendar ? CalendarClock : timer.interval_ms ? Repeat2 : Timer;
+  const nextFire = formatTimerDate(timer.next_fire_at, locale, calendar?.timezone);
+  const lastFired = formatTimerDate(timer.last_fired_at, locale, calendar?.timezone);
+  const displayName = timerDisplayName(timer);
+  const { instruction } = timerContentValues(timer);
+
+  return (
+    <article className={`agent-timer-row${onAction ? "" : " is-history"}`} aria-busy={pendingAction ? true : undefined}>
+      <div className="agent-timer-summary">
+        <button type="button" className="agent-timer-heading" aria-expanded={expanded}
+          onClick={() => setExpanded(!expanded)}>
+          <ChevronRight size={14} aria-hidden="true" />
+          <strong title={displayName}>{displayName}</strong>
+        </button>
+        {onAction ? (
+          <div className="agent-timer-controls">
+            <button type="button" role="switch" className="agent-timer-switch" aria-checked={!paused}
+              aria-label={t("rightPanel.timerEnabled", { name: displayName })}
+              title={t(paused ? "rightPanel.resumeTimer" : "rightPanel.pauseTimer")}
+              disabled={disabled} onClick={() => onAction(paused ? "resume" : "pause")} />
+            <button type="button" className="agent-timer-more" aria-expanded={actionsOpen}
+              aria-label={t("rightPanel.timerMoreActions", { name: displayName })}
+              disabled={disabled} onClick={() => setActionsOpen(!actionsOpen)}>
+              <MoreHorizontal size={17} aria-hidden="true" />
+            </button>
+          </div>
+        ) : <StatusBadge className="state-chip" kind="task" value={timer.status} showLabel />}
+      </div>
+      <div className="agent-timer-schedule" title={timerType}>
+        <ScheduleIcon size={13} aria-hidden="true" />
+        <span className="sr-only">{timerType}</span>
+        <span>{schedule}</span>
+      </div>
+      {onAction ? (
+        <div className="agent-timer-next" aria-live="polite">
+          {paused ? t("rightPanel.timerPaused") : <>
+            <span>{t("rightPanel.timerNextRun")}</span>{" "}
+            <strong>{nextFire ? <time dateTime={timer.next_fire_at ?? undefined}>{nextFire}</time> : "—"}</strong>
+          </>}
+        </div>
+      ) : null}
+      {expanded ? (
+        <div className="agent-timer-details">
+          <dl className="agent-timer-meta">
+            <div>
+              <dt>{t("rightPanel.timerLastRun")}</dt>
+              <dd>{lastFired ? <time dateTime={timer.last_fired_at ?? undefined}>{lastFired}</time> : "—"}</dd>
+            </div>
+            <div>
+              <dt>{t("rightPanel.timerRuns")}</dt>
+              <dd>{timer.fire_count}</dd>
+            </div>
+          </dl>
+          {paused ? <p className="inspector-muted">
+            {calendar
+              ? t("rightPanel.timerResumeCalendar")
+              : timer.paused_remaining_ms == null
+                ? t("rightPanel.timerResumeFrozen")
+                : t("rightPanel.timerResumeRemaining", { value: formatTimerDuration(timer.paused_remaining_ms, locale) })}
+          </p> : null}
+          {instruction ? <div>
+            <div className="inspector-muted">{t("rightPanel.timerInstruction")}</div>
+            <p className="agent-timer-instruction">{instruction}</p>
+          </div> : null}
+        </div>
+      ) : null}
+      {actionsOpen && onAction ? (
+        <div className="agent-timer-actions">
+          {onSave && !editing ? (
+            <button type="button" className="secondary-button" disabled={disabled} onClick={() => {
+              setActionsOpen(false);
+              setEditing(true);
+            }}>
+              {t("rightPanel.editTimer")}
+            </button>
+          ) : null}
+          <button type="button" className="secondary-button" disabled={disabled} onClick={() => {
+            if (window.confirm(`${t("rightPanel.cancelTimerConfirm", { name: displayName })}\n\n${t("rightPanel.timerWakePolicy")}`)) {
+              onAction("cancel");
+            }
+          }}>
+            {t(pendingAction === "cancel" ? "rightPanel.cancellingTimer" : "rightPanel.cancelTimer")}
+          </button>
+        </div>
+      ) : null}
+      {editing && onSave ? (
+        <TimerContentEditor
+          timer={timer}
+          disabled={disabled}
+          labels={{
+            title: t("rightPanel.timerTitle"),
+            instruction: t("rightPanel.timerInstruction"),
+            hint: t("rightPanel.timerEditHint"),
+            blank: t("rightPanel.timerEditBlank"),
+            save: t(pendingAction === "edit" ? "rightPanel.savingTimer" : "common.save"),
+            cancel: t("common.cancel"),
+          }}
+          onSave={async (patch) => { if (await onSave(patch)) setEditing(false); }}
+          onCancel={() => setEditing(false)}
+        />
+      ) : null}
+    </article>
+  );
+}
+
+function AgentTimersCard({ agent, stateIsCurrent }: { agent: AgentSummary; stateIsCurrent: boolean }) {
+  const { t } = useTranslation();
+  const controlAgentTimer = useRuntimeStore((state) => state.controlAgentTimer);
+  const editAgentTimerContent = useRuntimeStore((state) => state.editAgentTimerContent);
+  const refreshAgentState = useRuntimeStore((state) => state.refreshAgentState);
+  const refreshState = useRuntimeStore((state) => state.sessionsByAgentId[agent.id]?.resourceRefresh?.state);
+  const [pending, setPending] = useState<{ timerId: string; action: TimerAction | "edit" }>();
+  const [error, setError] = useState<{ message: string; conflict: boolean }>();
+  const incarnation = agent.incarnation;
+  const timers = agent.timers ?? [];
+  const shownActive = timers.filter((timer) => timer.status === "active").length;
+  const activeTimerCount = agent.activeTimerCount ?? shownActive;
+  const disabled = Boolean(!stateIsCurrent || pending || refreshState?.stale);
+  const scheduled = timers.filter(isControllableTimer);
+
+  async function handleAction(timerId: string, action: TimerAction | "edit", mutate: () => Promise<void>) {
+    if (disabled) return false;
+    setPending({ timerId, action });
+    setError(undefined);
+    try {
+      await mutate();
+      return true;
+    } catch (error) {
+      setError({
+        message: error instanceof Error ? error.message : String(error),
+        conflict: error instanceof RuntimeHttpError && error.status === 409,
+      });
+      return false;
+    } finally {
+      setPending(undefined);
+    }
+  }
+
+  return (
+    <CollapsibleInspectorCard
+      title={t("rightPanel.timers")}
+      className="agent-timers-card"
+      badge={
+        activeTimerCount ? (
+          <span className="inspector-card-count">{t("rightPanel.activeCount", { count: activeTimerCount })}</span>
+        ) : !scheduled.length && !refreshState?.stale ? (
+          <span className="inspector-quiet-meta">{t("rightPanel.noTimers")}</span>
+        ) : undefined
+      }
+    >
+      {activeTimerCount > shownActive ? <p className="inspector-muted">{t("rightPanel.activeSnapshotTruncated", { shown: shownActive, count: activeTimerCount })}</p> : null}
+      {error ? <p className="error-text" role="alert">{t(error.conflict ? "rightPanel.timerConflict" : "rightPanel.timerActionError", { error: error.message })}</p> : null}
+      {refreshState?.stale ? (
+        <>
+          {refreshState.error ? <p className="error-text" role="alert">{t("rightPanel.timersError", { error: refreshState.error })}</p> : null}
+          <button type="button" className="secondary-button" disabled={!stateIsCurrent || refreshState.loading || Boolean(pending)}
+            onClick={() => void refreshAgentState(agent.id, { incarnation: agent.incarnation })}>
+            {t("rightPanel.refreshTimers")}
+          </button>
+        </>
+      ) : null}
+      {scheduled.length ? (
+        <div className="agent-timer-list">
+          {scheduled.map((timer) => (
+            <TimerRow
+              key={timer.id}
+              timer={timer}
+              disabled={disabled}
+              pendingAction={pending?.timerId === timer.id ? pending.action : undefined}
+              onAction={(action) => void handleAction(timer.id, action, () =>
+                controlAgentTimer(agent.id, timer.id, action, agent.incarnation))}
+              onSave={incarnation === undefined ? undefined : (patch) => handleAction(timer.id, "edit", () =>
+                editAgentTimerContent(agent.id, timer.id, patch, incarnation))}
+            />
+          ))}
+        </div>
+      ) : null}
+    </CollapsibleInspectorCard>
   );
 }
 
@@ -94,50 +373,46 @@ export function AgentOverviewPanel({
   agent,
   deletionStatus,
   skillCatalog,
-  availableSkillCatalog,
   skillCatalogLoading,
   skillCatalogError,
-  onLoadWorkItemDetail,
   onOpenWorkItemDetail,
   onOpenTask,
+  onOpenConversation,
   onRefreshAgentSkills,
   onDisableAgentSkill,
   onOpenSkill,
   onOpenSkillManager,
+  connection,
+  onOpenConnectorManager,
+  onOpenWebhookManager,
+  onOpenConnectorSettings,
   onBrowseFiles,
   onControlAgent,
   onDeleteAgent,
   onRenameAgent,
 }: AgentOverviewPanelProps) {
   const { t } = useTranslation();
+  const stateIsCurrent = useRuntimeStore(
+    (state) => !state.bootstrap?.connection?.error && (state.discovery?.freshness ?? "fresh") === "fresh",
+  );
+  const queryAgentCompletedWorkItems = useRuntimeStore((state) => state.queryAgentCompletedWorkItems);
   const workspace = agent.workspaceSummary;
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
-  const [deleteConfirmText, setDeleteConfirmText] = useState("");
-  const [cascadeChildren, setCascadeChildren] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | undefined>(undefined);
   const [pendingAction, setPendingAction] = useState<AgentControlAction | "delete" | null>(null);
   const [renaming, setRenaming] = useState(false);
   const [renameText, setRenameText] = useState("");
   const [renameError, setRenameError] = useState<string | undefined>(undefined);
   const [renameSaving, setRenameSaving] = useState(false);
   const workItems = agent.workItems ?? (agent.currentWork ? [agent.currentWork] : []);
-  const currentWorkItems = workItems.filter((item) => item.current);
   // Stop and Start are inverse lifecycle transitions: only show the one that
   // applies to the current state. Delete is always available.
   const normalizedLifecycle = (agent.lifecycle ?? "").trim().toLowerCase().replace(/[_\s]+/g, "-");
   const normalizedPosture = (agent.posture ?? "").trim().toLowerCase().replace(/[_\s]+/g, "-");
   const isStopped = normalizedLifecycle === "stopped" || normalizedLifecycle === "archived" || normalizedPosture === "stopped" || normalizedPosture === "archived";
-  const openWorkItems = workItems.filter((item) => !item.current && item.state !== "completed");
-  const completedWorkItems = workItems.filter((item) => item.state === "completed");
-  const currentWorkLabel = currentWorkItems[0]?.objective ?? agent.currentWork?.objective ?? t("rightPanel.noCurrentWork");
   const workspaceName = workspace?.name ?? agent.workspace;
-  const workspaceRoot = workspace?.cwd ?? workspace?.executionRoot ?? workspace?.worktree?.path ?? workspace?.anchor;
   const modeLabel = workspace?.worktree ? t("rightPanel.managedWorktree") : workspace?.projectionKind;
   const showCwd = Boolean(workspace?.cwd && workspace.cwd !== workspace.executionRoot);
-  const hasActiveTasks = agent.activeTaskCount > 0 || Boolean(agent.tasks?.length);
-  const selectWorkItem = (workItem: WorkItemSummary) => {
-    onOpenWorkItemDetail(workItem);
-    onLoadWorkItemDetail(workItem.id);
-  };
   async function handleControl(action: AgentControlAction) {
     if (!onControlAgent) return;
     setPendingAction(action);
@@ -150,13 +425,14 @@ export function AgentOverviewPanel({
   async function handleDelete() {
     if (!onDeleteAgent) return;
     setPendingAction("delete");
+    setDeleteError(undefined);
     try {
-      await onDeleteAgent(cascadeChildren);
+      await onDeleteAgent();
+      setShowDeleteConfirm(false);
+    } catch (error) {
+      setDeleteError(error instanceof Error ? error.message : String(error));
     } finally {
       setPendingAction(null);
-      setShowDeleteConfirm(false);
-      setDeleteConfirmText("");
-      setCascadeChildren(false);
     }
   }
   // The backend stays authoritative; this gating only hides the entry point.
@@ -201,11 +477,10 @@ export function AgentOverviewPanel({
   }
 
   return (
-    <div className="inspector-stack">
+    <div className="inspector-stack agent-overview-stack">
       <CollapsibleInspectorCard
-        title={t("rightPanel.agent")}
-        summary={t("rightPanel.lifecycle", { value: agent.lifecycle })}
-        badge={<StatusBadge className="state-chip" kind="agent" value={agent.posture || agent.lifecycle} />}
+        title={t("rightPanel.identityAndRuntime")}
+        className="agent-identity-card"
       >
         {renaming ? (
           <div className="agent-rename-row">
@@ -241,8 +516,19 @@ export function AgentOverviewPanel({
             </div>
           </div>
         ) : (
-          <div className="agent-overview-title">
-            <h2>{agent.name ?? agent.id}</h2>
+          <div className="agent-identity-head">
+            <div className="agent-identity-names">
+              <strong>{agent.name ?? agent.id}</strong>
+              {agent.name ? <code className="agent-id-line">{agent.id}</code> : null}
+              {agent.incarnation != null && agent.incarnation > 1 ? (
+                <small
+                  className="agent-incarnation-line"
+                  title={t("agent.incarnationTitle", { value: agent.incarnation })}
+                >
+                  {t("agent.incarnationBadge", { value: agent.incarnation })}
+                </small>
+              ) : null}
+            </div>
             {canRename ? (
               <button
                 type="button"
@@ -256,188 +542,103 @@ export function AgentOverviewPanel({
             ) : null}
           </div>
         )}
-        {!renaming && agent.name ? <small className="agent-id-line">{agent.id}</small> : null}
-        {!renaming && agent.incarnation != null && agent.incarnation > 1 ? (
-          <small
-            className="agent-incarnation-line"
-            title={t("agent.incarnationTitle", { value: agent.incarnation })}
-          >
-            {t("agent.incarnationBadge", { value: agent.incarnation })}
-          </small>
-        ) : null}
         {renameError ? (
           <small className="agent-rename-error" role="alert">
             {renameError}
           </small>
         ) : null}
-        <dl className="inspector-facts">
+        <dl className="inspector-facts inspector-facts-inline">
           <div>
-            <dt>{t("agent.model")}</dt>
-            <dd>{compactModelRouteDisplay(agent.model)}</dd>
+            <dt>{t("agent.driver")}</dt>
+            <dd>{formatAgentDriverDisplay(agent, t)}</dd>
           </div>
           <div>
-            <dt>{t("agent.currentWork")}</dt>
-            <dd>{currentWorkLabel}</dd>
+            <dt>{t("agent.model")}</dt>
+            <dd>{formatAgentModelDisplay(agent, t)}</dd>
           </div>
           <div>
             <dt>{t("agent.scheduling")}</dt>
             <dd>{compactMeta([agent.posture, agent.postureReason])}</dd>
           </div>
         </dl>
-        {onControlAgent || onDeleteAgent ? (
-          <div className="lifecycle-controls">
-            {deletionStatus?.job ? (
-              <div className="deletion-progress" role="status">
-                <Loader2 size={14} className="animate-spin" />
-                <span>{t("agent.deletingPhase", { phase: deletionStatus.job.phase })}</span>
-                {deletionStatus.job.lastError ? (
-                  <small className="deletion-error">{deletionStatus.job.lastError}</small>
-                ) : null}
-              </div>
-            ) : (
-              <>
-                <div className="lifecycle-buttons">
-                  {onControlAgent && !isStopped ? (
-                    <button
-                      type="button"
-                      className="lifecycle-btn lifecycle-stop"
-                      disabled={pendingAction !== null}
-                      onClick={() => void handleControl("stop")}
-                    >
-                      {pendingAction === "stop" ? <Loader2 size={14} className="animate-spin" /> : <Square size={14} />}
-                      {t("agent.stop")}
-                    </button>
-                  ) : null}
-                  {onControlAgent && isStopped ? (
-                    <button
-                      type="button"
-                      className="lifecycle-btn lifecycle-start"
-                      disabled={pendingAction !== null}
-                      onClick={() => void handleControl("start")}
-                    >
-                      {pendingAction === "start" ? <Loader2 size={14} className="animate-spin" /> : <Play size={14} />}
-                      {t("agent.start")}
-                    </button>
-                  ) : null}
-                  {onDeleteAgent ? (
-                    <button
-                      type="button"
-                      className="lifecycle-btn lifecycle-delete"
-                      disabled={pendingAction !== null}
-                      onClick={() => setShowDeleteConfirm(true)}
-                    >
-                      <Trash2 size={14} />
-                      {t("agent.delete")}
-                    </button>
-                  ) : null}
-                </div>
-                {showDeleteConfirm ? (
-                  <div className="delete-confirm" role="dialog" aria-label={t("agent.deleteConfirmTitle")}>
-                    <p>{t("agent.deleteConfirmPrompt", { id: agent.id })}</p>
-                    <input
-                      type="text"
-                      value={deleteConfirmText}
-                      placeholder={agent.id}
-                      onChange={(e) => setDeleteConfirmText(e.target.value)}
-                      aria-label={t("agent.deleteConfirmLabel")}
-                    />
-                    <label className="delete-cascade">
-                      <input
-                        type="checkbox"
-                        checked={cascadeChildren}
-                        onChange={(e) => setCascadeChildren(e.target.checked)}
-                      />
-                      {t("agent.cascadePrivateChildren")}
-                    </label>
-                    <div className="delete-confirm-actions">
-                      <button type="button" onClick={() => { setShowDeleteConfirm(false); setDeleteConfirmText(""); setCascadeChildren(false); }}>
-                        {t("common.cancel")}
-                      </button>
-                      <button
-                        type="button"
-                        className="danger"
-                        disabled={deleteConfirmText !== agent.id || pendingAction !== null}
-                        onClick={() => void handleDelete()}
-                      >
-                        {pendingAction === "delete" ? <Loader2 size={14} className="animate-spin" /> : null}
-                        {t("agent.delete")}
-                      </button>
-                    </div>
-                  </div>
-                ) : null}
-              </>
-            )}
-          </div>
-        ) : null}
       </CollapsibleInspectorCard>
 
       {(() => {
-        const wsCount = agent.attachedWorkspaces?.length ?? (workspace ? 1 : 0);
+        const wsCount = agent.attachedWorkspaces?.length || (workspace ? 1 : 0);
         const activeTitle = workspace?.worktree?.branch
           ? `${workspaceName} · ${workspace.worktree.branch}`
           : workspaceName;
         const activePath = workspace?.worktree?.path ?? workspace?.executionRoot ?? workspace?.anchor;
         const originPath = workspace?.anchor;
-        // Show Worktree + Origin labels when the active path differs from the
-        // anchor (origin). When they are the same, show a single "Path" row.
         const isWorktreePath =
           activePath != null && originPath != null && activePath !== originPath;
         return (
           <CollapsibleInspectorCard
-           title={t("rightPanel.workspacesWithCount", { count: wsCount })}
+            title={t("rightPanel.workspacesWithCount", { count: wsCount })}
             defaultOpen={true}
           >
             {workspace ? (
               <div className="workspace-active-section">
-                <div className="inspector-list-head">
-                  <strong>{activeTitle}</strong>
-                </div>
-                <dl className="inspector-facts">
+                <div className="workspace-flat-row is-active">
+                  <div className="workspace-flat-head">
+                    <button
+                      type="button"
+                      className="workspace-name-link"
+                      onClick={() => {
+                        if (workspace.id) {
+                          onBrowseFiles({
+                            workspaceId: workspace.id,
+                            path: "",
+                            executionRootId: workspace.executionRootId,
+                          });
+                        }
+                      }}
+                    >
+                      {activeTitle}
+                    </button>
+                    <span className="workspace-active-pill">{t("status.current")}</span>
+                  </div>
                   {activePath ? (
-                    <div>
-                      <dt>{isWorktreePath ? t("rightPanel.worktree") : t("rightPanel.path")}</dt>
-                      <dd>
-                        <a
-                          href="#"
-                          className="workspace-path-link"
-                          onClick={(e) => {
-                            e.preventDefault();
-                            if (workspace.id) onBrowseFiles(workspace.id, workspace.executionRootId ?? undefined);
-                          }}
-                        >
-                          {activePath}
-                        </a>
-                      </dd>
-                    </div>
+                    <a
+                      href="#"
+                      className="workspace-path-link workspace-flat-path"
+                      title={activePath}
+                      onClick={(e) => {
+                        e.preventDefault();
+                        if (workspace.id) {
+                          onBrowseFiles({
+                            workspaceId: workspace.id,
+                            path: "",
+                            executionRootId: workspace.executionRootId ?? undefined,
+                          });
+                        }
+                      }}
+                    >
+                      {activePath}
+                    </a>
                   ) : null}
                   {isWorktreePath && originPath ? (
-                    <div>
-                      <dt>{t("rightPanel.origin")}</dt>
-                      <dd>
-                        <a
-                          href="#"
-                          className="workspace-path-link"
-                          onClick={(e) => {
-                            e.preventDefault();
-                            if (workspace.id) onBrowseFiles(workspace.id, undefined);
-                          }}
-                        >
-                          {originPath}
-                        </a>
-                      </dd>
-                    </div>
+                    <small className="inspector-muted">
+                      {t("rightPanel.origin")}:{" "}
+                      <a
+                        href="#"
+                        className="workspace-path-link"
+                        onClick={(e) => {
+                          e.preventDefault();
+                          if (workspace.id) onBrowseFiles({ workspaceId: workspace.id, path: "" });
+                        }}
+                      >
+                        {originPath}
+                      </a>
+                    </small>
                   ) : null}
-                </dl>
+                </div>
                 <details className="inspector-details-list workspace-technical-details">
-                  <summary>{t("panel.details")}</summary>
+                  <summary>{t("inspector.technicalDetails")}</summary>
                   <dl className="inspector-facts">
                     <div>
                       <dt>{t("rightPanel.mode")}</dt>
                       <dd>{compactMeta([modeLabel, workspace.accessMode])}</dd>
-                    </div>
-                    <div>
-                      <dt>{t("rightPanel.name")}</dt>
-                      <dd>{workspace.name}</dd>
                     </div>
                     <div>
                       <dt>{t("rightPanel.id")}</dt>
@@ -472,28 +673,46 @@ export function AgentOverviewPanel({
 
             {agent.attachedWorkspaces && agent.attachedWorkspaces.length > 0 ? (
               <div className="inspector-stack workspace-other-list">
-                {agent.attachedWorkspaces
+                {[...agent.attachedWorkspaces]
                   .filter((ws) => {
                     const isActive = ws.executionRootId
                       ? ws.executionRootId === workspace?.executionRootId
                       : ws.workspaceId === workspace?.id;
                     return !isActive;
                   })
+                  .sort((a, b) => Number(isAgentHomeWorkspace(a)) - Number(isAgentHomeWorkspace(b)))
                   .map((ws) => (
-                    <div key={ws.executionRootId ?? ws.workspaceId} className="workspace-list-item">
-                      <div className="workspace-list-item-info">
-                        <div className="workspace-list-item-name">{ws.name}</div>
+                    <div key={ws.executionRootId ?? ws.workspaceId} className="workspace-flat-row">
+                      <button
+                        type="button"
+                        className="workspace-name-link"
+                        onClick={() =>
+                          onBrowseFiles({
+                            workspaceId: ws.workspaceId,
+                            path: "",
+                            executionRootId: ws.executionRootId,
+                          })
+                        }
+                      >
+                        {ws.name}
+                      </button>
+                      {ws.anchor ? (
                         <a
                           href="#"
-                          className="workspace-path-link workspace-list-item-anchor"
+                          className="workspace-path-link workspace-flat-path"
+                          title={ws.anchor}
                           onClick={(e) => {
                             e.preventDefault();
-                            onBrowseFiles(ws.workspaceId, ws.executionRootId);
+                            onBrowseFiles({
+                              workspaceId: ws.workspaceId,
+                              path: "",
+                              executionRootId: ws.executionRootId,
+                            });
                           }}
                         >
                           {ws.anchor}
                         </a>
-                      </div>
+                      ) : null}
                     </div>
                   ))}
               </div>
@@ -501,6 +720,26 @@ export function AgentOverviewPanel({
           </CollapsibleInspectorCard>
         );
       })()}
+
+      <AgentWorkItemsPanel
+        agentId={agent.id}
+        incarnation={agent.incarnation}
+        workItems={workItems}
+        activeWorkItemCount={agent.activeWorkItemCount}
+        loadCompletedWorkItems={queryAgentCompletedWorkItems}
+        onSelect={onOpenWorkItemDetail}
+      />
+
+      <AgentTasksPanel
+        agentId={agent.id}
+        incarnation={agent.incarnation}
+        tasks={agent.tasks ?? []}
+        activeTaskCount={agent.activeTaskCount}
+        onOpenTask={onOpenTask}
+        onOpenConversation={onOpenConversation}
+      />
+
+      <AgentTimersCard key={`${agent.id}:${agent.incarnation}`} agent={agent} stateIsCurrent={stateIsCurrent} />
 
       <CollapsibleInspectorCard
         title={t("rightPanel.skillsWithCount", { count: skillCatalog?.catalog.length ?? 0 })}
@@ -535,63 +774,106 @@ export function AgentOverviewPanel({
         </div>
       </CollapsibleInspectorCard>
 
-      {hasActiveTasks ? (
-        <CollapsibleInspectorCard
-          title={t("rightPanel.tasks")}
-          summary={t("rightPanel.activeCount", { count: agent.activeTaskCount })}
-        >
-          {agent.tasks?.length ? (
-            <ul className="inspector-list">
-              {agent.tasks.map((task) => (
-                <li key={task.id}>
-                  <button type="button" className="inspector-list-item task-button" onClick={() => onOpenTask(task)}>
-                    <div className="inspector-list-head">
-                    <strong>{task.summary}</strong>
-                    <StatusBadge className="state-chip" kind="task" value={task.status} />
-                    </div>
-                    <small>{compactMeta([task.kind, task.command, task.workdir])}</small>
-                  </button>
-                </li>
-              ))}
-            </ul>
-          ) : null}
-        </CollapsibleInspectorCard>
+      {connection && onOpenConnectorManager ? (
+        <AgentConnectorsOverviewSection
+          agentId={agent.id}
+          connection={connection}
+          onOpenConnectorManager={onOpenConnectorManager}
+        />
       ) : null}
 
-      {workItems.length ? (
-        <CollapsibleInspectorCard
-          title={t("rightPanel.workItemsWithCount", { count: currentWorkItems.length + openWorkItems.length })}
-          className="current-work"
-        >
-          {currentWorkItems.map((workItem) => (
-            <WorkItemCard key={workItem.id} workItem={workItem} featured onSelect={selectWorkItem} />
-          ))}
-          {openWorkItems.length ? (
-            <div className="inspector-nested-stack">
-              {openWorkItems.map((workItem) => (
-                <WorkItemCard key={workItem.id} workItem={workItem} onSelect={selectWorkItem} />
-              ))}
-            </div>
-          ) : null}
-          {completedWorkItems.length ? (
-            <details className="inspector-details-list">
-              <summary>{t("rightPanel.completedCount", { count: completedWorkItems.length })}</summary>
-              <div className="inspector-nested-stack">
-                {completedWorkItems.map((workItem) => (
-                  <WorkItemCard key={workItem.id} workItem={workItem} onSelect={selectWorkItem} />
-                ))}
-              </div>
-            </details>
-          ) : null}
-        </CollapsibleInspectorCard>
-      ) : (
-        <EmptyState
-          className="inspector-empty"
-          icon={<Inbox size={20} />}
-          title={t("panel.noCurrentWork")}
-          description={t("rightPanel.noCurrentWorkDesc")}
+      {connection && onOpenWebhookManager ? (
+        <AgentWebhooksOverviewSection
+          agentId={agent.id}
+          connection={connection}
+          onOpenWebhookManager={onOpenWebhookManager}
         />
-      )}
+      ) : null}
+
+      {onControlAgent || onDeleteAgent ? (
+        <CollapsibleInspectorCard
+          title={t("rightPanel.manageAgent")}
+          defaultOpen={Boolean(deletionStatus?.job)}
+        >
+          {deletionStatus?.job ? (
+            <div className="deletion-progress" role="status">
+              <Loader2 size={14} className="animate-spin" />
+              <span>{t("agent.deletingPhase", { phase: deletionStatus.job.phase })}</span>
+              {deletionStatus.job.lastError ? (
+                <small className="deletion-error">{deletionStatus.job.lastError}</small>
+              ) : null}
+            </div>
+          ) : (
+            <div className="lifecycle-controls" style={{ marginTop: 0 }}>
+              <div className="lifecycle-buttons">
+                {onControlAgent && !isStopped ? (
+                  <button
+                    type="button"
+                    className="lifecycle-btn lifecycle-stop"
+                    disabled={pendingAction !== null}
+                    onClick={() => void handleControl("stop")}
+                  >
+                    {pendingAction === "stop" ? <Loader2 size={14} className="animate-spin" /> : <Square size={14} />}
+                    {t("agent.stop")}
+                  </button>
+                ) : null}
+                {onControlAgent && isStopped ? (
+                  <button
+                    type="button"
+                    className="lifecycle-btn lifecycle-start"
+                    disabled={pendingAction !== null}
+                    onClick={() => void handleControl("start")}
+                  >
+                    {pendingAction === "start" ? <Loader2 size={14} className="animate-spin" /> : <Play size={14} />}
+                    {t("agent.start")}
+                  </button>
+                ) : null}
+                {onDeleteAgent ? (
+                  <button
+                    type="button"
+                    className="lifecycle-btn lifecycle-delete"
+                    disabled={pendingAction !== null}
+                    onClick={() => {
+                      setDeleteError(undefined);
+                      setShowDeleteConfirm(true);
+                    }}
+                  >
+                    <Trash2 size={14} />
+                    {t("agent.delete")}
+                  </button>
+                ) : null}
+              </div>
+              {showDeleteConfirm ? (
+                <div className="delete-confirm" role="dialog" aria-label={t("agent.deleteConfirmTitle")}>
+                  <p>{t("agent.deleteConfirmPrompt", { name: agent.name ?? agent.id })}</p>
+                  {deleteError ? <p className="deletion-error" role="alert">{deleteError}</p> : null}
+                  <div className="delete-confirm-actions">
+                    <button
+                      type="button"
+                      disabled={pendingAction !== null}
+                      onClick={() => {
+                        setShowDeleteConfirm(false);
+                        setDeleteError(undefined);
+                      }}
+                    >
+                      {t("common.cancel")}
+                    </button>
+                    <button
+                      type="button"
+                      className="danger"
+                      disabled={pendingAction !== null}
+                      onClick={() => void handleDelete()}
+                    >
+                      {pendingAction === "delete" ? <Loader2 size={14} className="animate-spin" /> : null}
+                      {t("agent.delete")}
+                    </button>
+                  </div>
+                </div>
+              ) : null}
+            </div>
+          )}
+        </CollapsibleInspectorCard>
+      ) : null}
     </div>
   );
 }
@@ -609,7 +891,7 @@ export function AgentSkillManagerPanel({
   skillCatalogLoading?: boolean;
   availableSkillCatalogLoading?: boolean;
   onRefreshAvailableSkills: () => void;
-  onEnableAgentSkill: (name: string) => void;
+  onEnableAgentSkill?: (name: string) => void;
 }) {
 
   const { t } = useTranslation();  const [skillQuery, setSkillQuery] = useState("");
@@ -680,13 +962,14 @@ export function AgentSkillManagerPanel({
   );
 }
 
-function CollapsibleInspectorCard({
+export function CollapsibleInspectorCard({
   title,
   summary,
   badge,
   children,
   defaultOpen = true,
   className,
+  onOpenChange,
 }: {
   title: string;
   summary?: string;
@@ -694,9 +977,13 @@ function CollapsibleInspectorCard({
   children: React.ReactNode;
   defaultOpen?: boolean;
   className?: string;
+  onOpenChange?: (open: boolean) => void;
 }) {
   return (
-    <details className={`context-card inspector-card collapsible-inspector-card${className ? ` ${className}` : ""}`} open={defaultOpen}>
+    <details className={`context-card inspector-card collapsible-inspector-card${className ? ` ${className}` : ""}`} open={defaultOpen}
+      onToggle={(event) => {
+        if (event.target === event.currentTarget) onOpenChange?.(event.currentTarget.open);
+      }}>
       <summary className="collapsible-inspector-summary">
         <span className="collapsible-inspector-title">
           <span className="eyebrow">{title}</span>
@@ -709,94 +996,43 @@ function CollapsibleInspectorCard({
   );
 }
 
-function WorkItemCard({
-  workItem,
-  featured = false,
-  onSelect,
-}: {
-  workItem: WorkItemSummary;
-  featured?: boolean;
-  onSelect: (workItem: WorkItemSummary) => void;
-}) {
-  const { t } = useTranslation();
-  return (
-    <button
-      type="button"
-      className={`inspector-list-item work-item-button${featured ? " featured" : ""}`}
-      onClick={() => onSelect(workItem)}
-    >
-      <div className="inspector-list-head">
-        <strong>{workItem.objective}</strong>
-        <StatusBadge className="state-chip" kind="work" value={workItem.readiness ?? workItem.state} />
-      </div>
-      <small>{compactMeta([workItem.current ? t("status.current") : undefined, workItem.planStatus])}</small>
-      <code>{workItem.id}</code>
-    </button>
-  );
-}
-
-export function WorkItemDetailPanel({ workItem, detailState, onOpenPlanFile }: { workItem: WorkItemSummary; detailState?: WorkItemDetailState; onOpenPlanFile?: (workspaceId: string, filePath: string) => void }) {
+export function WorkItemDetailPanel({ workItem, detailState, onOpenPlanFile, onRefresh }: { workItem: WorkItemSummary; detailState?: WorkItemDetailState; onOpenPlanFile?: (location: import("../../runtime/types").WorkspaceFileLocation) => void; onRefresh?: () => void }) {
   const { t } = useTranslation();
   const loading = detailState?.loading && !detailState.workItem;
   const plan = workItem.planArtifact;
   return (
-    <article className="work-item-detail inspector-list-item featured">
-      <div className="inspector-list-head">
-        <strong>{t("panel.details")}</strong>
-        {loading ? <StatusBadge className="state-chip" kind="runtime" value="loading" /> : null}
-      </div>
-      {detailState?.error ? <p className="inspector-error">{detailState.error}</p> : null}
-      <dl className="inspector-facts">
-        <div>
-          <dt>{t("rightPanel.objective")}</dt>
-          <dd>{workItem.objective}</dd>
+    <article className="work-item-detail detail-surface">
+      <header className="detail-heading">
+        <h2 className="detail-title">{workItem.objective || t("rightPanel.workItem")}</h2>
+        <div className="detail-meta">
+          <StatusBadge className="state-chip" kind="work" value={workItem.readiness ?? workItem.state} showLabel />
+          {workItem.current ? <span>{t("status.current")}</span> : null}
+          {workItem.planStatus ? <span>{workItem.planStatus}</span> : null}
+          {loading ? <StatusBadge className="state-chip" kind="runtime" value="loading" /> : null}
         </div>
-        <div>
-          <dt>{t("rightPanel.workItem")}</dt>
-          <dd>{workItem.id}</dd>
-        </div>
-        <div>
-          <dt>{t("common.status")}</dt>
-          <dd>{compactMeta([workItem.current ? t("status.current") : undefined, workItem.readiness ?? workItem.state, workItem.planStatus])}</dd>
-        </div>
-        {workItem.revision != null ? (
-          <div>
-            <dt>{t("rightPanel.revision")}</dt>
-            <dd>{workItem.revision}</dd>
-          </div>
-        ) : null}
-        {workItem.blockedBy ? (
-          <div>
-            <dt>{t("rightPanel.blockedBy")}</dt>
-            <dd>{workItem.blockedBy}</dd>
-          </div>
-        ) : null}
-        {workItem.resultSummary ? (
-          <div>
-            <dt>{t("inspector.result")}</dt>
-            <dd>{workItem.resultSummary}</dd>
-          </div>
-        ) : null}
-        {workItem.updatedAt ? (
-          <div>
-            <dt>{t("rightPanel.updated")}</dt>
-            <dd>{formatDateTime(workItem.updatedAt)}</dd>
-          </div>
-        ) : null}
-      </dl>
+        {workItem.updatedAt ? <p className="detail-updated">{t("rightPanel.updated")} · {formatDateTime(workItem.updatedAt)}</p> : null}
+      </header>
+      <ObjectDetailRefreshFeedback state={detailState} onRefresh={onRefresh} />
+      {workItem.blockedBy ? <div className="detail-notice"><strong>{t("rightPanel.blockedBy")}</strong><span>{workItem.blockedBy}</span></div> : null}
+      {workItem.resultSummary ? (
+        <section className="work-item-detail-section detail-prose">
+          <h3>{t("inspector.result")}</h3>
+          <MarkdownContent text={workItem.resultSummary} compact />
+        </section>
+      ) : null}
       {plan?.preview || plan?.path ? (
         <section className="work-item-detail-section">
           <h3>{t("rightPanel.plan")}</h3>
           {plan.path ? (
             onOpenPlanFile && plan.workspaceId && plan.relativePath ? (
-              <a href="#" className="workspace-path-link" onClick={(e) => { e.preventDefault(); onOpenPlanFile(plan.workspaceId!, plan.relativePath!); }}>
+              <a href="#" className="workspace-path-link" onClick={(e) => { e.preventDefault(); onOpenPlanFile({ workspaceId: plan.workspaceId!, path: plan.relativePath! }); }}>
                 <code>{plan.path}</code>
               </a>
             ) : (
               <code>{plan.path}</code>
             )
           ) : null}
-          {plan.preview ? <pre>{plan.preview}</pre> : null}
+          {plan.preview ? <div className="detail-prose detail-plan-preview"><MarkdownContent text={plan.preview} compact /></div> : null}
         </section>
       ) : null}
       {workItem.todoList?.length ? (
@@ -807,7 +1043,7 @@ export function WorkItemDetailPanel({ workItem, detailState, onOpenPlanFile }: {
               <li key={`${item.state}-${index}`}>
                 <div className="inspector-list-head">
                   <strong>{item.text}</strong>
-                  <StatusBadge className="state-chip" kind="work" value={item.state} />
+                  <StatusBadge className="state-chip" kind="work" value={item.state} showLabel />
                 </div>
               </li>
             ))}
@@ -831,6 +1067,13 @@ export function WorkItemDetailPanel({ workItem, detailState, onOpenPlanFile }: {
           </ul>
         </details>
       ) : null}
+      <details className="detail-technical">
+        <summary>{t("inspector.technicalDetails")}</summary>
+        <dl className="inspector-facts">
+          <div><dt>{t("rightPanel.workItem")}</dt><dd><code>{workItem.id}</code></dd></div>
+          {workItem.revision != null ? <div><dt>{t("rightPanel.revision")}</dt><dd>{workItem.revision}</dd></div> : null}
+        </dl>
+      </details>
     </article>
   );
 }
@@ -843,6 +1086,7 @@ export function ToolExecutionDetailPanel({
   onOpenWorkItem,
   onOpenTask,
   onBrowseFiles,
+  onRefresh,
 }: {
   toolExecutionId: string;
   toolName?: string;
@@ -850,14 +1094,15 @@ export function ToolExecutionDetailPanel({
   relatedStateObjectRef?: import("../../runtime/types").TimelineStateObjectRef;
   onOpenWorkItem?: (workItem: WorkItemSummary) => void;
   onOpenTask?: (task: TaskSummary) => void;
-  onBrowseFiles?: (workspaceId: string, executionRootId?: string) => void;
+  onBrowseFiles?: (location: import("../../runtime/types").WorkspaceFileLocation) => void;
+  onRefresh?: () => void;
 }) {
   const { t } = useTranslation();
   const loading = detailState?.loading && !detailState?.toolExecution;
   const record = detailState?.toolExecution;
 
   return (
-    <article className="tool-execution-detail inspector-list-item featured">
+    <article className="tool-execution-detail detail-surface">
       {relatedStateObjectRef ? (
         <div className="inspector-breadcrumb">
           {relatedStateObjectRef.kind === "work_item" && onOpenWorkItem ? (
@@ -880,28 +1125,24 @@ export function ToolExecutionDetailPanel({
           ) : null}
         </div>
       ) : null}
-      <div className="inspector-list-head">
-        <strong>{toolName ?? record?.tool_name ?? t("inspector.toolExecution")}</strong>
-        {loading ? <StatusBadge className="state-chip" kind="runtime" value="loading" /> : null}
-      </div>
-      {detailState?.error ? <p className="inspector-error">{detailState.error}</p> : null}
-      <dl className="inspector-facts">
-        <div>
-          <dt>{t("inspector.tool")}</dt>
-          <dd>{record?.tool_name ?? toolName ?? "—"}</dd>
-        </div>
-        <div>
-          <dt>{t("common.status")}</dt>
-          <dd>{record?.status ?? "—"}</dd>
-        </div>
-        {record?.duration_ms != null ? (
-          <div>
-            <dt>{t("inspector.duration")}</dt>
-            <dd>{record.duration_ms}ms</dd>
+      {(record?.tool_name && record.tool_name !== toolName) || record?.status || record?.duration_ms != null || loading ? (
+        <header className="detail-heading">
+          {record?.tool_name && record.tool_name !== toolName ? (
+            <h2 className="detail-title">{record.tool_name}</h2>
+          ) : null}
+          <div className="detail-meta">
+            {record?.status ? <StatusBadge className="state-chip" kind="task" value={record.status === "success" ? "completed" : record.status} showLabel /> : null}
+            {record?.duration_ms != null ? <span>{t("inspector.duration")} · {record.duration_ms < 1000 ? `${record.duration_ms}ms` : `${(record.duration_ms / 1000).toFixed(1)}s`}</span> : null}
+            {loading ? <StatusBadge className="state-chip" kind="runtime" value="loading" /> : null}
           </div>
-        ) : null}
-      </dl>
+        </header>
+      ) : null}
+      <ObjectDetailRefreshFeedback state={detailState} onRefresh={onRefresh} />
       {record ? <ToolExecutionContent record={record} onBrowseFiles={onBrowseFiles} /> : null}
+      <details className="inspector-raw-detail detail-technical">
+        <summary>{t("inspector.rawJson")}</summary>
+        <pre>{record ? JSON.stringify(record, null, 2) : toolExecutionId}</pre>
+      </details>
     </article>
   );
 }
@@ -914,4 +1155,3 @@ function formatDateTime(value: string): string {
 function compactMeta(parts: Array<string | undefined>): string {
   return parts.filter(Boolean).join(" · ") || "—";
 }
-
